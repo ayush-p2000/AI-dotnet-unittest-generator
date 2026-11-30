@@ -354,8 +354,10 @@ class TestContextAuthorMemoryCritic(unittest.TestCase):
             base_url="https://mock-llm.local/v1/chat/completions",
             api_key="test-jwt-token",
             verify_ssl=False,
+            use_proxy=False,
         )
         self.assertTrue(configured.is_configured())
+        self.assertFalse(configured.use_proxy)
         self.assertEqual(configured.endpoint, "https://mock-llm.local/v1/chat/completions")
 
         # Content response

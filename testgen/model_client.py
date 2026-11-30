@@ -82,6 +82,7 @@ class CustomModelClient:
         api_key: Optional[str] = None,
         verify_ssl: Optional[bool] = None,
         timeout: Optional[float] = None,
+        use_proxy: Optional[bool] = None,
     ):
         self.logger = get_logger()
         self.model_name = (
@@ -108,6 +109,11 @@ class CustomModelClient:
             verify_ssl
             if verify_ssl is not None
             else _parse_bool(os.environ.get("CUSTOM_MODEL_SSL_VERIFY"), default=False)
+        )
+        self.use_proxy = (
+            use_proxy
+            if use_proxy is not None
+            else _parse_bool(os.environ.get("CUSTOM_MODEL_USE_PROXY"), default=True)
         )
         self.default_timeout = (
             timeout
@@ -143,6 +149,7 @@ class CustomModelClient:
         session = getattr(self._thread_local, "session", None)
         if session is None:
             session = requests.Session()
+            session.trust_env = self.use_proxy
             session.headers.update({
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
@@ -171,14 +178,18 @@ class CustomModelClient:
             },
             method="POST",
         )
-        ctx = None
+        handlers: List[Any] = []
+        if not self.use_proxy:
+            handlers.append(urllib.request.ProxyHandler({}))
         if not self.verify_ssl and self.endpoint.lower().startswith("https://"):
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
 
+        opener = urllib.request.build_opener(*handlers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 charset = resp.headers.get_content_charset() or "utf-8"
                 return resp.status, resp.read().decode(charset, errors="replace")
         except urllib.error.HTTPError as err:

@@ -34,6 +34,7 @@ try:
         print(f"    [READY] Endpoint:   {client.endpoint}")
         print(f"    [READY] Model:      {client.model_name}")
         print(f"    [READY] SSL Verify: {client.verify_ssl}")
+        print(f"    [READY] Use Proxy:  {client.use_proxy}")
         print(f"    [READY] Timeout:    {client.default_timeout:.0f}s")
         if args.live:
             print("    Testing live completion...")
