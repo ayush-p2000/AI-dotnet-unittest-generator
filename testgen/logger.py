@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,20 +22,44 @@ from typing import Any, Dict, List, Optional
 _logger: Optional[logging.Logger] = None
 _log_file_path: Optional[Path] = None
 _audit_dir: Optional[Path] = None
+_active_logs_dir: Optional[Path] = None
 _current_session_name: str = "testgen"
 
 
-def get_logs_directory() -> Path:
-    """Returns the user's Documents/Logs directory."""
-    user_profile = os.environ.get("USERPROFILE")
-    if user_profile:
-        docs_dir = Path(user_profile) / "Documents"
-    else:
-        docs_dir = Path.home() / "Documents"
+def _is_dir_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write_probe.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
 
-    logs_dir = docs_dir / "Logs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    return logs_dir
+
+def get_logs_directory() -> Path:
+    """Returns a writable logs directory (TESTGEN_LOG_DIR, Documents/Logs, or local/temp fallback)."""
+    global _active_logs_dir
+    if _active_logs_dir and _is_dir_writable(_active_logs_dir):
+        return _active_logs_dir
+
+    candidates: List[Path] = []
+    env_dir = os.environ.get("TESTGEN_LOG_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+
+    user_profile = os.environ.get("USERPROFILE")
+    docs_dir = (Path(user_profile) / "Documents") if user_profile else (Path.home() / "Documents")
+    candidates.append(docs_dir / "Logs")
+    candidates.append(Path.cwd() / ".testgen_logs")
+    candidates.append(Path(tempfile.gettempdir()) / "testgen_logs")
+
+    for cand in candidates:
+        if _is_dir_writable(cand):
+            _active_logs_dir = cand
+            return cand
+
+    return Path(tempfile.gettempdir())
 
 
 def get_audit_directory(session_name: Optional[str] = None) -> Path:
@@ -43,9 +68,15 @@ def get_audit_directory(session_name: Optional[str] = None) -> Path:
     sess = session_name or _current_session_name
     sanitized = sess.replace(" ", "_").replace("/", "_").replace("\\", "_")
     audit_base = get_logs_directory() / "audit" / sanitized
-    audit_base.mkdir(parents=True, exist_ok=True)
-    _audit_dir = audit_base
-    return audit_base
+    try:
+        audit_base.mkdir(parents=True, exist_ok=True)
+        _audit_dir = audit_base
+        return audit_base
+    except Exception:
+        fallback = Path(tempfile.gettempdir()) / "testgen_logs" / "audit" / sanitized
+        fallback.mkdir(parents=True, exist_ok=True)
+        _audit_dir = fallback
+        return fallback
 
 
 def setup_logger(
@@ -54,11 +85,13 @@ def setup_logger(
     custom_log_dir: Optional[Path] = None,
 ) -> logging.Logger:
     """Initializes and configures the centralized logger with dual handlers."""
-    global _logger, _log_file_path, _current_session_name
+    global _logger, _log_file_path, _current_session_name, _active_logs_dir
 
     _current_session_name = session_name
+    if custom_log_dir is not None and _is_dir_writable(custom_log_dir):
+        _active_logs_dir = custom_log_dir
 
-    logs_dir = custom_log_dir or get_logs_directory()
+    logs_dir = custom_log_dir if (custom_log_dir and _is_dir_writable(custom_log_dir)) else get_logs_directory()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     sanitized_session = session_name.replace(" ", "_").replace("/", "_").replace("\\", "_")
     log_file_name = f"{sanitized_session}_{timestamp}.log"
@@ -66,7 +99,18 @@ def setup_logger(
 
     logger = logging.getLogger("testgen")
     logger.setLevel(log_level)
+    preserved_handlers = []
+    for h in list(logger.handlers):
+        if getattr(h, "is_ui_handler", False):
+            preserved_handlers.append(h)
+        else:
+            try:
+                h.close()
+            except Exception:
+                pass
     logger.handlers.clear()
+    for h in preserved_handlers:
+        logger.addHandler(h)
     logger.propagate = False
 
     # Detailed formatter for file: include exact microsecond timestamps

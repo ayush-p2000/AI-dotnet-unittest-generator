@@ -1,7 +1,21 @@
+"""
+Method Chunking, Prioritization, and Dependency Skeletonization
+===============================================================
+Extracts C# methods with accurate lexical bounds, ranks methods for test coverage,
+and compacts dependency contracts without losing constructors or required properties.
+"""
+
+import bisect
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import List, Optional
+
+from testgen.csharp_lexer import (
+    find_matching_brace,
+    find_matching_paren,
+    find_statement_end,
+    mask_comments_and_strings,
+)
 
 
 @dataclass
@@ -13,6 +27,8 @@ class MethodChunk:
     generics: Optional[str]
     start_line: int
     end_line: int
+    start_char: int
+    end_char: int
     body: str
     full_text: str
     branch_count: int
@@ -20,14 +36,15 @@ class MethodChunk:
     has_try_catch: bool
     has_throw: bool
     is_public: bool
-    complexity_level: str  # "CRITICAL", "HIGH", "MEDIUM", "LOW"
-    priority_score: int    # 1 (lowest) to 5 (highest)
-    priority_label: str    # "CRITICAL", "HIGH", "NORMAL", "LOW", "TRIVIAL"
+    complexity_level: str        # "HIGH", "MEDIUM", "LOW"
+    base_priority_score: int     # 1 (lowest) to 4 (highest static)
+    base_priority_label: str     # "HIGH", "NORMAL", "LOW", "TRIVIAL"
+    priority_score: int          # 1 to 5 (may be promoted to 5 CRITICAL)
+    priority_label: str          # "CRITICAL", "HIGH", "NORMAL", "LOW", "TRIVIAL"
     uncovered_lines: List[int] = field(default_factory=list)
     coverage_focus: str = ""
 
 
-# Branch and decision-making keywords in C#
 BRANCH_KEYWORDS_RE = re.compile(
     r"\b(if|else\s+if|switch|case|catch|throw|while|for|foreach)\b",
     re.MULTILINE,
@@ -35,142 +52,29 @@ BRANCH_KEYWORDS_RE = re.compile(
 LOGICAL_OPS_RE = re.compile(r"(\?\?|\?\.|&&|\|\|)")
 TERNARY_RE = re.compile(r"\?[^:;\n]+\:")
 
+METHOD_MODS = r"(?:public|protected|internal|private|static|virtual|override|abstract|async|extern|new|sealed|readonly|partial|unsafe)"
+METHOD_HEADER_RE = re.compile(
+    rf"(?P<mods>(?:{METHOD_MODS}\s+)+)"
+    rf"(?P<return>(?:\([^)]+\)|[\w<>\[\],\.\?\s]+?))\s+"
+    rf"(?P<name>\w+)"
+    rf"(?P<generics><[^>{{}};()]+>)?\s*\(",
+    re.MULTILINE,
+)
+
 
 def count_branches(code: str) -> int:
     """Calculates branch and decision points in a C# code snippet."""
-    # Strip raw strings (C# 11+ / .NET 7/8/9), normal strings, char literals, and comments
-    cleaned = re.sub(r'(\$+)?\"{3,}.*?\"{3,}|".*?"|\'.*?\'|//.*|/\*.*?\*/', "", code, flags=re.DOTALL)
+    cleaned = mask_comments_and_strings(code)
     keywords = len(BRANCH_KEYWORDS_RE.findall(cleaned))
     logical = len(LOGICAL_OPS_RE.findall(cleaned))
     ternaries = len(TERNARY_RE.findall(cleaned))
     return keywords + logical + ternaries
 
 
-def find_matching_brace(text: str, open_index: int) -> int:
-    """Finds matching closing brace '}' for an opening brace '{', handling modern C# syntax."""
-    depth = 0
-    in_str = False
-    in_verbatim = False
-    in_char = False
-    in_line_comment = False
-    in_block_comment = False
-    i = open_index
-    length = len(text)
-
-    while i < length:
-        ch = text[i]
-        next_ch = text[i + 1] if i + 1 < length else ""
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-
-        if in_block_comment:
-            if ch == "*" and next_ch == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-
-        if in_verbatim:
-            if ch == '"':
-                if next_ch == '"':
-                    i += 2
-                    continue
-                in_verbatim = False
-            i += 1
-            continue
-
-        if in_str:
-            if ch == "\\" and next_ch:
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-
-        if in_char:
-            if ch == "\\" and next_ch:
-                i += 2
-                continue
-            if ch == "'":
-                in_char = False
-            i += 1
-            continue
-
-        # Check raw string literals (C# 11+ / .NET 7/8/9): """ ... """ or $$""" ... """
-        raw_start_m = re.match(r"^(\$+)?(\"{3,})", text[i:])
-        if raw_start_m:
-            quotes = raw_start_m.group(2)
-            quote_len = len(quotes)
-            start_offset = len(raw_start_m.group(0))
-            close_idx = text.find(quotes, i + start_offset)
-            if close_idx != -1:
-                i = close_idx + quote_len
-                continue
-            else:
-                break
-
-        # Check comment starts
-        if ch == "/" and next_ch == "/":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and next_ch == "*":
-            in_block_comment = True
-            i += 2
-            continue
-
-        # Check string starts
-        if ch == "@" and next_ch == '"':
-            in_verbatim = True
-            i += 2
-            continue
-        if ch == '$' and next_ch == '"':
-            in_str = True
-            i += 2
-            continue
-        if ch == '"':
-            in_str = True
-            i += 1
-            continue
-        if ch == "'":
-            in_char = True
-            i += 1
-            continue
-
-        # Brace matching
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-
-    return -1
-
-
-METHOD_SIG_RE = re.compile(
-    r"(?P<mods>(?:(?:public|protected|internal|private|static|virtual|override|abstract|async|extern|new|sealed|readonly)\s+)+)"
-    r"(?P<return>[\w<>\[\],\.\?\s]+?)\s+"
-    r"(?P<name>\w+)"
-    r"(?P<generics><[^>]+>)?"
-    r"\s*\((?P<params>[^)]*)\)"
-    r"\s*(?:where\s+[\w\s:<>,]+)?\s*"
-    r"(?P<opener>\{|=>)",
-    re.MULTILINE,
-)
-
-
 def extract_method_chunks(source_code: str, class_name: Optional[str] = None) -> List[MethodChunk]:
     """
-    Extracts all methods from C# source code with exact start/end line numbers,
-    bodies, and branch counts.
+    Extracts all methods from C# source code with exact line numbers, character spans,
+    bodies, and branch counts, ignoring comments and string literals.
     """
     chunks: List[MethodChunk] = []
     line_offsets = [0]
@@ -178,64 +82,84 @@ def extract_method_chunks(source_code: str, class_name: Optional[str] = None) ->
         line_offsets.append(m.end())
 
     def get_line_num(char_idx: int) -> int:
-        import bisect
         return bisect.bisect_right(line_offsets, char_idx)
 
-    for m in METHOD_SIG_RE.finditer(source_code):
+    masked = mask_comments_and_strings(source_code)
+    consumed_until = -1
+
+    for m in METHOD_HEADER_RE.finditer(masked):
+        if m.start() < consumed_until:
+            continue
+
         name = m.group("name")
         if class_name and name == class_name:
-            continue  # Constructors handled separately or skipped
+            continue
 
-        mods = (m.group("mods") or "").strip()
-        ret_type = (m.group("return") or "").strip()
-        params = (m.group("params") or "").strip()
+        mods = re.sub(r"\s+", " ", (m.group("mods") or "")).strip()
+        ret_type = re.sub(r"\s+", " ", (m.group("return") or "")).strip()
+        if ret_type in ("return", "throw", "new", "await", "yield") or name in ("if", "for", "while", "switch", "catch", "using", "lock"):
+            continue
+
+        open_paren_idx = m.end() - 1
+        close_paren_idx = find_matching_paren(source_code, open_paren_idx)
+        if close_paren_idx == -1:
+            continue
+
+        params = re.sub(r"\s+", " ", source_code[open_paren_idx + 1 : close_paren_idx]).strip()
         generics = m.group("generics")
-        opener = m.group("opener")
 
+        # Locate '{' or '=>' after optional 'where ...' constraint
+        tail_masked = masked[close_paren_idx + 1 :]
+        opener_m = re.match(r"^\s*(?:where\b[\s\S]*?)?(?P<opener>\{|=>)", tail_masked)
+        if not opener_m:
+            continue
+
+        opener = opener_m.group("opener")
+        opener_idx = close_paren_idx + 1 + opener_m.start("opener")
         start_char = m.start()
         start_line = get_line_num(start_char)
 
         if opener == "{":
-            open_idx = m.end() - 1
-            close_idx = find_matching_brace(source_code, open_idx)
+            close_idx = find_matching_brace(source_code, opener_idx)
             if close_idx == -1:
                 continue
             end_char = close_idx + 1
-            body = source_code[open_idx + 1:close_idx]
-            full_text = source_code[start_char:end_char]
+            body = source_code[opener_idx + 1 : close_idx]
         else:  # "=>"
-            # Expression-bodied method ends at next semicolon
-            semi_idx = source_code.find(";", m.end())
+            semi_idx = find_statement_end(source_code, opener_idx + 2)
             if semi_idx == -1:
                 continue
             end_char = semi_idx + 1
-            body = source_code[m.end():semi_idx]
-            full_text = source_code[start_char:end_char]
+            body = source_code[opener_idx + 2 : semi_idx]
 
-        end_line = get_line_num(end_char)
+        full_text = source_code[start_char:end_char]
+        end_line = get_line_num(max(start_char, end_char - 1))
+        consumed_until = end_char
+
+        masked_body = mask_comments_and_strings(body)
         branch_cnt = count_branches(body)
-        is_async = "async" in mods or "Task" in ret_type
-        has_try = "try" in body and "catch" in body
-        has_throw = "throw " in body
-        is_pub = "public" in mods or "internal" in mods
+        mod_tokens = set(mods.split())
+        is_async = "async" in mod_tokens or "Task" in ret_type or "ValueTask" in ret_type
+        has_try = bool(re.search(r"\btry\b", masked_body) and re.search(r"\bcatch\b", masked_body))
+        has_throw = bool(re.search(r"\bthrow\b", masked_body))
+        is_pub = "public" in mod_tokens or "internal" in mod_tokens
 
-        # Base complexity calculation
         if branch_cnt >= 4 or (has_try and branch_cnt >= 2) or (has_throw and branch_cnt >= 3):
             comp_level = "HIGH"
-            priority_score = 4
-            priority_label = "HIGH"
+            base_score = 4
+            base_label = "HIGH"
         elif branch_cnt >= 2 or is_async or has_throw:
             comp_level = "MEDIUM"
-            priority_score = 3
-            priority_label = "NORMAL"
+            base_score = 3
+            base_label = "NORMAL"
         elif branch_cnt == 1:
             comp_level = "LOW"
-            priority_score = 2
-            priority_label = "LOW"
+            base_score = 2
+            base_label = "LOW"
         else:
             comp_level = "LOW"
-            priority_score = 1
-            priority_label = "TRIVIAL"
+            base_score = 1
+            base_label = "TRIVIAL"
 
         chunks.append(MethodChunk(
             name=name,
@@ -245,6 +169,8 @@ def extract_method_chunks(source_code: str, class_name: Optional[str] = None) ->
             generics=generics,
             start_line=start_line,
             end_line=end_line,
+            start_char=start_char,
+            end_char=end_char,
             body=body,
             full_text=full_text,
             branch_count=branch_cnt,
@@ -253,8 +179,10 @@ def extract_method_chunks(source_code: str, class_name: Optional[str] = None) ->
             has_throw=has_throw,
             is_public=is_pub,
             complexity_level=comp_level,
-            priority_score=priority_score,
-            priority_label=priority_label,
+            base_priority_score=base_score,
+            base_priority_label=base_label,
+            priority_score=base_score,
+            priority_label=base_label,
         ))
 
     return chunks
@@ -266,25 +194,26 @@ def prioritize_methods(
     failing_tests: Optional[List[str]] = None,
 ) -> List[MethodChunk]:
     """
-    Ranks methods by priority. Methods containing uncovered lines or failing tests
-    are promoted to CRITICAL.
+    Ranks methods by priority. Resets dynamic priority from static base score first
+    so methods whose lines become covered are not stuck at CRITICAL on later iterations.
     """
     uncovered_set = set(uncovered_lines or [])
     failing_str = " ".join(failing_tests or []).lower()
 
     for chunk in chunks:
-        # Check uncovered lines inside this method
+        # Reset dynamic priority before recalculating for the current iteration
+        chunk.priority_score = chunk.base_priority_score
+        chunk.priority_label = chunk.base_priority_label
+
         method_uncovered = [
-            l for l in sorted(uncovered_set)
-            if chunk.start_line <= l <= chunk.end_line
+            line_num for line_num in sorted(uncovered_set)
+            if chunk.start_line <= line_num <= chunk.end_line
         ]
         chunk.uncovered_lines = method_uncovered
 
-        # Determine if failing tests mention this method
-        method_failed = chunk.name.lower() in failing_str
+        method_failed = bool(failing_str) and bool(re.search(rf"\b{re.escape(chunk.name.lower())}", failing_str))
 
-        # Generate actionable coverage focus directives
-        focus_items = []
+        focus_items: List[str] = []
         if method_uncovered:
             chunk.priority_score = 5
             chunk.priority_label = "CRITICAL"
@@ -311,15 +240,11 @@ def prioritize_methods(
 
         chunk.coverage_focus = "; ".join(focus_items)
 
-    # Sort descending by priority score, then by branch count
     return sorted(chunks, key=lambda c: (c.priority_score, c.branch_count), reverse=True)
 
 
 def build_priority_blueprint(chunks: List[MethodChunk]) -> str:
-    """
-    Produces a concise, actionable priority blueprint to guide the AI Author Agent
-    to focus tests on high-value and uncovered methods first.
-    """
+    """Produces a concise priority blueprint to guide the AI Author Agent."""
     if not chunks:
         return ""
 
@@ -345,67 +270,69 @@ def build_optimized_target_code(
     max_chars: int = 40000,
 ) -> str:
     """
-    Builds the optimized target source code block for the LLM.
-    - If focus_mode is True (e.g. Iteration 2+ with existing tests & uncovered lines):
-      Full code is retained ONLY for CRITICAL / UNCOVERED / HIGH priority methods,
-      while already-covered / low-priority methods are condensed into 1-line signatures.
-      This slashes token usage by 50-80% on retries while keeping 100% of context intact.
-    - If focus_mode is False:
-      Returns full source code with priority annotations.
+    Builds the target source code block for the LLM.
+    - When focus_mode=True and there are priority >= 4 methods, condenses already-covered
+      low-priority method bodies using exact character spans (in reverse order).
+    - Enforces `max_chars` cleanly.
     """
-    if not focus_mode or not chunks:
-        # Full code mode (iteration 1)
-        return source_code
-
-    # Check if there are critical / uncovered methods
-    critical_chunks = [c for c in chunks if c.priority_score >= 4]
-    if not critical_chunks:
-        return source_code
-
-    # In focus mode: replace bodies of non-critical methods with a concise placeholder
     optimized_code = source_code
-    # Process in reverse order of line index so string replacements don't shift offsets
-    sorted_for_replace = sorted(chunks, key=lambda c: c.start_line, reverse=True)
 
-    for c in sorted_for_replace:
-        if c.priority_score < 4 and len(c.full_text) > 80:
-            gen_part = c.generics or ""
-            compact_stub = (
-                f"{c.modifiers} {c.return_type} {c.name}{gen_part}({c.params})\n"
-                f"    {{\n        // [ALREADY COVERED / PASSING - Body omitted to optimize context]\n    }}"
-            )
-            optimized_code = optimized_code.replace(c.full_text, compact_stub, 1)
+    if focus_mode and chunks:
+        critical_chunks = [c for c in chunks if c.priority_score >= 4]
+        if critical_chunks:
+            sorted_for_replace = sorted(chunks, key=lambda c: c.start_char, reverse=True)
+            for c in sorted_for_replace:
+                if c.priority_score < 4 and len(c.full_text) > 80:
+                    if 0 <= c.start_char < c.end_char <= len(optimized_code):
+                        gen_part = c.generics or ""
+                        compact_stub = (
+                            f"{c.modifiers} {c.return_type} {c.name}{gen_part}({c.params})\n"
+                            f"    {{\n        // [ALREADY COVERED / PASSING - Body omitted to optimize context]\n    }}"
+                        )
+                        optimized_code = (
+                            optimized_code[: c.start_char]
+                            + compact_stub
+                            + optimized_code[c.end_char :]
+                        )
+
+    if max_chars > 0 and len(optimized_code) > max_chars:
+        optimized_code = optimized_code[:max_chars] + "\n// ... [Target source truncated at max_chars]"
 
     return optimized_code
 
 
+def _is_dbcontext_class(raw_code: str, name: str) -> bool:
+    """Returns True only if the type itself inherits from DbContext / IdentityDbContext."""
+    masked = mask_comments_and_strings(raw_code)
+    pattern = rf"\bclass\s+{re.escape(name)}\b[^\{{\n]*:\s*[^\{{\n]*\b(?:Identity)?DbContext\b"
+    return bool(re.search(pattern, masked))
+
+
 def skeletonize_dependency(raw_code: str, kind: str, name: str) -> str:
     """
-    Transforms a raw C# dependency file (which may contain 300+ lines of internal
-    database configurations, private methods, or SQL statements) into a clean,
-    compact API contract skeleton.
-    Slashes prompt token usage by up to 85% while giving the AI cleaner contracts.
+    Transforms a dependency C# file into a clean, compact API contract skeleton
+    preserving constructors, required/public properties, and public method signatures.
     """
     lines = raw_code.splitlines()
+    masked = mask_comments_and_strings(raw_code)
 
-    # For very short files (< 20 lines) or enums, keep as is
-    if len(lines) <= 20 or "enum " in raw_code:
+    # Keep short files or enum-only files intact
+    if len(lines) <= 25 or re.search(r"^\s*(?:public|internal|private|protected)?\s*enum\s+", masked, re.MULTILINE):
         return raw_code.strip()
 
-    usings = [l.strip() for l in lines if l.strip().startswith("using ")]
+    usings = [l.strip() for l in lines if l.strip().startswith(("using ", "global using "))]
     ns = [l.strip() for l in lines if l.strip().startswith("namespace ")]
 
-    # 1. DbContext: retain only class header and DbSet<T> properties
-    if "DbContext" in name or "DbContext" in raw_code:
+    # 1. DbContext: retain class header and DbSet<T> properties
+    if _is_dbcontext_class(raw_code, name):
         db_lines = []
-        for l in usings[:6]:
-            db_lines.append(l)
+        db_lines.extend(usings[:6])
         if ns:
             db_lines.append("\n" + ns[0] + "\n")
 
         for l in lines:
             st = l.strip()
-            if "class " in st and "DbContext" in st:
+            if "class " in st and name in st:
                 db_lines.append(st if "{" in st else st + " {")
             elif "DbSet<" in st:
                 db_lines.append("    " + st)
@@ -414,54 +341,96 @@ def skeletonize_dependency(raw_code: str, kind: str, name: str) -> str:
         db_lines.append("}")
         return "\n".join(db_lines)
 
-    # 2. General Classes & Services
-    header_lines = []
-    in_header = False
-    for l in lines:
-        st = l.strip()
-        if any(kw in st for kw in ["class ", "interface ", "record ", "struct "]):
-            in_header = True
-        if in_header:
-            header_lines.append(l)
-            if "{" in st or st.endswith(";"):
-                break
+    # 2. General Classes, Interfaces, Records, Structs
+    from testgen.scanner import (
+        extract_constructors_from_body,
+        extract_fields_and_constants,
+        extract_properties,
+        extract_types_with_bodies,
+    )
 
-    # Extract public properties
-    pub_properties = []
-    for l in lines:
-        st = l.strip()
-        if ("{ get;" in st or "{ get }" in st) and "public" in st and "(" not in st:
-            pub_properties.append("    " + st)
+    parsed_types = extract_types_with_bodies(raw_code)
+    target_type = next((t for t in parsed_types if t["name"] == name), parsed_types[0] if parsed_types else None)
 
-    # Extract public methods
-    methods = extract_method_chunks(raw_code, class_name=name)
-    pub_methods = [m for m in methods if m.is_public]
+    if not target_type:
+        return raw_code.strip()
+
+    # Bodyless record/interface (e.g. `public record OrderDto(int Id, string Name);`)
+    if not target_type["body"].strip() and target_type["primary_ctor_params"]:
+        parts = []
+        if usings:
+            parts.append("\n".join(usings[:8]))
+        if ns:
+            parts.append(ns[0])
+        mods = f"{target_type['modifiers']} " if target_type["modifiers"] else ""
+        gens = target_type["generics"] or ""
+        bases = f" : {', '.join(target_type['bases'])}" if target_type["bases"] else ""
+        parts.append(f"{mods}{target_type['kind']} {target_type['name']}{gens}({target_type['primary_ctor_params']}){bases};")
+        return "\n\n".join(parts)
+
+    mods = f"{target_type['modifiers']} " if target_type["modifiers"] else ""
+    gens = target_type["generics"] or ""
+    p_ctor = f"({target_type['primary_ctor_params']})" if target_type["primary_ctor_params"] else ""
+    bases = f" : {', '.join(target_type['bases'])}" if target_type["bases"] else ""
+    header = f"{mods}{target_type['kind']} {target_type['name']}{gens}{p_ctor}{bases}\n{{"
+
+    body = target_type["body"]
+    ctors = [
+        c for c in extract_constructors_from_body(target_type["name"], "", body)
+        if "private" not in c["modifiers"].split()
+    ]
+    props = [
+        p for p in extract_properties(body)
+        if target_type["kind"] == "interface" or "public" in p["modifiers"].split() or "internal" in p["modifiers"].split() or "required" in p["modifiers"].split()
+    ]
+    consts = [
+        f for f in extract_fields_and_constants(body)
+        if f.get("is_const") or ("public" in f["modifiers"].split() and f.get("is_static"))
+    ]
+    methods = extract_method_chunks(body, class_name=target_type["name"])
+    pub_methods = [m for m in methods if m.is_public or target_type["kind"] == "interface"]
+
+    body_items: List[str] = []
+    if consts:
+        body_items.append("    // Constants / Static Fields")
+        for f in consts[:15]:
+            val_part = f" = {f['value']}" if f.get("value") else ""
+            body_items.append(f"    {f['modifiers']} {f['type']} {f['name']}{val_part};")
+
+    if ctors:
+        body_items.append("    // Constructors")
+        for c in ctors[:8]:
+            c_mods = f"{c['modifiers']} " if c["modifiers"] else ""
+            body_items.append(f"    {c_mods}{target_type['name']}({c['params']});")
+
+    if props:
+        body_items.append("    // Properties")
+        for p in props[:30]:
+            acc = []
+            if p["has_getter"]:
+                acc.append("get;")
+            if p["has_setter"]:
+                acc.append("set;")
+            acc_str = f"{{ {' '.join(acc)} }}" if acc else "{ get; set; }"
+            p_mods = f"{p['modifiers']} " if p["modifiers"] else ""
+            body_items.append(f"    {p_mods}{p['type']} {p['name']} {acc_str}")
+
+    if pub_methods:
+        body_items.append("    // Method Signatures")
+        for m in pub_methods:
+            gen_part = m.generics or ""
+            m_mods = f"{m.modifiers} " if m.modifiers else ""
+            body_items.append(f"    {m_mods}{m.return_type} {m.name}{gen_part}({m.params});")
+
+    if not body_items:
+        return raw_code.strip()
 
     skeleton_parts = []
     if usings:
         skeleton_parts.append("\n".join(usings[:8]))
     if ns:
         skeleton_parts.append(ns[0])
-
-    if header_lines:
-        skeleton_parts.append("\n".join(header_lines))
-    else:
-        skeleton_parts.append(f"public {kind} {name}\n{{")
-
-    body_items = []
-    if pub_properties:
-        body_items.append("    // Properties")
-        body_items.extend(pub_properties[:20])
-
-    if pub_methods:
-        body_items.append("    // Public Method Signatures")
-        for m in pub_methods:
-            gen_part = m.generics or ""
-            body_items.append(f"    {m.modifiers} {m.return_type} {m.name}{gen_part}({m.params});")
-
-    if body_items:
-        skeleton_parts.append("\n".join(body_items))
-        skeleton_parts.append("}")
-        return "\n\n".join(skeleton_parts)
-
-    return raw_code.strip()
+    skeleton_parts.append(header)
+    skeleton_parts.append("\n".join(body_items))
+    skeleton_parts.append("}")
+    return "\n\n".join(skeleton_parts)

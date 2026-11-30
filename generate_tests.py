@@ -1,34 +1,26 @@
 """
-CLI entry point for the AI-powered C# test generator.
-Works on any .NET 8 C# project -- no project-specific hardcoding.
-
-Usage:
-    python generate_tests.py <FileToTest.cs>
-    python generate_tests.py <FileToTest.cs> --manifest scan_output.json
-    python generate_tests.py <FileToTest.cs> --project MyApp
-    python generate_tests.py <FileToTest.cs> --model gemini-3.6-flash --coverage 90 --retries 4
+CLI entry point for the AI-powered C# unit test generator (.NET 8 & .NET 10+).
 """
+
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
-import os
 
 try:
     from testgen.agent_loop import TestGenLoop
-    from testgen.author import AllKeysRateLimitedError
+    from testgen.author import ModelNotConfiguredError, ModelRateLimitError
     from testgen.context import ContextBuilder
     from testgen.logger import get_current_log_file, get_logger, setup_logger
+    from testgen.scaffold import scaffold_test_project
 except KeyboardInterrupt:
     print("\n\n[STOPPED] Execution cancelled by user (Ctrl+C). Exiting cleanly.")
     sys.exit(130)
 
 
 def find_project(manifest: dict, project_hint: str = None) -> dict:
-    """Select the source project from the manifest.
-    If --project is given, match by name (case-insensitive).
-    Otherwise, auto-select if there is exactly one non-test project.
-    """
+    """Select the source project from the manifest."""
     logger = get_logger()
     projects = manifest.get("projects", [])
     if not projects:
@@ -46,7 +38,6 @@ def find_project(manifest: dict, project_hint: str = None) -> dict:
     if len(projects) == 1:
         return projects[0]
 
-    # Multiple projects -- list them and ask user to pick
     logger.info("[INFO] Multiple projects found in manifest:")
     for i, p in enumerate(projects, 1):
         logger.info(f"  {i}. {p['project_name']} ({p['csproj']})")
@@ -54,18 +45,17 @@ def find_project(manifest: dict, project_hint: str = None) -> dict:
     sys.exit(1)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="AI-powered C# unit test generator (any .NET 8 project)")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AI-powered C# unit test generator (.NET 8 & .NET 10+)")
     parser.add_argument("target_file", help="Name or relative path of the C# file to generate tests for")
-    parser.add_argument("--manifest", default="scan_output.json", help="Path to the scan manifest JSON (default: scan_output.json)")
+    parser.add_argument("--manifest", default="scan_output.json", help="Path to scan manifest JSON (default: scan_output.json)")
     parser.add_argument("--project", default=None, help="Project name when manifest has multiple projects")
-    parser.add_argument("--provider", default="gemini", choices=["gemini"], help="AI provider agent (default: gemini)")
-    parser.add_argument("--model", default=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), help="Model name (default: gemini-2.5-flash)")
+    parser.add_argument("--provider", default="custom", choices=["custom"], help="AI provider (default: custom)")
+    parser.add_argument("--model", default=os.environ.get("CUSTOM_MODEL_NAME", "custom-model"), help="Custom model identifier")
     parser.add_argument("--coverage", type=float, default=90.0, help="Target coverage %% (default: 90)")
     parser.add_argument("--retries", type=int, default=4, help="Max author/critic iterations (default: 4)")
     args = parser.parse_args()
 
-    # Initialize centralized logger to Documents/Logs/
     target_stem = Path(args.target_file).stem
     logger = setup_logger(session_name=f"testgen_{target_stem}")
 
@@ -81,6 +71,10 @@ def main():
     root = Path(manifest["root"]).resolve()
     project_name = project["project_name"]
     test_csproj = root / "tests" / f"{project_name}.Tests" / f"{project_name}.Tests.csproj"
+
+    if not test_csproj.exists():
+        logger.info(f"[INFO] Test project not found at {test_csproj}. Scaffolding...")
+        test_csproj = Path(scaffold_test_project(str(root), project["csproj"], project_name)).resolve()
 
     context_builder = ContextBuilder(manifest)
     loop = TestGenLoop(
@@ -99,11 +93,13 @@ def main():
         logger.info(json.dumps(result, indent=2))
         logger.info(f"[LOG SAVED] Log file written to: {get_current_log_file()}")
         logger.info("=" * 50)
-    except AllKeysRateLimitedError:
-        logger.warning("\n[RATE LIMIT EXHAUSTED] All API keys have hit their daily quota limit.")
+    except ModelNotConfiguredError as e:
+        logger.error(f"\n[CUSTOM MODEL NOT IMPLEMENTED] {e}")
+        sys.exit(2)
+    except ModelRateLimitError:
+        logger.warning("\n[RATE LIMIT EXHAUSTED] Custom model rate/quota limit reached.")
         logger.info(f"Progress has been logged to: {get_current_log_file()}")
-        logger.info("Run again later to resume!")
-        sys.exit(0)
+        sys.exit(1)
     except KeyboardInterrupt:
         logger.warning("\n[STOPPED] Test generation interrupted by user (Ctrl+C).")
         logger.info(f"Log file written to: {get_current_log_file()}")

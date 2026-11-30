@@ -59,6 +59,9 @@ namespace RoslynScanner
         [JsonPropertyName("file_name")]
         public string FileName { get; set; } = string.Empty;
 
+        [JsonPropertyName("relative_path")]
+        public string RelativePath { get; set; } = string.Empty;
+
         [JsonPropertyName("path")]
         public string Path { get; set; } = string.Empty;
 
@@ -205,6 +208,17 @@ namespace RoslynScanner
             ".Designer.cs", ".g.cs", ".g.i.cs", "AssemblyInfo.cs"
         };
 
+        private static readonly HashSet<string> TestPackageNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Microsoft.NET.Test.Sdk",
+            "xunit",
+            "xunit.v3",
+            "NUnit",
+            "MSTest.TestFramework",
+            "MSTest.TestAdapter",
+            "TUnit"
+        };
+
         public static int Main(string[] args)
         {
             if (args.Length == 0)
@@ -263,9 +277,13 @@ namespace RoslynScanner
 
         public static Manifest Scan(string targetPath)
         {
+            string scanRoot = File.Exists(targetPath)
+                ? (Path.GetDirectoryName(targetPath) ?? targetPath)
+                : targetPath;
+
             var manifest = new Manifest
             {
-                Root = targetPath
+                Root = scanRoot
             };
 
             var csprojFiles = FindCsprojFiles(targetPath);
@@ -278,6 +296,7 @@ namespace RoslynScanner
                 }
 
                 var (targetFramework, packages, projectReferences) = ParseCsprojMetadata(csproj);
+                var projectDir = Path.GetDirectoryName(csproj) ?? scanRoot;
                 var csFiles = FindCsFilesForProject(csproj);
 
                 var proj = new ProjectInfo
@@ -293,7 +312,7 @@ namespace RoslynScanner
                 {
                     try
                     {
-                        var fileInfo = ParseCsFile(csFile);
+                        var fileInfo = ParseCsFile(csFile, projectDir);
                         proj.Files.Add(fileInfo);
                     }
                     catch (Exception ex)
@@ -311,10 +330,14 @@ namespace RoslynScanner
         private static List<string> FindCsprojFiles(string root)
         {
             var results = new List<string>();
-            if (File.Exists(root) && root.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+            if (File.Exists(root))
             {
-                results.Add(root);
-                return results;
+                if (root.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                {
+                    results.Add(root);
+                    return results;
+                }
+                root = Path.GetDirectoryName(root) ?? root;
             }
 
             if (!Directory.Exists(root))
@@ -322,21 +345,24 @@ namespace RoslynScanner
                 return results;
             }
 
-            void Recurse(string dir)
+            void Recurse(string dir, bool isRoot)
             {
-                var dirName = Path.GetFileName(dir);
-                if (ExcludeDirs.Contains(dirName)) return;
+                if (!isRoot)
+                {
+                    var dirName = Path.GetFileName(dir);
+                    if (ExcludeDirs.Contains(dirName)) return;
+                }
 
                 try
                 {
-                    foreach (var file in Directory.GetFiles(dir, "*.csproj"))
+                    foreach (var file in Directory.GetFiles(dir, "*.csproj").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                     {
                         results.Add(file);
                     }
 
-                    foreach (var sub in Directory.GetDirectories(dir))
+                    foreach (var sub in Directory.GetDirectories(dir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
                     {
-                        Recurse(sub);
+                        Recurse(sub, false);
                     }
                 }
                 catch
@@ -345,7 +371,7 @@ namespace RoslynScanner
                 }
             }
 
-            Recurse(root);
+            Recurse(root, true);
             return results;
         }
 
@@ -356,14 +382,17 @@ namespace RoslynScanner
             if (string.IsNullOrEmpty(projectDir) || !Directory.Exists(projectDir))
                 return results;
 
-            void Recurse(string dir)
+            void Recurse(string dir, bool isRoot)
             {
-                var dirName = Path.GetFileName(dir);
-                if (ExcludeDirs.Contains(dirName)) return;
+                if (!isRoot)
+                {
+                    var dirName = Path.GetFileName(dir);
+                    if (ExcludeDirs.Contains(dirName)) return;
+                }
 
                 try
                 {
-                    foreach (var file in Directory.GetFiles(dir, "*.cs"))
+                    foreach (var file in Directory.GetFiles(dir, "*.cs").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                     {
                         var fileName = Path.GetFileName(file);
                         if (ExcludeSuffixes.Any(suffix => fileName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)))
@@ -373,9 +402,9 @@ namespace RoslynScanner
                         results.Add(file);
                     }
 
-                    foreach (var sub in Directory.GetDirectories(dir))
+                    foreach (var sub in Directory.GetDirectories(dir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
                     {
-                        Recurse(sub);
+                        Recurse(sub, false);
                     }
                 }
                 catch
@@ -384,23 +413,52 @@ namespace RoslynScanner
                 }
             }
 
-            Recurse(projectDir);
+            Recurse(projectDir, true);
             return results;
         }
 
         private static bool IsTestProject(string csprojPath)
         {
+            string name = Path.GetFileNameWithoutExtension(csprojPath).ToLowerInvariant();
+            if (name.EndsWith(".tests") || name.EndsWith(".test") || name.EndsWith(".unittests")
+                || name.EndsWith(".unittest") || name.EndsWith(".integrationtests"))
+            {
+                return true;
+            }
+
             try
             {
-                string text = File.ReadAllText(csprojPath).ToLowerInvariant();
-                if (text.Contains("microsoft.net.test.sdk")) return true;
-                if (text.Replace(" ", "").Contains("<istestproject>true</istestproject>")) return true;
-                if (text.Contains("xunit") || text.Contains("nunit") || text.Contains("mstest")) return true;
-            }
-            catch { }
+                var doc = XDocument.Load(csprojPath);
+                var sdk = doc.Root?.Attribute("Sdk")?.Value ?? string.Empty;
+                if (sdk.Equals("Microsoft.NET.Sdk.Web", StringComparison.OrdinalIgnoreCase)
+                    || sdk.Equals("Microsoft.NET.Sdk.Worker", StringComparison.OrdinalIgnoreCase)
+                    || sdk.Equals("Microsoft.NET.Sdk.BlazorWebAssembly", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
 
-            string name = Path.GetFileNameWithoutExtension(csprojPath).ToLowerInvariant();
-            return name.EndsWith("tests") || name.EndsWith("test") || name.Contains(".tests.") || name.Contains(".test.");
+                var isTestProp = doc.Descendants()
+                    .FirstOrDefault(e => e.Name.LocalName.Equals("IsTestProject", StringComparison.OrdinalIgnoreCase));
+                if (isTestProp != null && isTestProp.Value.Trim().Equals("true", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                foreach (var pkg in doc.Descendants().Where(e => e.Name.LocalName.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var inc = pkg.Attribute("Include")?.Value ?? pkg.Attribute("Update")?.Value ?? string.Empty;
+                    if (TestPackageNames.Contains(inc.Trim()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Warning: Could not inspect {csprojPath} for test markers: {ex.Message}");
+            }
+
+            return false;
         }
 
         private static (string TargetFramework, List<PackageInfo> Packages, List<string> ProjectReferences) ParseCsprojMetadata(string csprojPath)
@@ -412,45 +470,49 @@ namespace RoslynScanner
             try
             {
                 var doc = XDocument.Load(csprojPath);
-                var tfElem = doc.Descendants("TargetFramework").FirstOrDefault();
+                var tfElem = doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase));
                 if (tfElem != null && !string.IsNullOrWhiteSpace(tfElem.Value))
                 {
                     targetFramework = tfElem.Value.Trim();
                 }
                 else
                 {
-                    var tfsElem = doc.Descendants("TargetFrameworks").FirstOrDefault();
+                    var tfsElem = doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase));
                     if (tfsElem != null && !string.IsNullOrWhiteSpace(tfsElem.Value))
                     {
                         targetFramework = tfsElem.Value.Trim();
                     }
                 }
 
-                foreach (var pkg in doc.Descendants("PackageReference"))
+                foreach (var pkg in doc.Descendants().Where(e => e.Name.LocalName.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)))
                 {
                     var inc = pkg.Attribute("Include")?.Value ?? pkg.Attribute("Update")?.Value;
                     if (!string.IsNullOrEmpty(inc))
                     {
-                        var ver = pkg.Attribute("Version")?.Value ?? pkg.Element("Version")?.Value ?? "";
-                        packages.Add(new PackageInfo { Name = inc, Version = ver });
+                        var verElem = pkg.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("Version", StringComparison.OrdinalIgnoreCase));
+                        var ver = pkg.Attribute("Version")?.Value ?? verElem?.Value ?? string.Empty;
+                        packages.Add(new PackageInfo { Name = inc.Trim(), Version = ver.Trim() });
                     }
                 }
 
-                foreach (var pr in doc.Descendants("ProjectReference"))
+                foreach (var pr in doc.Descendants().Where(e => e.Name.LocalName.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
                 {
                     var inc = pr.Attribute("Include")?.Value;
                     if (!string.IsNullOrEmpty(inc))
                     {
-                        projectReferences.Add(inc);
+                        projectReferences.Add(inc.Trim());
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Warning: Failed to parse csproj metadata in {csprojPath}: {ex.Message}");
+            }
 
             return (targetFramework, packages, projectReferences);
         }
 
-        private static FileInfoModel ParseCsFile(string filePath)
+        private static FileInfoModel ParseCsFile(string filePath, string projectDir)
         {
             string text = File.ReadAllText(filePath);
             var tree = CSharpSyntaxTree.ParseText(text);
@@ -472,12 +534,28 @@ namespace RoslynScanner
                 }
             }
 
-            // Usings
-            var usings = root.Usings.Select(u => u.Name?.ToString() ?? "").Where(u => !string.IsNullOrEmpty(u)).Distinct().ToList();
+            // Usings (top-level and namespace-scoped)
+            var usings = root.DescendantNodes()
+                .OfType<UsingDirectiveSyntax>()
+                .Select(u => u.Name?.ToString() ?? string.Empty)
+                .Where(u => !string.IsNullOrEmpty(u))
+                .Distinct()
+                .ToList();
+
+            string relPath;
+            try
+            {
+                relPath = Path.GetRelativePath(projectDir, filePath).Replace('\\', '/');
+            }
+            catch
+            {
+                relPath = Path.GetFileName(filePath);
+            }
 
             var fileModel = new FileInfoModel
             {
                 FileName = Path.GetFileName(filePath),
+                RelativePath = relPath,
                 Path = filePath,
                 Namespace = ns,
                 Usings = usings
@@ -547,7 +625,7 @@ namespace RoslynScanner
                 return typeModel;
             }
 
-            // Check primary constructor (C# 12 / record)
+            // Primary constructor (C# 12+ class/struct/record)
             if (typeDecl.ParameterList != null)
             {
                 string pStr = string.Join(", ", typeDecl.ParameterList.Parameters.Select(p => p.ToString()));

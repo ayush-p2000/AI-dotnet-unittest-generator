@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Launcher for Nemotron C# Studio Web UI.
-Starts the local backend server and automatically opens the UI in your default browser.
+Launcher for C# TestGen Studio Web UI.
+Starts the local backend server and automatically opens the UI in the default browser.
 """
 
 import argparse
@@ -25,8 +25,8 @@ def find_free_port(preferred_port: int = 5000) -> int:
             return s.getsockname()[1]
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Start Nemotron C# Studio Web UI")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Start C# TestGen Studio Web UI")
     parser.add_argument("--port", type=int, default=5000, help="Port to run the UI server on (default: 5000)")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open the browser")
     args = parser.parse_args()
@@ -34,16 +34,15 @@ def main():
     port = find_free_port(args.port)
     url = f"http://127.0.0.1:{port}"
 
-    print("======================================================================")
-    print("  STARTING NEMOTRON C# STUDIO (AI TEST GEN & SONAR RESOLVER)")
-    print("======================================================================")
+    print("=" * 70)
+    print("  STARTING C# TESTGEN STUDIO (AI UNIT TEST GENERATOR)")
+    print("=" * 70)
     print(f"  Web Interface: {url}")
     print("  Press Ctrl+C to stop the server at any time.")
-    print("======================================================================")
+    print("=" * 70)
 
-    # Launch browser after slight delay
     if not args.no_browser:
-        def open_browser():
+        def open_browser() -> None:
             time.sleep(1.0)
             webbrowser.open_new_tab(url)
 

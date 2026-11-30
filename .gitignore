@@ -21,6 +21,7 @@ build/
 # Local TestGen Checkpoints, Manifests & Reports
 .testgen_state.json
 .testgen_state.json.tmp
+.testgen_logs/
 scan_output.json
 batch_report.json
 *.log

@@ -1,348 +1,505 @@
+"""
+C# Project & Solution Scanner (Roslyn + Built-in Regex Fallback)
+=================================================================
+Scans .NET 8 and .NET 10+ projects/solutions and emits a structured manifest
+including projects, dependencies, files, declared types, and a symbol table.
+"""
+
 import json
+import os
 import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from testgen.dotnet import find_dotnet, get_dotnet_cmd
+from testgen.csharp_lexer import (
+    find_matching_brace,
+    find_matching_paren,
+    find_statement_end,
+    mask_comments_and_strings,
+)
+from testgen.dotnet import find_dotnet, is_supported_tfm, select_supported_tfm
 from testgen.logger import get_logger
 
 EXCLUDE_DIRS = {
     "bin", "obj", ".venv", ".git", ".github", ".vs", "node_modules", "packages",
-    "tests", "test", "samples", "sample", "benchmarks", "benchmark", "demos", "demo", "docs"
+    "tests", "test", "samples", "sample", "benchmarks", "benchmark", "demos", "demo", "docs",
 }
+EXCLUDE_DIRS_LOWER = {d.lower() for d in EXCLUDE_DIRS}
 EXCLUDE_FILE_SUFFIXES = (".Designer.cs", ".g.cs", ".g.i.cs", "AssemblyInfo.cs")
 
-# Regex for namespaces and usings
+TEST_PACKAGE_NAMES = {
+    "microsoft.net.test.sdk",
+    "xunit",
+    "xunit.v3",
+    "nunit",
+    "mstest.testframework",
+    "mstest.testadapter",
+    "tunit",
+}
+
 NAMESPACE_RE = re.compile(r"(?:^|\s)namespace\s+([\w\.]+)", re.MULTILINE)
 USING_RE = re.compile(r"(?:^|\s)(?:global\s+)?using\s+(?:static\s+)?(?:[\w\.]+\s*=\s*)?([\w\.]+)\s*;", re.MULTILINE)
 
-# Type declaration: modifiers, kind, name, optional generics, optional primary ctor, optional bases, and open brace or semicolon
-TYPE_DECL_RE = re.compile(
-    r"(?P<mods>(?:public|internal|private|protected|static|sealed|abstract|partial|readonly)\s+)*"
-    r"(?P<kind>class|interface|struct|record(?:\s+class|\s+struct)?|enum)\s+"
+TYPE_MODS = r"(?:public|internal|private|protected|static|sealed|abstract|partial|readonly|ref|file|new|unsafe)"
+TYPE_DECL_HEADER_RE = re.compile(
+    rf"(?P<mods>(?:{TYPE_MODS}\s+)*)"
+    rf"(?P<kind>class|interface|struct|record(?:\s+class|\s+struct)?|enum)\s+"
+    rf"(?P<name>\w+)"
+    rf"(?P<generics><[^>{{;]+>)?"
+    rf"\s*(?P<after>\(|:|\{{|;|where\b)",
+    re.MULTILINE,
+)
+
+MEMBER_MODS = r"(?:public|protected|internal|private|static|virtual|override|abstract|async|extern|new|sealed|readonly|partial|unsafe|required|volatile|const)"
+
+METHOD_HEADER_RE = re.compile(
+    rf"(?P<mods>(?:{MEMBER_MODS}\s+)+)"
+    rf"(?P<return>(?:\([^)]+\)|[\w<>\[\],\.\?\s]+?))\s+"
+    rf"(?P<name>\w+)"
+    rf"(?P<generics><[^>{{}};()]+>)?\s*\(",
+    re.MULTILINE,
+)
+
+INTERFACE_METHOD_HEADER_RE = re.compile(
+    r"^[ \t]*(?P<return>(?:\([^)]+\)|[\w<>\[\],\.\?\s]+?))\s+"
     r"(?P<name>\w+)"
-    r"(?P<generics><[^>]+>)?"
-    r"(?:\s*\((?P<primary_ctor>[^)]*)\))?"
-    r"(?:\s*:\s*(?P<bases>[^\{;]+))?"
-    r"\s*(?P<open>\{|;)",
+    r"(?P<generics><[^>\{;()]+>)?\s*\(",
     re.MULTILINE,
 )
 
-# Method regex (block body or expression body)
-METHOD_RE = re.compile(
-    r"(?P<mods>(?:public|protected|internal|private|static|virtual|override|abstract|async|extern|new)\s+)+"
-    r"(?P<return>[\w<>\[\],\.\?\s]+?)\s+"
-    r"(?P<name>\w+)"
-    r"(?P<generics><[^>]+>)?"
-    r"\s*\((?P<params>[^)]*)\)"
-    r"\s*(?:where\s+[\w\s:<>,]+)?\s*"
-    r"(?:\{|=>)",
+CONSTRUCTOR_HEADER_RE = re.compile(
+    r"(?P<mods>(?:public|protected|internal|private|static)\s+)+"
+    r"(?P<name>\w+)\s*\(",
     re.MULTILINE,
 )
 
-# Interface method regex
-INTERFACE_METHOD_RE = re.compile(
-    r"^\s*(?P<return>[\w<>\[\],\.\?\s]+?)\s+"
-    r"(?P<name>\w+)"
-    r"(?P<generics><[^>]+>)?"
-    r"\s*\((?P<params>[^)]*)\)\s*"
-    r"(?:where\s+[\w\s:<>,]+)?\s*;",
+PROPERTY_HEADER_RE = re.compile(
+    rf"^[ \t]*(?P<mods>(?:{MEMBER_MODS}\s+)+)"
+    rf"(?P<type>(?:\([^)]+\)|[\w<>\[\],\.\?\s]+?))\s+"
+    rf"(?P<name>\w+)\s*"
+    rf"(?P<opener>\{{|=>|=)",
     re.MULTILINE,
 )
 
-# Constructor regex
-CONSTRUCTOR_RE = re.compile(
-    r"(?P<mods>(?:public|protected|internal|private)\s+)"
-    r"(?P<name>\w+)\s*"
-    r"\((?P<params>[^)]*)\)\s*"
-    r"(?::\s*(?:this|base)\s*\([^)]*\)\s*)?"
-    r"(?:\{|=>)",
-    re.MULTILINE,
-)
-
-# Property regex: matches auto-properties, full properties, and expression-bodied properties
-PROPERTY_RE = re.compile(
-    r"^\s*(?P<mods>(?:public|protected|internal|private|static|virtual|override|abstract|required|readonly)\s+)+"
-    r"(?P<type>[\w<>\[\],\.\?\s]+?)\s+"
-    r"(?P<name>\w+)\s*"
-    r"(?:\{\s*(?P<accessors>[^}]+)\s*\}|=>\s*(?P<expr>[^;]+);|=(?P<init_val>[^;]+);)",
-    re.MULTILINE,
-)
-
-# Constant / Field regex
 FIELD_RE = re.compile(
-    r"^\s*(?P<mods>(?:public|protected|internal|private|static|readonly|const|volatile)\s+)+"
-    r"(?P<type>[\w<>\[\],\.\?\s]+?)\s+"
-    r"(?P<name>\w+)\s*"
-    r"(?:=\s*(?P<val>[^;]+))?\s*;",
+    rf"^[ \t]*(?P<mods>(?:{MEMBER_MODS}\s+)+)"
+    rf"(?P<type>(?:\([^)]+\)|[\w<>\[\],\.\?\s]+?))\s+"
+    rf"(?P<name>\w+)\s*"
+    rf"(?:=\s*(?P<val>[^;]+))?\s*;",
     re.MULTILINE,
 )
-
-# Enum member regex
-ENUM_MEMBER_RE = re.compile(
-    r"^\s*(?P<name>\w+)(?:\s*=\s*(?P<value>[^,\n\r]+))?",
-    re.MULTILINE,
-)
-
-
-def find_matching_brace(text: str, open_index: int) -> int:
-    """
-    Given the index of an opening '{', return the index of its matching '}'.
-    Bug 5 fix: Properly handles verbatim strings (@"..."), interpolated strings, and normal strings.
-    """
-    depth = 0
-    in_string = False
-    in_verbatim_string = False
-    in_char = False
-    in_line_comment = False
-    in_block_comment = False
-    quote_char = ""
-    i = open_index
-    length = len(text)
-
-    while i < length:
-        ch = text[i]
-        prev_ch = text[i - 1] if i > 0 else ""
-        next_ch = text[i + 1] if i + 1 < length else ""
-
-        # Handle line comments
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-
-        # Handle block comments
-        if in_block_comment:
-            if ch == "*" and next_ch == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-
-        # Check comment starts when outside strings
-        if not in_string and not in_verbatim_string and not in_char:
-            if ch == "/" and next_ch == "/":
-                in_line_comment = True
-                i += 2
-                continue
-            if ch == "/" and next_ch == "*":
-                in_block_comment = True
-                i += 2
-                continue
-
-            # Check verbatim string start: @" or $@'
-            if ch == "@" and next_ch == '"':
-                in_verbatim_string = True
-                i += 2
-                continue
-            if ch == "$" and next_ch == "@" and i + 2 < length and text[i + 2] == '"':
-                in_verbatim_string = True
-                i += 3
-                continue
-
-            # Check normal string or char
-            if ch == '"':
-                in_string = True
-                quote_char = '"'
-                i += 1
-                continue
-            elif ch == "'":
-                in_char = True
-                quote_char = "'"
-                i += 1
-                continue
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return i
-            i += 1
-            continue
-
-        # Handle verbatim string end ("" escapes quote in verbatim)
-        if in_verbatim_string:
-            if ch == '"':
-                if next_ch == '"':
-                    i += 2  # Escaped double quote
-                    continue
-                else:
-                    in_verbatim_string = False
-            i += 1
-            continue
-
-        # Handle standard string and char
-        if in_string or in_char:
-            if ch == quote_char and prev_ch != "\\":
-                in_string = False
-                in_char = False
-            i += 1
-            continue
-
-        i += 1
-
-    return length - 1
 
 
 def clean_type_name(t: str) -> str:
-    """Strip unnecessary whitespace while keeping generics intact."""
+    """Strip unnecessary whitespace while keeping generics and tuples intact."""
     return re.sub(r"\s+", " ", t).strip()
 
 
+def _strip_nested_type_spans(body: str) -> str:
+    """
+    Replaces nested type bodies inside a type body with spaces (preserving newlines/indices)
+    so member extraction for an outer type never leaks members of nested types.
+    """
+    masked = mask_comments_and_strings(body)
+    spans_to_blank: List[Tuple[int, int]] = []
+
+    for m in TYPE_DECL_HEADER_RE.finditer(masked):
+        start_idx = m.start()
+        after = m.group("after")
+        cursor = m.end() - len(after)
+
+        if after == "(":
+            close_p = find_matching_paren(body, cursor)
+            if close_p == -1:
+                continue
+            cursor = close_p + 1
+
+        # Scan forward to '{' or ';'
+        end_idx = -1
+        for i in range(cursor, len(masked)):
+            if masked[i] == "{":
+                close_b = find_matching_brace(body, i)
+                if close_b != -1:
+                    end_idx = close_b + 1
+                break
+            elif masked[i] == ";":
+                end_idx = i + 1
+                break
+        if end_idx != -1:
+            spans_to_blank.append((start_idx, end_idx))
+
+    if not spans_to_blank:
+        return body
+
+    chars = list(body)
+    for s, e in spans_to_blank:
+        for i in range(s, min(e, len(chars))):
+            if chars[i] != "\n":
+                chars[i] = " "
+    return "".join(chars)
+
+
+def _blank_method_and_property_bodies(text: str) -> str:
+    """
+    Replaces brace bodies `{ ... }` at depth > 0 inside a type body with spaces
+    so top-level property/field/method regexes don't match local code inside methods.
+    """
+    masked = mask_comments_and_strings(text)
+    chars = list(text)
+    depth = 0
+    in_inner = False
+    for i, ch in enumerate(masked):
+        if ch == "{":
+            depth += 1
+            if depth == 1:
+                in_inner = True
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            if depth == 0:
+                in_inner = False
+        elif in_inner and depth >= 1 and chars[i] != "\n":
+            chars[i] = " "
+    return "".join(chars)
+
+
 def extract_enum_members(body: str) -> List[Dict[str, Any]]:
-    members = []
-    lines = body.split("\n")
-    for line in lines:
-        line = line.strip().rstrip(",")
-        if not line or line.startswith("//") or line.startswith("/*") or line.startswith("["):
+    """Extracts enum members even when multiple members share one line or have inline comments."""
+    cleaned = mask_comments_and_strings(body)
+    members: List[Dict[str, Any]] = []
+
+    # Split on commas outside parentheses/brackets
+    parts: List[Tuple[int, int]] = []
+    start = 0
+    depth = 0
+    for i, ch in enumerate(cleaned):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append((start, i))
+            start = i + 1
+    if start < len(cleaned):
+        parts.append((start, len(cleaned)))
+
+    for s, e in parts:
+        chunk_masked = cleaned[s:e].strip()
+        chunk_raw = body[s:e].strip()
+        if not chunk_masked:
             continue
-        m = ENUM_MEMBER_RE.match(line)
-        if m and m.group("name"):
+        # Strip leading attribute blocks like [Description("...")]
+        chunk_masked_no_attr = re.sub(r"^\s*(?:\[[^\]]*\]\s*)+", "", chunk_masked).strip()
+        m = re.match(r"^(?P<name>[A-Za-z_]\w*)(?:\s*=\s*(?P<val>.+))?$", chunk_masked_no_attr, re.DOTALL)
+        if m:
             name = m.group("name")
-            val = m.group("value")
-            members.append({
-                "name": name,
-                "value": val.strip() if val else None
-            })
+            val_raw = None
+            if m.group("val") is not None:
+                # Retrieve original value text from raw slice
+                eq_idx = chunk_raw.find("=")
+                if eq_idx != -1:
+                    val_raw = chunk_raw[eq_idx + 1 :].strip() or None
+            members.append({"name": name, "value": val_raw})
     return members
 
 
 def extract_properties(body: str) -> List[Dict[str, Any]]:
-    props = []
-    for m in PROPERTY_RE.finditer(body):
-        mods = (m.group("mods") or "").strip()
+    top_level = _blank_method_and_property_bodies(_strip_nested_type_spans(body))
+    masked = mask_comments_and_strings(top_level)
+    props: List[Dict[str, Any]] = []
+    seen_names = set()
+
+    for m in PROPERTY_HEADER_RE.finditer(masked):
+        mods = clean_type_name(m.group("mods") or "")
         prop_type = clean_type_name(m.group("type"))
         name = m.group("name")
-        accessors = m.group("accessors")
-        expr = m.group("expr")
-        init_val = m.group("init_val")
+        opener = m.group("opener")
 
-        # Skip if it looks like a method or constructor artifact
-        if "(" in name or ")" in name:
+        # Skip keywords mistaken as types/names
+        if prop_type in ("return", "throw", "yield", "await", "new", "var") or name in ("if", "for", "while", "switch"):
+            continue
+        if "(" in name or ")" in name or name in seen_names:
             continue
 
+        opener_idx = m.end() - 1
+        has_getter = False
+        has_setter = False
+        is_expr = False
+        init_val: Optional[str] = None
+
+        if opener == "{":
+            close_idx = find_matching_brace(body, opener_idx)
+            if close_idx == -1:
+                continue
+            accessors_text = mask_comments_and_strings(body[opener_idx + 1 : close_idx])
+            has_getter = bool(re.search(r"\bget\b", accessors_text))
+            has_setter = bool(re.search(r"\b(?:set|init)\b", accessors_text))
+            # Check trailing '= initializer;'
+            after = masked[close_idx + 1 :].lstrip()
+            if after.startswith("="):
+                semi = find_statement_end(body, close_idx + 1)
+                if semi != -1:
+                    eq_pos = body.find("=", close_idx + 1)
+                    if eq_pos != -1 and eq_pos < semi:
+                        init_val = body[eq_pos + 1 : semi].strip() or None
+        elif opener == "=":
+            # Could be `=>` (Wait: opener matched `=>` or `=`)
+            if masked[opener_idx : opener_idx + 2] == "=>":
+                is_expr = True
+                has_getter = True
+                semi = find_statement_end(body, opener_idx + 2)
+                if semi != -1:
+                    init_val = body[opener_idx + 2 : semi].strip() or None
+            else:
+                # Field, not a property
+                continue
+
+        seen_names.add(name)
         props.append({
             "modifiers": mods,
             "type": prop_type,
             "name": name,
-            "has_getter": bool(accessors and "get" in accessors) or bool(expr),
-            "has_setter": bool(accessors and ("set" in accessors or "init" in accessors)),
-            "is_expression_bodied": bool(expr),
-            "initial_value": (init_val or expr or "").strip() or None,
+            "has_getter": has_getter,
+            "has_setter": has_setter,
+            "is_expression_bodied": is_expr,
+            "initial_value": init_val,
         })
     return props
 
 
 def extract_fields_and_constants(body: str) -> List[Dict[str, Any]]:
-    fields = []
-    for m in FIELD_RE.finditer(body):
-        mods = (m.group("mods") or "").strip()
+    top_level = _blank_method_and_property_bodies(_strip_nested_type_spans(body))
+    masked = mask_comments_and_strings(top_level)
+    fields: List[Dict[str, Any]] = []
+
+    for m in FIELD_RE.finditer(masked):
+        mods = clean_type_name(m.group("mods") or "")
         field_type = clean_type_name(m.group("type"))
         name = m.group("name")
-        val = m.group("val")
 
-        # Exclude event / delegate declarations and properties
-        if "event" in mods or "(" in name or "{" in name:
+        if "event" in mods.split() or "(" in name or "{" in name:
+            continue
+        if field_type in ("return", "throw", "yield", "await"):
             continue
 
+        val = None
+        if m.group("val") is not None:
+            raw_slice = top_level[m.start("val") : m.end("val")].strip()
+            val = raw_slice or None
+
+        mod_tokens = set(mods.split())
         fields.append({
             "modifiers": mods,
             "type": field_type,
             "name": name,
-            "is_const": "const" in mods,
-            "is_static": "static" in mods,
-            "is_readonly": "readonly" in mods,
-            "value": val.strip() if val else None,
+            "is_const": "const" in mod_tokens,
+            "is_static": "static" in mod_tokens,
+            "is_readonly": "readonly" in mod_tokens,
+            "value": val,
         })
     return fields
+
+
+def _extract_after_params(raw_text: str, masked_text: str, close_paren_idx: int) -> Optional[Tuple[str, str]]:
+    """
+    Given the index of ')' closing a parameter list, scans past optional `where ...` constraints
+    to find `{`, `=>`, or `;`. Returns (opener, remainder_masked) or None if not a method signature.
+    """
+    tail_masked = masked_text[close_paren_idx + 1 :]
+    m = re.match(r"^\s*(?:where\b[\s\S]*?)?(?P<opener>\{|=>|;)", tail_masked)
+    if not m:
+        return None
+    return m.group("opener"), tail_masked[: m.end()]
 
 
 def extract_methods_from_body(kind: str, type_name: str, body: str) -> List[Dict[str, Any]]:
     if "enum" in kind:
         return []
-    methods = []
+
+    clean_body = _blank_method_and_property_bodies(_strip_nested_type_spans(body))
+    masked = mask_comments_and_strings(clean_body)
+    methods: List[Dict[str, Any]] = []
+    seen = set()
+
     if kind == "interface":
-        for m in INTERFACE_METHOD_RE.finditer(body):
+        for m in INTERFACE_METHOD_HEADER_RE.finditer(masked):
+            name = m.group("name")
+            ret = clean_type_name(m.group("return"))
+            if ret in ("new", "return", "throw") or name in ("if", "for", "while", "switch", "using", "lock"):
+                continue
+            open_p = m.end() - 1
+            close_p = find_matching_paren(clean_body, open_p)
+            if close_p == -1:
+                continue
+            after = _extract_after_params(clean_body, masked, close_p)
+            if not after or after[0] not in (";", "{", "=>"):
+                continue
+            params = clean_type_name(clean_body[open_p + 1 : close_p])
+            sig_key = (name, params)
+            if sig_key in seen:
+                continue
+            seen.add(sig_key)
             methods.append({
                 "modifiers": "public",
-                "return_type": clean_type_name(m.group("return")),
-                "name": m.group("name"),
-                "generics": m.group("generics") or None,
-                "params": m.group("params").strip(),
-            })
-    else:
-        for m in METHOD_RE.finditer(body):
-            name = m.group("name")
-            if name == type_name:
-                continue  # constructors are handled separately
-            mods = (m.group("mods") or "").strip()
-            methods.append({
-                "modifiers": mods,
-                "return_type": clean_type_name(m.group("return")),
+                "return_type": ret,
                 "name": name,
                 "generics": m.group("generics") or None,
-                "params": m.group("params").strip(),
+                "params": params,
             })
+    else:
+        for m in METHOD_HEADER_RE.finditer(masked):
+            name = m.group("name")
+            if name == type_name:
+                continue
+            ret = clean_type_name(m.group("return"))
+            if ret in ("new", "return", "throw", "await", "yield") or name in ("if", "for", "while", "switch", "catch", "using", "lock"):
+                continue
+            open_p = m.end() - 1
+            close_p = find_matching_paren(clean_body, open_p)
+            if close_p == -1:
+                continue
+            after = _extract_after_params(clean_body, masked, close_p)
+            if not after or after[0] not in ("{", "=>"):
+                continue
+            params = clean_type_name(clean_body[open_p + 1 : close_p])
+            sig_key = (name, params)
+            if sig_key in seen:
+                continue
+            seen.add(sig_key)
+            methods.append({
+                "modifiers": clean_type_name(m.group("mods") or ""),
+                "return_type": ret,
+                "name": name,
+                "generics": m.group("generics") or None,
+                "params": params,
+            })
+
     return methods
 
 
 def extract_constructors_from_body(type_name: str, primary_ctor_params: str, body: str) -> List[Dict[str, Any]]:
-    ctors = []
+    ctors: List[Dict[str, Any]] = []
     if primary_ctor_params:
         ctors.append({
             "modifiers": "public",
-            "params": primary_ctor_params.strip(),
-            "style": "primary"
+            "params": clean_type_name(primary_ctor_params),
+            "style": "primary",
         })
-    for m in CONSTRUCTOR_RE.finditer(body):
-        if m.group("name") == type_name:
+
+    clean_body = _blank_method_and_property_bodies(_strip_nested_type_spans(body))
+    masked = mask_comments_and_strings(clean_body)
+
+    for m in CONSTRUCTOR_HEADER_RE.finditer(masked):
+        if m.group("name") != type_name:
+            continue
+        open_p = m.end() - 1
+        close_p = find_matching_paren(clean_body, open_p)
+        if close_p == -1:
+            continue
+        tail = masked[close_p + 1 :]
+        if re.match(r"^\s*(?::\s*(?:this|base)\s*\([\s\S]*?\)\s*)?(?:\{|=>)", tail):
             ctors.append({
-                "modifiers": (m.group("mods") or "").strip(),
-                "params": m.group("params").strip(),
-                "style": "traditional"
+                "modifiers": clean_type_name(m.group("mods") or ""),
+                "params": clean_type_name(clean_body[open_p + 1 : close_p]),
+                "style": "traditional",
             })
     return ctors
 
 
 def extract_types_with_bodies(text: str) -> List[Dict[str, Any]]:
-    results = []
-    for m in TYPE_DECL_RE.finditer(text):
-        if m.group("open") == ";":
-            body = ""  # bodyless record or interface
-        else:
-            open_idx = m.end() - 1
-            close_idx = find_matching_brace(text, open_idx)
-            body = text[open_idx + 1:close_idx]
+    masked = mask_comments_and_strings(text)
+    results: List[Dict[str, Any]] = []
 
-        bases_raw = m.group("bases")
-        bases = []
-        if bases_raw:
-            # Strip any 'where ...' generic constraint that might be attached
-            bases_cleaned = re.sub(r"\s+where\s+.*", "", bases_raw.strip(), flags=re.DOTALL)
-            bases = [clean_type_name(b) for b in bases_cleaned.split(",") if b.strip()]
+    for m in TYPE_DECL_HEADER_RE.finditer(masked):
+        mods = clean_type_name(m.group("mods") or "")
+        kind = clean_type_name(m.group("kind"))
+        name = m.group("name")
+        generics = m.group("generics") or None
+        after = m.group("after")
+        cursor = m.end() - len(after)
+
+        primary_ctor_params = ""
+        if after == "(":
+            close_p = find_matching_paren(text, cursor)
+            if close_p == -1:
+                continue
+            primary_ctor_params = text[cursor + 1 : close_p].strip()
+            cursor = close_p + 1
+
+        # Scan from cursor until '{' or ';'
+        body_open_idx = -1
+        semi_idx = -1
+        for i in range(cursor, len(masked)):
+            if masked[i] == "{":
+                body_open_idx = i
+                break
+            elif masked[i] == ";":
+                semi_idx = i
+                break
+
+        bases: List[str] = []
+        header_end = body_open_idx if body_open_idx != -1 else semi_idx
+        if header_end == -1:
+            continue
+
+        header_between = text[cursor:header_end].strip()
+        if header_between.startswith(":"):
+            bases_raw = header_between[1:].strip()
+            bases_cleaned = re.sub(r"\s+where\s+.*", "", bases_raw, flags=re.DOTALL)
+            bases = [clean_type_name(b) for b in _split_top_level_commas(bases_cleaned) if b.strip()]
+
+        if semi_idx != -1 and body_open_idx == -1:
+            body = ""
+        else:
+            close_b = find_matching_brace(text, body_open_idx)
+            if close_b == -1:
+                continue
+            body = text[body_open_idx + 1 : close_b]
 
         results.append({
-            "modifiers": (m.group("mods") or "").strip(),
-            "kind": m.group("kind").strip(),
-            "name": m.group("name"),
-            "generics": m.group("generics") or None,
+            "modifiers": mods,
+            "kind": kind,
+            "name": name,
+            "generics": generics,
             "bases": bases,
-            "primary_ctor_params": (m.group("primary_ctor") or "").strip(),
+            "primary_ctor_params": primary_ctor_params,
             "body": body,
         })
+
     return results
 
 
-def extract_file_info(path: Path) -> Dict[str, Any]:
-    text = path.read_text(encoding="utf-8-sig", errors="ignore")
+def _split_top_level_commas(text: str) -> List[str]:
+    """Splits comma-separated base/generic lists without splitting inside `<...>` or `(...)`."""
+    parts: List[str] = []
+    start = 0
+    angle = 0
+    paren = 0
+    for i, ch in enumerate(text):
+        if ch == "<":
+            angle += 1
+        elif ch == ">" and angle > 0:
+            angle -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "," and angle == 0 and paren == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
 
-    namespace_match = NAMESPACE_RE.search(text)
-    usings = list(dict.fromkeys(USING_RE.findall(text)))
+
+def extract_file_info(path: Path, project_dir: Optional[Path] = None) -> Dict[str, Any]:
+    text = path.read_text(encoding="utf-8-sig", errors="ignore")
+    masked = mask_comments_and_strings(text)
+
+    namespace_match = NAMESPACE_RE.search(masked)
+    usings = list(dict.fromkeys(USING_RE.findall(masked)))
 
     types = []
     for t in extract_types_with_bodies(text):
@@ -366,8 +523,16 @@ def extract_file_info(path: Path) -> Dict[str, Any]:
         }
         types.append(type_info)
 
+    rel_path = path.name
+    if project_dir is not None:
+        try:
+            rel_path = path.resolve().relative_to(project_dir.resolve()).as_posix()
+        except Exception:
+            rel_path = path.name
+
     return {
         "file_name": path.name,
+        "relative_path": rel_path,
         "path": str(path),
         "namespace": namespace_match.group(1) if namespace_match else None,
         "usings": usings,
@@ -375,45 +540,60 @@ def extract_file_info(path: Path) -> Dict[str, Any]:
     }
 
 
+def _strip_xml_ns(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
 def parse_csproj_metadata(csproj_path: Path) -> Dict[str, Any]:
     """Parse .csproj file to extract target framework, package references, and project references."""
-    packages = []
-    project_references = []
+    packages: List[Dict[str, str]] = []
+    project_references: List[str] = []
     target_framework = "net8.0"
 
     try:
         tree = ET.parse(csproj_path)
         root = tree.getroot()
 
-        tf = root.find(".//TargetFramework")
-        if tf is not None and tf.text:
-            target_framework = tf.text.strip()
-        else:
-            tfs = root.find(".//TargetFrameworks")
-            if tfs is not None and tfs.text:
-                target_framework = tfs.text.strip()
+        tf_val: Optional[str] = None
+        tfs_val: Optional[str] = None
 
-        for pkg in root.findall(".//PackageReference"):
-            inc = pkg.get("Include") or pkg.get("Update")
-            ver = pkg.get("Version") or ""
-            if not ver:
-                ver_elem = pkg.find("Version")
-                if ver_elem is not None and ver_elem.text:
-                    ver = ver_elem.text.strip()
-            if inc:
-                packages.append({"name": inc, "version": ver})
+        for elem in root.iter():
+            local = _strip_xml_ns(elem.tag)
+            if local == "TargetFramework" and elem.text and elem.text.strip():
+                tf_val = elem.text.strip()
+            elif local == "TargetFrameworks" and elem.text and elem.text.strip():
+                tfs_val = elem.text.strip()
+            elif local == "PackageReference":
+                inc = elem.get("Include") or elem.get("Update")
+                ver = elem.get("Version") or ""
+                if not ver:
+                    for child in elem:
+                        if _strip_xml_ns(child.tag) == "Version" and child.text:
+                            ver = child.text.strip()
+                            break
+                if inc:
+                    packages.append({"name": inc.strip(), "version": ver.strip()})
+            elif local == "ProjectReference":
+                inc = elem.get("Include")
+                if inc:
+                    project_references.append(inc.strip())
 
-        for proj in root.findall(".//ProjectReference"):
-            inc = proj.get("Include")
-            if inc:
-                project_references.append(inc)
+        raw_tf = tf_val or tfs_val
+        if raw_tf:
+            # If concrete TFMs are listed, pick best supported .NET 8 / .NET 10+ TFM if available,
+            # otherwise preserve raw value for downstream validation.
+            if "$" not in raw_tf:
+                candidates = [t.strip() for t in raw_tf.split(";") if t.strip()]
+                chosen = select_supported_tfm(candidates)
+                target_framework = chosen if chosen else raw_tf
+            else:
+                target_framework = raw_tf
 
     except Exception:
-        # Fallback to basic regex if XML parsing fails
-        text = csproj_path.read_text(encoding="utf-8", errors="ignore")
-        tf_match = re.search(r"<TargetFramework>\s*([^<\s]+)\s*</TargetFramework>", text)
+        text = csproj_path.read_text(encoding="utf-8-sig", errors="ignore")
+        tf_match = re.search(r"<TargetFrameworks?>\s*([^<\s]+)\s*</TargetFrameworks?>", text, re.IGNORECASE)
         if tf_match:
-            target_framework = tf_match.group(1)
+            target_framework = tf_match.group(1).strip()
 
     return {
         "target_framework": target_framework,
@@ -424,106 +604,156 @@ def parse_csproj_metadata(csproj_path: Path) -> Dict[str, Any]:
 
 def is_test_project(csproj_path: Path) -> bool:
     name_lower = csproj_path.stem.lower()
-    # If the project name explicitly indicates tests
     if name_lower.endswith((".tests", ".test", ".unittests", ".unittest", ".integrationtests")):
         return True
 
-    text = csproj_path.read_text(encoding="utf-8", errors="ignore").lower()
+    try:
+        tree = ET.parse(csproj_path)
+        root = tree.getroot()
+        sdk = (root.get("Sdk") or "").lower()
+        if sdk in (
+            "microsoft.net.sdk.web",
+            "microsoft.net.sdk.worker",
+            "microsoft.net.sdk.blazorwebassembly",
+        ):
+            return False
 
-    # Web, Worker, and App projects are NEVER test projects even if packages like xunit were accidentally installed
-    if 'sdk="microsoft.net.sdk.web"' in text or 'sdk="microsoft.net.sdk.worker"' in text or 'sdk="microsoft.net.sdk.blazorwebassembly"' in text:
-        return False
-
-    # Explicit MSBuild test project flag
-    if "<istestproject>true</istestproject>" in text:
-        return True
-
-    # Check for test runner SDK
-    if "microsoft.net.test.sdk" in text:
-        return True
+        for elem in root.iter():
+            local = _strip_xml_ns(elem.tag).lower()
+            if local == "istestproject" and elem.text and elem.text.strip().lower() == "true":
+                return True
+            if local == "packagereference":
+                inc = (elem.get("Include") or elem.get("Update") or "").strip().lower()
+                if inc in TEST_PACKAGE_NAMES:
+                    return True
+    except Exception:
+        text = csproj_path.read_text(encoding="utf-8-sig", errors="ignore").lower()
+        if 'sdk="microsoft.net.sdk.web"' in text or 'sdk="microsoft.net.sdk.worker"' in text:
+            return False
+        if "<istestproject>true</istestproject>" in text or "microsoft.net.test.sdk" in text:
+            return True
 
     return False
 
 
-
 def find_csproj_files(root: Path) -> List[Path]:
-    """
-    Bug 10 fix: Filters out excluded directories relative to root rather than absolute parts.
-    """
-    results = []
-    for p in root.rglob("*.csproj"):
-        try:
-            rel_parts = set(p.relative_to(root).parts)
-            if not (EXCLUDE_DIRS & rel_parts):
-                results.append(p)
-        except Exception:
-            if not (EXCLUDE_DIRS & set(p.parts)):
-                results.append(p)
+    """Finds all .csproj files under root, pruning excluded directories during traversal."""
+    if root.is_file():
+        if root.suffix.lower() == ".csproj":
+            return [root]
+        root = root.parent
+
+    if not root.is_dir():
+        return []
+
+    results: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in EXCLUDE_DIRS_LOWER)
+        for fname in sorted(filenames):
+            if fname.lower().endswith(".csproj"):
+                results.append(Path(dirpath) / fname)
     return results
 
 
 def find_cs_files_for_project(csproj_path: Path) -> List[Path]:
+    """Finds all non-generated .cs files in a project directory, pruning excluded dirs."""
     project_dir = csproj_path.parent
-    files = []
-    for p in project_dir.rglob("*.cs"):
-        try:
-            rel_parts = set(p.relative_to(project_dir).parts)
-            if EXCLUDE_DIRS & rel_parts:
-                continue
-        except Exception:
-            if EXCLUDE_DIRS & set(p.parts):
-                continue
-        if p.name.endswith(EXCLUDE_FILE_SUFFIXES):
-            continue
-        files.append(p)
+    if not project_dir.is_dir():
+        return []
+
+    files: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(project_dir):
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in EXCLUDE_DIRS_LOWER)
+        for fname in sorted(filenames):
+            if fname.lower().endswith(".cs") and not fname.endswith(EXCLUDE_FILE_SUFFIXES):
+                files.append(Path(dirpath) / fname)
     return files
 
 
+def _merge_symbol_entry(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """Merges partial type members without duplicating identical entries."""
+    for key in ("bases", "constructors", "properties", "fields", "methods", "enum_members"):
+        existing_items = existing.get(key, [])
+        for item in incoming.get(key, []):
+            if item not in existing_items:
+                existing_items.append(item)
+        existing[key] = existing_items
+    return existing
+
+
 def build_symbol_table(projects: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Builds a global symbol lookup table across all scanned projects."""
-    symbols = {}
+    """
+    Builds a global symbol lookup table across all scanned projects.
+    Populates both short names (`TypeName`) and namespace-qualified names
+    (`Namespace.TypeName`) and merges partial class definitions cleanly.
+    """
+    symbols: Dict[str, Any] = {}
     for proj in projects:
         proj_name = proj["project_name"]
-        for f in proj["files"]:
+        for f in proj.get("files", []):
             file_path = f["path"]
-            namespace = f["namespace"]
-            for t in f["types"]:
+            namespace = f.get("namespace")
+            for t in f.get("types", []):
                 t_name = t["name"]
-                symbols[t_name] = {
+                entry = {
                     "kind": t["kind"],
                     "namespace": namespace,
                     "project": proj_name,
                     "file_path": file_path,
-                    "bases": t["bases"],
-                    "constructors": t["constructors"],
+                    "bases": list(t.get("bases", [])),
+                    "constructors": list(t.get("constructors", [])),
                     "properties": [
                         {"name": p["name"], "type": p["type"], "modifiers": p["modifiers"]}
-                        for p in t["properties"]
+                        for p in t.get("properties", [])
                     ],
                     "fields": [
-                        {"name": fld["name"], "type": fld["type"], "modifiers": fld["modifiers"], "value": fld["value"]}
-                        for fld in t["fields"]
+                        {"name": fld["name"], "type": fld["type"], "modifiers": fld["modifiers"], "value": fld.get("value")}
+                        for fld in t.get("fields", [])
                     ],
                     "methods": [
                         {"name": m["name"], "return_type": m["return_type"], "params": m["params"], "modifiers": m["modifiers"]}
-                        for m in t["methods"]
+                        for m in t.get("methods", [])
                     ],
-                    "enum_members": t["enum_members"],
+                    "enum_members": list(t.get("enum_members", [])),
                 }
+
+                qualified_name = f"{namespace}.{t_name}" if namespace else t_name
+                if qualified_name in symbols:
+                    _merge_symbol_entry(symbols[qualified_name], entry)
+                else:
+                    symbols[qualified_name] = entry
+
+                # Also keep short-name lookup (merging only if same namespace/project)
+                if t_name not in symbols:
+                    symbols[t_name] = {k: (list(v) if isinstance(v, list) else v) for k, v in entry.items()}
+                elif symbols[t_name].get("namespace") == namespace and symbols[t_name].get("project") == proj_name:
+                    _merge_symbol_entry(symbols[t_name], entry)
+
     return symbols
+
+
+def _annotate_project_compatibility(proj: Dict[str, Any]) -> None:
+    """Adds normalized TFM compatibility status (.NET 8 and .NET 10+ only)."""
+    raw_tf = proj.get("target_framework", "net8.0")
+    candidates = [t.strip() for t in raw_tf.split(";") if t.strip()]
+    selected = select_supported_tfm(candidates)
+    proj["dotnet_supported"] = bool(selected) or ("$" in raw_tf)
+    if selected:
+        proj["resolved_target_framework"] = selected
 
 
 def scan_project_regex(root: str) -> Dict[str, Any]:
     """Scan a C# solution or project directory using regex-based AST parsing."""
     logger = get_logger()
-    root_path = Path(root).resolve()
-    csproj_files = find_csproj_files(root_path)
+    raw_path = Path(root).resolve()
+    manifest_root = raw_path.parent if raw_path.is_file() else raw_path
+    csproj_files = find_csproj_files(raw_path)
 
     manifest: Dict[str, Any] = {
-        "root": str(root_path),
+        "root": str(manifest_root),
         "scanner_engine": "regex",
         "projects": [],
-        "symbol_table": {}
+        "symbol_table": {},
     }
 
     for csproj in csproj_files:
@@ -534,14 +764,20 @@ def scan_project_regex(root: str) -> Dict[str, Any]:
         meta = parse_csproj_metadata(csproj)
         cs_files = find_cs_files_for_project(csproj)
 
-        manifest["projects"].append({
+        proj_entry: Dict[str, Any] = {
             "csproj": str(csproj),
             "project_name": csproj.stem,
             "target_framework": meta["target_framework"],
             "packages": meta["packages"],
             "project_references": meta["project_references"],
-            "files": [extract_file_info(p) for p in cs_files],
-        })
+            "files": [extract_file_info(p, project_dir=csproj.parent) for p in cs_files],
+        }
+        _annotate_project_compatibility(proj_entry)
+        if not proj_entry["dotnet_supported"]:
+            logger.warning(
+                f"Project {csproj.name} targets '{meta['target_framework']}', which is outside the supported .NET 8 and .NET 10+ range."
+            )
+        manifest["projects"].append(proj_entry)
 
     manifest["symbol_table"] = build_symbol_table(manifest["projects"])
     return manifest
@@ -554,7 +790,7 @@ def get_roslyn_status() -> Dict[str, Any]:
     csproj_path = roslyn_dir / "RoslynScanner.csproj"
     dll_path = roslyn_dir / "bin" / "Release" / "net8.0" / "RoslynScanner.dll"
 
-    setup_cmd = f"dotnet build tools/RoslynScanner/RoslynScanner.csproj -c Release"
+    setup_cmd = "dotnet build tools/RoslynScanner/RoslynScanner.csproj -c Release"
 
     has_dotnet = bool(dotnet_bin)
     has_csproj = csproj_path.exists()
@@ -577,7 +813,7 @@ def get_roslyn_status() -> Dict[str, Any]:
         "dotnet_installed": has_dotnet,
         "dotnet_path": dotnet_bin,
         "setup_command": setup_cmd,
-        "message": msg
+        "message": msg,
     }
 
 
@@ -590,7 +826,7 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
     if not dotnet_bin:
         raise FileNotFoundError(
             ".NET SDK ('dotnet') is not installed or not in PATH.\n"
-            "Please install .NET 8+ SDK to use the Roslyn scanner, or use the built-in regex scanner."
+            "Please install .NET 8 or .NET 10+ SDK to use the Roslyn scanner, or use the built-in regex scanner."
         )
 
     roslyn_dir = Path(__file__).resolve().parent.parent / "tools" / "RoslynScanner"
@@ -600,32 +836,21 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
     if not csproj_path.exists():
         raise FileNotFoundError(f"RoslynScanner project not found at: {csproj_path}")
 
-    # 1. Verify Microsoft.CodeAnalysis.CSharp is in packages; if not, install it
-    csproj_text = csproj_path.read_text(encoding="utf-8", errors="ignore")
-    if "Microsoft.CodeAnalysis.CSharp" not in csproj_text:
-        logger.info("Microsoft.CodeAnalysis.CSharp package not found in packages. Installing package via dotnet add...")
-        pkg_res = subprocess.run(
-            [dotnet_bin, "add", str(csproj_path), "package", "Microsoft.CodeAnalysis.CSharp"],
-            capture_output=True,
-            text=True
-        )
-        if pkg_res.returncode != 0:
-            err = pkg_res.stderr or pkg_res.stdout
-            logger.warning(f"Could not install Microsoft.CodeAnalysis.CSharp automatically: {err}")
-
-    # 2. Build the Roslyn helper if not already compiled
     if not dll_path.exists():
-        logger.info(f"Roslyn binary not found. Building with terminal command: dotnet build {csproj_path} -c Release")
+        logger.info(f"Roslyn binary not found. Building: dotnet build {csproj_path} -c Release")
         build_res = subprocess.run(
             [dotnet_bin, "build", str(csproj_path), "-c", "Release"],
             capture_output=True,
-            text=True
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
         )
         if build_res.returncode != 0:
             err = build_res.stderr or build_res.stdout
             logger.error(f"Failed to build RoslynScanner helper:\n{err}")
             raise RuntimeError(
-                f"RoslynScanner build failed. Try running in terminal:\n"
+                "RoslynScanner build failed. Try running in terminal:\n"
                 f"  dotnet build tools/RoslynScanner/RoslynScanner.csproj -c Release\n\nError: {err}"
             )
 
@@ -635,28 +860,53 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
     try:
         cmd = [dotnet_bin, "exec", "--roll-forward", "Major", str(dll_path), str(root_path), "--output", str(tmp_output)]
         logger.info(f"Executing Roslyn scanner: {' '.join(cmd)}")
-        run_res = subprocess.run(cmd, capture_output=True, text=True)
+        run_res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
 
         if run_res.returncode != 0:
             logger.warning(f"dotnet exec returned {run_res.returncode}, attempting dotnet run fallback...")
             cmd_fallback = [
                 dotnet_bin, "run", "--project", str(csproj_path), "-c", "Release",
-                "--", str(root_path), "--output", str(tmp_output)
+                "--", str(root_path), "--output", str(tmp_output),
             ]
-            run_res = subprocess.run(cmd_fallback, capture_output=True, text=True)
+            run_res = subprocess.run(
+                cmd_fallback,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
             if run_res.returncode != 0:
                 err = run_res.stderr or run_res.stdout
                 logger.error(f"Roslyn scanner execution failed:\n{err}")
                 raise RuntimeError(
-                    f"RoslynScanner execution failed. Try running in terminal:\n"
+                    "RoslynScanner execution failed. Try running in terminal:\n"
                     f"  dotnet run --project tools/RoslynScanner/RoslynScanner.csproj -c Release -- \"{root_path}\"\n\nError: {err}"
                 )
 
         with open(tmp_output, "r", encoding="utf-8") as f:
             manifest = json.load(f)
 
-        manifest["root"] = str(root_path)
+        manifest_root = root_path.parent if root_path.is_file() else root_path
+        manifest["root"] = str(manifest_root)
         manifest["scanner_engine"] = "roslyn"
+
+        for proj in manifest.get("projects", []):
+            if is_test_project(Path(proj["csproj"])):
+                continue
+            _annotate_project_compatibility(proj)
+
+        manifest["projects"] = [
+            p for p in manifest.get("projects", [])
+            if not is_test_project(Path(p["csproj"]))
+        ]
         manifest["symbol_table"] = build_symbol_table(manifest.get("projects", []))
         return manifest
     finally:
@@ -668,17 +918,8 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
 
 
 def scan_project(root: str, engine: str = "auto", fallback_to_regex: bool = True) -> Dict[str, Any]:
-    """Scan a .NET project or solution directory.
-    
-    Args:
-        root: Target project or solution directory path.
-        engine: Scanner engine to use: 'auto' (default), 'roslyn', or 'regex'.
-                - 'auto': Uses Roslyn if available; if not available, displays terminal
-                          command instructions and falls back gracefully to Regex.
-                - 'roslyn': Uses Roslyn. If missing/fails and fallback_to_regex=True,
-                            logs the terminal build command and falls back to Regex.
-                - 'regex': Uses the built-in fast Regex scanner.
-        fallback_to_regex: If True, falls back to Regex when Roslyn is unavailable.
+    """
+    Scan a .NET 8 or .NET 10+ project or solution directory.
     """
     logger = get_logger()
     engine_normalized = (engine or "auto").strip().lower()

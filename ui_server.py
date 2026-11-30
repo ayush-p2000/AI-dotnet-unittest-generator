@@ -1,3 +1,11 @@
+"""
+Web UI HTTP Backend Server
+==========================
+Serves the single-page Studio dashboard and provides REST endpoints for
+scanning, scaffolding, single/batch test generation, and live log streaming.
+"""
+
+import collections
 import http.server
 import json
 import logging
@@ -9,42 +17,51 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 
 from testgen.dotnet import ensure_dotnet_env
+from testgen.model_client import CustomModelClient
 
-# Load local environment & configure dotnet
 load_dotenv()
 ensure_dotnet_env()
 
-# Global in-memory log buffer
-LOG_BUFFER: List[Dict[str, str]] = []
+MAX_JSON_BODY_BYTES = 10 * 1024 * 1024  # 10 MB
+
+# Bounded cursor-indexed log ring buffer (non-destructive across browser tabs)
+LOG_BUFFER: Deque[Dict[str, Any]] = collections.deque(maxlen=1000)
+LOG_SEQ = 0
 LOG_LOCK = threading.Lock()
+
 JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
-GEN_SEMAPHORE = threading.Semaphore(2)  # Bound concurrent generation processes
+GEN_SEMAPHORE = threading.Semaphore(2)
 
 
-def add_log(msg: str, log_type: str = "info"):
+def add_log(msg: str, log_type: str = "info") -> int:
+    global LOG_SEQ
     with LOG_LOCK:
-        LOG_BUFFER.append({"msg": str(msg), "type": log_type})
-        if len(LOG_BUFFER) > 500:
-            LOG_BUFFER.pop(0)
+        LOG_SEQ += 1
+        LOG_BUFFER.append({"seq": LOG_SEQ, "msg": str(msg), "type": log_type})
+        return LOG_SEQ
 
 
-def pop_logs() -> List[Dict[str, str]]:
+def get_logs_since(since: Optional[int] = None) -> Dict[str, Any]:
     with LOG_LOCK:
-        lines = list(LOG_BUFFER)
-        LOG_BUFFER.clear()
-        return lines
+        if since is None:
+            lines = list(LOG_BUFFER)
+        else:
+            lines = [entry for entry in LOG_BUFFER if entry["seq"] > since]
+        return {"lines": lines, "next_since": LOG_SEQ}
 
 
 class UILoggingHandler(logging.Handler):
     """Bridges centralized testgen logger output into the UI web terminal drawer."""
-    def emit(self, record):
+    is_ui_handler = True
+
+    def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = self.format(record)
             if not msg.strip():
@@ -65,11 +82,11 @@ class UILoggingHandler(logging.Handler):
             pass
 
 
-# Automatically attach UILoggingHandler to testgen logger
 _testgen_logger = logging.getLogger("testgen")
-_ui_handler = UILoggingHandler()
-_ui_handler.setFormatter(logging.Formatter("%(message)s"))
-_testgen_logger.addHandler(_ui_handler)
+if not any(getattr(h, "is_ui_handler", False) for h in _testgen_logger.handlers):
+    _ui_handler = UILoggingHandler()
+    _ui_handler.setFormatter(logging.Formatter("%(message)s"))
+    _testgen_logger.addHandler(_ui_handler)
 
 
 def create_job() -> str:
@@ -81,12 +98,12 @@ def create_job() -> str:
 
 
 def finish_job(job_id: str, result: Dict[str, Any]) -> None:
-    """Store a completed job result. Keep only the latest jobs to bound memory."""
+    """Store a completed job result while bounding memory usage."""
     with JOBS_LOCK:
         JOBS[job_id] = result
         if len(JOBS) > 100:
             completed = [key for key, value in JOBS.items() if value.get("status") != "RUNNING"]
-            for key in completed[:len(JOBS) - 100]:
+            for key in completed[: len(JOBS) - 100]:
                 JOBS.pop(key, None)
 
 
@@ -97,22 +114,21 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
 
 
 class StudioHandler(http.server.SimpleHTTPRequestHandler):
-    """
-    HTTP handler serving UI static assets and REST API endpoints.
-    """
+    """HTTP handler serving UI static assets and REST API endpoints."""
 
-    def log_message(self, format, *args):
-        # Prevent spamming terminal on every static asset fetch
+    def log_message(self, format: str, *args: Any) -> None:
         pass
 
     def _get_allowed_origin(self) -> str:
         origin = self.headers.get("Origin", "")
-        # Allow requests from local dev origins
-        if origin and any(origin.startswith(prefix) for prefix in ("http://localhost", "http://127.0.0.1", "https://localhost", "https://127.0.0.1")):
+        if origin and any(
+            origin.startswith(prefix)
+            for prefix in ("http://localhost", "http://127.0.0.1", "https://localhost", "https://127.0.0.1")
+        ):
             return origin
         return "http://127.0.0.1:5000"
 
-    def _send_json(self, data: Any, status_code: int = 200):
+    def _send_json(self, data: Any, status_code: int = 200) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -122,17 +138,23 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_error(self, message: str, status_code: int = 400):
+    def _send_error(self, message: str, status_code: int = 400) -> None:
         self._send_json({"error": str(message)}, status_code)
 
     def _read_json_body(self) -> Dict[str, Any]:
-        content_length = int(self.headers.get("Content-Length", 0))
+        raw_len = self.headers.get("Content-Length", "0")
+        content_length = int(raw_len)
+        if content_length < 0 or content_length > MAX_JSON_BODY_BYTES:
+            raise ValueError("Invalid or oversized request body.")
         if content_length == 0:
             return {}
         raw = self.rfile.read(content_length).decode("utf-8")
-        return json.loads(raw)
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON request body must be an object.")
+        return parsed
 
-    def do_OPTIONS(self):
+    def do_OPTIONS(self) -> None:
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", self._get_allowed_origin())
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -140,33 +162,23 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         self.end_headers()
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
 
-        # 1. API Endpoints
         if path == "/api/health":
             self._send_json({"status": "ok", "time": time.time()})
             return
 
         elif path == "/api/config":
-            raw_token = os.getenv("SONAR_TOKEN", "")
-            masked_token = (raw_token[:3] + "..." + raw_token[-3:]) if len(raw_token) > 6 else ("••••••••" if raw_token else "")
-            self._send_json({
-                "project_root": os.getcwd(),
-                "sonar_host": os.getenv("SONAR_HOST_URL", "http://localhost:9000"),
-                "sonar_token": masked_token,
-                "sonar_token_configured": bool(raw_token),
-                "sonar_project_key": os.getenv("SONAR_PROJECT_KEY", ""),
-            })
+            self._send_json({"project_root": os.getcwd()})
             return
 
         elif path == "/api/scan-data":
             manifest_path = Path("scan_output.json")
             if manifest_path.exists():
                 try:
-                    with open(manifest_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
+                    data = json.loads(manifest_path.read_text(encoding="utf-8"))
                     root = Path(data.get("root", os.getcwd()))
                     for p in data.get("projects", []):
                         p_name = p.get("project_name", "")
@@ -176,13 +188,20 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                     self._send_json(data)
                     return
                 except Exception as e:
-                    self._send_error(f"Error loading scan_output.json: {e}")
+                    self._send_error(f"Error loading scan_output.json: {e}", 500)
                     return
             self._send_json({"projects": []})
             return
 
         elif path == "/api/logs":
-            self._send_json({"lines": pop_logs()})
+            qs = parse_qs(parsed.query)
+            since_val: Optional[int] = None
+            if "since" in qs and qs["since"]:
+                try:
+                    since_val = int(qs["since"][0])
+                except ValueError:
+                    since_val = None
+            self._send_json(get_logs_since(since_val))
             return
 
         elif path.startswith("/api/jobs/"):
@@ -194,18 +213,20 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         elif path == "/api/providers/models":
-            # Detect local Ollama models dynamically
+            client = CustomModelClient()
             self._send_json({
-                "default_provider": "gemini",
+                "default_provider": client.provider_name,
                 "providers": {
-                    "gemini": {
-                        "name": "Google Gemini (AI Studio)",
-                        "available": bool(os.getenv("GEMINI_API_KEY")),
-                        "models": ["gemini-2.5-flash", "gemini-3.6-flash", "gemini-2.5-pro"],
-                        "default_model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+                    client.provider_name: {
+                        "name": "Custom AI Model (Blank Stub)" if not client.is_configured() else "Custom AI Model",
+                        "available": client.is_configured(),
+                        "models": client.get_available_models(),
+                        "default_model": client.model_name,
                     }
-                }
+                },
             })
+            return
+
         elif path == "/api/scanner/status":
             try:
                 from testgen.scanner import get_roslyn_status
@@ -216,11 +237,11 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                     "compiled": False,
                     "dotnet_installed": False,
                     "setup_command": "dotnet build tools/RoslynScanner/RoslynScanner.csproj -c Release",
-                    "message": str(e)
+                    "message": str(e),
                 })
             return
 
-        # 2. Static Assets Serving
+        # Static Assets Serving
         root_dir = Path(__file__).resolve().parent
         ui_dir = root_dir / "ui"
 
@@ -247,36 +268,36 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         else:
             self.send_error(404, "File not found")
 
-    def do_POST(self):
+    def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
 
         try:
             body = self._read_json_body()
         except Exception as e:
-            self._send_error(f"Invalid JSON: {e}")
+            self._send_error(f"Invalid JSON: {e}", 400)
             return
 
         # 1. Project Scanner
         if path == "/api/scan":
-            raw_path = body.get("path", ".")
+            raw_path = str(body.get("path", ".")).strip() or "."
             try:
                 resolved_target = Path(raw_path).expanduser().resolve()
                 if not resolved_target.exists():
                     self._send_error(f"Path does not exist: {raw_path}", 400)
                     return
-                if not resolved_target.is_dir():
-                    self._send_error(f"Path is not a directory: {raw_path}", 400)
+                if not (resolved_target.is_dir() or resolved_target.is_file()):
+                    self._send_error(f"Invalid path type: {raw_path}", 400)
                     return
             except Exception as e:
                 self._send_error(f"Invalid path parameter: {e}", 400)
                 return
 
             target_dir = str(resolved_target)
-            scanner_engine = body.get("scanner") or body.get("engine", "auto")
+            scanner_engine = str(body.get("scanner") or body.get("engine") or "auto")
             add_log(f"Running scan on '{target_dir}' [Requested: {scanner_engine.upper()}]...", "sys")
             try:
-                from testgen.scanner import scan_project, get_roslyn_status
+                from testgen.scanner import get_roslyn_status, scan_project
                 manifest = scan_project(target_dir, engine=scanner_engine, fallback_to_regex=True)
                 actual_engine = manifest.get("scanner_engine", scanner_engine)
 
@@ -287,10 +308,8 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                 else:
                     add_log(f"Scanner engine used: {actual_engine.upper()}", "sys")
 
-                # Persist scan_output.json
                 out_file = Path("scan_output.json")
-                with open(out_file, "w", encoding="utf-8") as f:
-                    json.dump(manifest, f, indent=2)
+                out_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
                 root = Path(manifest.get("root", os.getcwd()))
                 for p in manifest.get("projects", []):
@@ -310,21 +329,19 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/scaffold":
             proj_name = body.get("project_name")
             if not proj_name:
-                self._send_error("Missing project_name")
+                self._send_error("Missing project_name", 400)
                 return
 
             try:
                 manifest_path = Path("scan_output.json")
                 if not manifest_path.exists():
-                    self._send_error("No scan_output.json found. Run scan first.")
+                    self._send_error("No scan_output.json found. Run scan first.", 400)
                     return
 
-                with open(manifest_path, "r", encoding="utf-8") as f:
-                    manifest = json.load(f)
-
-                target_proj = next((p for p in manifest["projects"] if p["project_name"] == proj_name), None)
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                target_proj = next((p for p in manifest.get("projects", []) if p["project_name"] == proj_name), None)
                 if not target_proj:
-                    self._send_error(f"Project '{proj_name}' not found in scan manifest.")
+                    self._send_error(f"Project '{proj_name}' not found in scan manifest.", 404)
                     return
 
                 from testgen.scaffold import scaffold_test_project
@@ -339,46 +356,50 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
 
         # 3. Single File Test Gen
         elif path == "/api/testgen/single":
+            file_name = body.get("file_name")
+            if not file_name:
+                self._send_error("Missing file_name.", 400)
+                return
+            if not Path("scan_output.json").exists():
+                self._send_error("No scan_output.json found. Run scan first.", 400)
+                return
+
+            try:
+                req_project_name = str(body.get("project_name") or "")
+                provider = str(body.get("provider") or "custom")
+                model_name = str(body.get("model") or os.environ.get("CUSTOM_MODEL_NAME", "custom-model"))
+                target_cov = float(body.get("coverage", 90.0))
+                max_retries = int(body.get("retries", 4))
+            except (TypeError, ValueError) as e:
+                self._send_error(f"Invalid numeric parameter: {e}", 400)
+                return
+
             if not GEN_SEMAPHORE.acquire(blocking=False):
                 self._send_error("Maximum concurrent test generation jobs reached. Please wait for the current job to finish.", 429)
                 return
 
-            file_name = body.get("file_name")
-            req_project_name = body.get("project_name", "")
-            provider = body.get("provider", "gemini")
-            model_name = body.get("model", os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"))
-            target_cov = float(body.get("coverage", 90.0))
-            max_retries = int(body.get("retries", 4))
+            job_id = create_job()
+            add_log(f"Starting test generation for {file_name} (Project: {req_project_name or 'auto'}, Target: {target_cov}%, Model: {model_name})...", "sys")
 
-            add_log(f"Starting test generation for {file_name} (Project: {req_project_name or 'auto'}, Target: {target_cov}%, Agent: {provider}, Model: {model_name})...", "sys")
-
-            def run_single():
+            def run_single() -> None:
                 try:
-                    with open("scan_output.json", "r", encoding="utf-8") as f:
-                        manifest = json.load(f)
+                    manifest = json.loads(Path("scan_output.json").read_text(encoding="utf-8"))
 
-                    from testgen.context import ContextBuilder
                     from testgen.agent_loop import TestGenLoop
+                    from testgen.context import ContextBuilder
                     from testgen.scaffold import scaffold_test_project
 
                     builder = ContextBuilder(manifest)
                     file_info, project_info = builder.find_file_and_project(file_name, project_name=req_project_name or None)
                     if not file_info or not project_info:
-                        raise FileNotFoundError(f"File '{file_name}' is no longer present in the scan manifest.")
+                        raise FileNotFoundError(f"File '{file_name}' is not present in the scan manifest.")
 
                     root = manifest["root"]
                     project_name = project_info["project_name"]
                     add_log(f"Resolved file to project: {project_name}", "info")
-                    test_csproj = (
-                        Path(root)
-                        / "tests"
-                        / f"{project_name}.Tests"
-                        / f"{project_name}.Tests.csproj"
-                    )
+                    test_csproj = Path(root) / "tests" / f"{project_name}.Tests" / f"{project_name}.Tests.csproj"
                     if not test_csproj.exists():
                         test_csproj = scaffold_test_project(root, project_info["csproj"], project_name)
-
-                    add_log(f"Using test project: {test_csproj} (exists: {test_csproj.exists()})", "info")
 
                     loop = TestGenLoop(
                         context_builder=builder,
@@ -390,7 +411,10 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                     )
                     res = loop.process_file(file_info["path"])
                     res["passed"] = res.get("status") == "SUCCESS"
-                    add_log(f"Finished {file_name}: {res.get('status')} (Coverage: {res.get('coverage_pct')}%)", "success" if res["passed"] else "warn")
+                    add_log(
+                        f"Finished {file_name}: {res.get('status')} (Coverage: {res.get('coverage_pct')}%)",
+                        "success" if res["passed"] else "warn",
+                    )
                     finish_job(job_id, res)
                 except Exception as ex:
                     add_log(f"Test generation failed: {ex}", "error")
@@ -398,26 +422,40 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                 finally:
                     GEN_SEMAPHORE.release()
 
-            job_id = create_job()
-            t = threading.Thread(target=run_single, daemon=True)
-            t.start()
+            try:
+                t = threading.Thread(target=run_single, daemon=True)
+                t.start()
+            except Exception as ex:
+                GEN_SEMAPHORE.release()
+                finish_job(job_id, {"status": "ERROR", "message": str(ex), "passed": False})
+                self._send_error(f"Failed to start worker thread: {ex}", 500)
+                return
+
             self._send_json({"status": "RUNNING", "job_id": job_id, "message": f"Test generation started for {file_name}"})
             return
 
         # 4. Batch Test Gen
         elif path == "/api/testgen/batch":
+            if not Path("scan_output.json").exists():
+                self._send_error("No scan_output.json found. Run scan first.", 400)
+                return
+
+            try:
+                proj_name = str(body.get("project_name") or "ALL")
+                concurrency = max(1, int(body.get("concurrency", 1)))
+                resume = bool(body.get("resume", True))
+                force = bool(body.get("force", False))
+                coverage = float(body.get("coverage", 90.0))
+                retries = int(body.get("retries", 4))
+                provider = str(body.get("provider") or "custom")
+                model_name = str(body.get("model") or os.environ.get("CUSTOM_MODEL_NAME", "custom-model"))
+            except (TypeError, ValueError) as e:
+                self._send_error(f"Invalid batch parameter: {e}", 400)
+                return
+
             if not GEN_SEMAPHORE.acquire(blocking=False):
                 self._send_error("A test generation job is already active. Please wait for it to complete.", 429)
                 return
-
-            proj_name = body.get("project_name", "ALL")
-            concurrency = int(body.get("concurrency", 1))
-            resume = body.get("resume", True)
-            force = body.get("force", False)
-            provider = body.get("provider", "gemini")
-            model_name = body.get("model", os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"))
-
-            add_log(f"Launching batch test generation for project: {proj_name} (Agent: {provider}, Model: {model_name})...", "sys")
 
             cmd = [
                 sys.executable,
@@ -426,6 +464,8 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                 "--provider", provider,
                 "--model", model_name,
                 "--concurrency", str(concurrency),
+                "--coverage", str(coverage),
+                "--retries", str(retries),
             ]
             if proj_name != "ALL":
                 cmd.extend(["--project", proj_name])
@@ -436,7 +476,10 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
             if force:
                 cmd.append("--force")
 
-            def run_batch():
+            job_id = create_job()
+            add_log(f"Launching batch test generation for project: {proj_name} (Model: {model_name})...", "sys")
+
+            def run_batch() -> None:
                 try:
                     proc = subprocess.Popen(
                         cmd,
@@ -446,243 +489,55 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                         encoding="utf-8",
                         errors="replace",
                     )
-                    for line in iter(proc.stdout.readline, ""):
-                        if line.strip():
-                            add_log(line.strip(), "info")
-                    proc.stdout.close()
-                    proc.wait()
-                    add_log(f"Batch generation completed with exit code {proc.returncode}.", "success" if proc.returncode == 0 else "warn")
+                    if proc.stdout:
+                        for line in iter(proc.stdout.readline, ""):
+                            if line.strip():
+                                add_log(line.strip(), "info")
+                        proc.stdout.close()
+                    rc = proc.wait()
+                    add_log(f"Batch generation completed with exit code {rc}.", "success" if rc == 0 else "warn")
+                    finish_job(job_id, {
+                        "status": "COMPLETED" if rc == 0 else "ERROR",
+                        "returncode": rc,
+                        "message": "Batch completed." if rc == 0 else f"Batch exited with code {rc} (see console logs).",
+                    })
+                except Exception as ex:
+                    add_log(f"Batch execution failed: {ex}", "error")
+                    finish_job(job_id, {"status": "ERROR", "message": str(ex)})
                 finally:
                     GEN_SEMAPHORE.release()
 
-            t = threading.Thread(target=run_batch, daemon=True)
-            t.start()
-            self._send_json({"status": "RUNNING", "command": " ".join(cmd)})
-            return
-
-        # 5. SonarQube Validation
-        elif path == "/api/sonar/validate":
-            host_url = body.get("host_url", "")
-            token = body.get("token", "")
-            if host_url.lower() in ("mock", "demo") or "mock" in token.lower():
-                self._send_json({
-                    "connected": True,
-                    "authenticated": True,
-                    "server_version": "10.4.1 (Mock Demo)",
-                    "status": "UP",
-                })
+            try:
+                t = threading.Thread(target=run_batch, daemon=True)
+                t.start()
+            except Exception as ex:
+                GEN_SEMAPHORE.release()
+                finish_job(job_id, {"status": "ERROR", "message": str(ex)})
+                self._send_error(f"Failed to start batch thread: {ex}", 500)
                 return
 
-            from sonar.connector import SonarConnector
-            connector = SonarConnector(host_url=host_url, token=token)
-            val = connector.validate_connection()
-            self._send_json(val)
-            return
-
-        # 6. SonarQube Projects
-        elif path == "/api/sonar/projects":
-            host_url = body.get("host_url", "")
-            token = body.get("token", "")
-            if host_url.lower() in ("mock", "demo") or "mock" in token.lower():
-                self._send_json({
-                    "projects": [
-                        {"key": "MockCommerce", "name": "MockCommerce E-Commerce Service"},
-                        {"key": "BillingService", "name": "Billing & Invoicing API"}
-                    ]
-                })
-                return
-
-            from sonar.connector import SonarConnector
-            connector = SonarConnector(host_url=host_url, token=token)
-            projects = connector.get_projects()
-            self._send_json({"projects": [{"key": p.key, "name": p.name} for p in projects]})
-            return
-
-        # 7. SonarQube Issues
-        elif path == "/api/sonar/issues":
-            host_url = body.get("host_url", "")
-            token = body.get("token", "")
-            project_key = body.get("project_key")
-            branch = body.get("branch")
-
-            if host_url.lower() in ("mock", "demo") or "mock" in str(token).lower() or project_key == "MockCommerce":
-                self._send_json({
-                    "issues": [
-                        {
-                            "key": "MOCK_S3776_001",
-                            "file_path": "MockCommerce/Services/PaymentService.cs",
-                            "line": 15,
-                            "message": "Refactor this method to reduce its Cognitive Complexity from 26 to the 15 allowed.",
-                            "severity": "CRITICAL",
-                            "complexity_stats": {"current": 26, "allowed": 15},
-                            "flows": [
-                                {"line": 28, "msg": "+1 (nesting = 1)"},
-                                {"line": 30, "msg": "+2 (nesting = 2)"},
-                                {"line": 32, "msg": "+3 (nesting = 3)"},
-                                {"line": 36, "msg": "+4 (nesting = 4)"},
-                            ],
-                        },
-                        {
-                            "key": "MOCK_S3776_002",
-                            "file_path": "MockCommerce/Services/ShippingCalculator.cs",
-                            "line": 13,
-                            "message": "Refactor this method to reduce its Cognitive Complexity from 22 to the 15 allowed.",
-                            "severity": "MAJOR",
-                            "complexity_stats": {"current": 22, "allowed": 15},
-                            "flows": [
-                                {"line": 22, "msg": "+1 (nesting = 1)"},
-                                {"line": 24, "msg": "+2 (nesting = 2)"},
-                                {"line": 39, "msg": "+2 (nesting = 2)"},
-                            ],
-                        },
-                        {
-                            "key": "MOCK_S3776_003",
-                            "file_path": "MockCommerce/Services/DiscountEngine.cs",
-                            "line": 13,
-                            "message": "Refactor this method to reduce its Cognitive Complexity from 20 to the 15 allowed.",
-                            "severity": "MAJOR",
-                            "complexity_stats": {"current": 20, "allowed": 15},
-                            "flows": [
-                                {"line": 22, "msg": "+1 (nesting = 1)"},
-                                {"line": 24, "msg": "+2 (nesting = 2)"},
-                                {"line": 37, "msg": "+2 (nesting = 2)"},
-                            ],
-                        },
-                    ]
-                })
-                return
-
-            if not project_key:
-                self._send_error("Missing project_key")
-                return
-
-            from sonar.connector import SonarConnector
-            connector = SonarConnector(host_url=host_url, token=token)
-            issues = connector.get_cognitive_complexity_issues(project_key=project_key, branch=branch)
-
-            res_issues = []
-            for i in issues:
-                res_issues.append({
-                    "key": i.key,
-                    "file_path": i.file_path,
-                    "line": i.line,
-                    "message": i.message,
-                    "severity": i.severity,
-                    "complexity_stats": i.complexity_stats,
-                    "flows": [{"line": f.line, "msg": f.msg} for f in i.flows],
-                })
-            self._send_json({"issues": res_issues})
-            return
-
-        # 8. SonarQube Auto-Fix / Resolve
-        elif path == "/api/sonar/resolve":
-            issue_key = body.get("issue_key")
-            dry_run = body.get("dry_run", False)
-            host_url = body.get("host_url", "")
-            token = body.get("token", "")
-
-            from sonar.matcher import IssueMatcher
-            from sonar.models import SonarIssue, TextRange
-
-            mock_registry = {
-                "MOCK_S3776_001": {
-                    "component": "MockCommerce:Services/PaymentService.cs",
-                    "line": 13,
-                    "msg": "Refactor this method to reduce its Cognitive Complexity from 26 to the 15 allowed.",
-                    "start": 13, "end": 70,
-                },
-                "MOCK_S3776_002": {
-                    "component": "MockCommerce:Services/ShippingCalculator.cs",
-                    "line": 12,
-                    "msg": "Refactor this method to reduce its Cognitive Complexity from 22 to the 15 allowed.",
-                    "start": 12, "end": 63,
-                },
-                "MOCK_S3776_003": {
-                    "component": "MockCommerce:Services/DiscountEngine.cs",
-                    "line": 12,
-                    "msg": "Refactor this method to reduce its Cognitive Complexity from 20 to the 15 allowed.",
-                    "start": 12, "end": 68,
-                },
-            }
-
-            is_mock = issue_key in mock_registry
-
-            if is_mock:
-                m = mock_registry[issue_key]
-                # For mock issues, root is mock_project/MockCommerce
-                target_path = Path("mock_project/MockCommerce").resolve()
-                verifier_path = Path("mock_project").resolve()
-                issue = SonarIssue(
-                    key=issue_key,
-                    rule="csharpsquid:S3776",
-                    severity="CRITICAL",
-                    component=m["component"],
-                    project="MockCommerce",
-                    line=m["line"],
-                    message=m["msg"],
-                    status="OPEN",
-                    text_range=TextRange(start_line=m["start"], end_line=m["end"]),
-                )
-            else:
-                from sonar.connector import SonarConnector
-                connector = SonarConnector(host_url=host_url, token=token)
-                issue = connector.get_issue_by_key(issue_key)
-                if not issue:
-                    self._send_error(f"Issue '{issue_key}' not found on SonarQube.")
-                    return
-                target_path = Path(".").resolve()
-                verifier_path = target_path
-
-            from sonar.refactor_agent import RefactorAgent
-            from sonar.verifier_agent import VerifierAgent
-            from sonar.agent_loop import SonarRefactorLoop
-
-            matcher = IssueMatcher(target_path)
-            # Point verifier at the .sln for proper dotnet build/test
-            sln_path = verifier_path / "MockCommerce.sln" if is_mock else verifier_path
-            verifier = VerifierAgent(sln_path)
-            refactorer = RefactorAgent()
-            loop = SonarRefactorLoop(matcher=matcher, verifier_agent=verifier, refactor_agent=refactorer)
-
-            add_log(f"Processing Sonar issue {issue_key} (DryRun: {dry_run})...", "sys")
-
-            def run_resolve():
-                try:
-                    res = loop.resolve_issue(issue, dry_run=dry_run, run_tests=not is_mock)
-                    status = res.get("status", "UNKNOWN")
-                    add_log(f"Issue {issue_key} outcome: {status}", "success" if status in ("VERIFIED", "DRY_RUN") else "error")
-                    if res.get("refactored_code"):
-                        add_log(f"Refactored code preview:\n{res['refactored_code'][:500]}", "info")
-                    finish_job(job_id, res)
-                except Exception as ex:
-                    add_log(f"Resolve failed for {issue_key}: {ex}", "error")
-                    finish_job(job_id, {"status": "ERROR", "message": str(ex)})
-
-            job_id = create_job()
-            t = threading.Thread(target=run_resolve, daemon=True)
-            t.start()
-            self._send_json({"status": "RUNNING", "job_id": job_id, "message": f"Resolve started for {issue_key}"})
+            self._send_json({"status": "RUNNING", "job_id": job_id, "command": " ".join(cmd)})
             return
 
         else:
-            self.send_error(404, "Endpoint not found")
+            self._send_error("Endpoint not found", 404)
 
 
-def run_server(port: int = 5000):
+def run_server(port: int = 5000) -> None:
     socketserver.TCPServer.allow_reuse_address = True
     server = socketserver.ThreadingTCPServer(("127.0.0.1", port), StudioHandler)
     server.daemon_threads = True
-    add_log(f"Nemotron C# Studio Server listening at http://127.0.0.1:{port}", "sys")
-    print(f"======================================================================")
-    print(f"  NEMOTRON C# STUDIO - WEB UI SERVER RUNNING")
+    add_log(f"C# TestGen Studio Server listening at http://127.0.0.1:{port}", "sys")
+    print("=" * 70)
+    print("  C# TESTGEN STUDIO - WEB UI SERVER RUNNING")
     print(f"  URL: http://127.0.0.1:{port}")
-    print(f"======================================================================")
+    print("=" * 70)
     server.serve_forever()
 
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="AI TestGen Studio Server")
+    parser = argparse.ArgumentParser(description="C# TestGen Studio Server")
     parser.add_argument("--port", type=int, default=5000, help="Port to run server on")
     parser.add_argument("pos_port", nargs="?", type=int, default=None, help="Optional positional port")
     cli_args = parser.parse_args()

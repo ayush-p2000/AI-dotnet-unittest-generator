@@ -1,12 +1,12 @@
 """
 testgen.memory
 File Iteration Memory Cache for Unit Test Generation & Refinement.
-Tracks generation history, detects regressions, provides memory context to Author,
-and rolls back poisoned code to the best-known baseline.
+Tracks generation history, detects regressions, provides accurate memory context
+to AuthorAgent, and rolls back poisoned code to the best-known baseline.
 """
 
-from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -26,12 +26,13 @@ class IterationRecord:
 class FileIterationMemory:
     """
     In-memory cache of iteration results for a single target file during test generation.
-    Maintains historical context, detects regressions, and clears when the file is completed.
     """
 
     def __init__(self, target_file: str):
         self.target_file = target_file
         self.records: List[IterationRecord] = []
+        self.last_rollback_from: Optional[int] = None
+        self.last_rollback_to: Optional[int] = None
 
     def record_iteration(
         self,
@@ -39,19 +40,19 @@ class FileIterationMemory:
         code: str,
         eval_result: Dict[str, Any],
     ) -> None:
-        test_counts = eval_result.get("test_counts", {})
+        test_counts = eval_result.get("test_counts") or {}
         self.records.append(
             IterationRecord(
                 iteration=iteration,
                 code=code,
                 status=eval_result.get("status", "UNKNOWN"),
-                coverage_pct=eval_result.get("coverage_pct", 0.0),
-                passed=eval_result.get("passed", False),
-                total_tests=test_counts.get("total", 0),
-                passed_tests=test_counts.get("passed", 0),
-                failed_tests=test_counts.get("failed", 0),
-                failures=eval_result.get("test_failures", [])[:5],
-                compile_errors=eval_result.get("compile_errors", [])[:5],
+                coverage_pct=float(eval_result.get("coverage_pct", 0.0)),
+                passed=bool(eval_result.get("passed", False)),
+                total_tests=int(test_counts.get("total", 0)),
+                passed_tests=int(test_counts.get("passed", 0)),
+                failed_tests=int(test_counts.get("failed", 0)),
+                failures=(eval_result.get("test_failures") or [])[:5],
+                compile_errors=(eval_result.get("compile_errors") or [])[:5],
             )
         )
 
@@ -60,37 +61,39 @@ class FileIterationMemory:
         passing = [r for r in self.records if r.passed]
         if passing:
             return max(passing, key=lambda r: (r.coverage_pct, r.passed_tests))
-        compiling = [r for r in self.records if r.status != "COMPILE_ERROR"]
+        compiling = [r for r in self.records if r.status not in ("COMPILE_ERROR", "NO_TESTS")]
         if compiling:
-            return max(compiling, key=lambda r: (r.coverage_pct, -r.failed_tests))
+            return max(compiling, key=lambda r: (r.coverage_pct, r.passed_tests, -r.failed_tests))
         return self.records[-1] if self.records else None
 
     def get_base_code_for_next_iteration(self, current_code: str) -> str:
         """
         Determines the base code for the next iteration.
-        If the latest iteration was a severe regression (e.g., crash, 0% coverage, or compile error
-        after an earlier iteration was compiling/passing), rolls back to the best record.
+        If the latest iteration caused a regression (compile error, 0 tests, 0% coverage
+        after positive coverage, or broke previously passing tests with lower coverage),
+        rolls back to the best-known record and tracks the rollback for `format_memory_prompt`.
         """
+        self.last_rollback_from = None
+        self.last_rollback_to = None
+
         if len(self.records) < 2:
             return current_code
 
         latest = self.records[-1]
         best = self.get_best_record()
-
-        if not best:
+        if not best or best.iteration == latest.iteration or not best.code:
             return current_code
 
-        # Detect regression:
-        # 1. Latest has 0.0% coverage (crashed or aborted) while best had > 0%
-        # 2. Latest failed compilation while best compiled
-        # 3. Latest has fewer passed tests and lower coverage than best
         is_regression = (
             (latest.coverage_pct == 0.0 and best.coverage_pct > 0.0)
             or (latest.status == "COMPILE_ERROR" and best.status != "COMPILE_ERROR")
+            or (latest.status == "NO_TESTS" and best.status != "NO_TESTS")
             or (latest.passed_tests < best.passed_tests and latest.coverage_pct < best.coverage_pct)
         )
 
-        if is_regression and best.iteration != latest.iteration and best.code:
+        if is_regression:
+            self.last_rollback_from = latest.iteration
+            self.last_rollback_to = best.iteration
             return best.code
 
         return current_code
@@ -98,7 +101,7 @@ class FileIterationMemory:
     def format_memory_prompt(self) -> str:
         """
         Builds a concise summary of previous attempts for the Author prompt.
-        Helps the model learn what was already tried, what worked, and what failed.
+        Only emits a rollback notice when `get_base_code_for_next_iteration` actually rolled back.
         """
         if not self.records:
             return ""
@@ -123,18 +126,18 @@ class FileIterationMemory:
                 summary += f" | Compiler: {first_err[:100]}"
             lines.append(summary)
 
-        if len(self.records) >= 2:
-            latest = self.records[-1]
-            if best and latest.iteration != best.iteration and (latest.coverage_pct < best.coverage_pct or latest.status == "COMPILE_ERROR"):
-                lines.append(
-                    f"\n[REGRESSION NOTICE] Iteration {latest.iteration} caused a regression. "
-                    f"The base code below has been ROLLED BACK to Iteration {best.iteration} "
-                    f"({best.coverage_pct:.1f}% coverage). Build upon the working Iteration {best.iteration} code "
-                    f"and do NOT repeat the modifications that caused Iteration {latest.iteration} to fail."
-                )
+        if self.last_rollback_from is not None and self.last_rollback_to is not None and best:
+            lines.append(
+                f"\n[REGRESSION NOTICE] Iteration {self.last_rollback_from} caused a regression. "
+                f"The base code below has been ROLLED BACK to Iteration {self.last_rollback_to} "
+                f"({best.coverage_pct:.1f}% coverage). Build upon Iteration {self.last_rollback_to} "
+                f"and avoid repeating the changes that broke Iteration {self.last_rollback_from}."
+            )
 
         return "\n".join(lines)
 
     def clear(self) -> None:
-        """Clears the iteration cache once the file generation completes."""
+        """Clears the iteration cache once file generation completes."""
         self.records.clear()
+        self.last_rollback_from = None
+        self.last_rollback_to = None

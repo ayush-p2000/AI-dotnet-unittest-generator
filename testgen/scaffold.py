@@ -1,3 +1,11 @@
+"""
+xUnit Test Project Scaffolder (.NET 8 and .NET 10+ Only)
+========================================================
+Creates isolated xUnit test projects matching the target project's TFM
+(strictly .NET 8 or .NET 10+), wiring NuGet packages, project references,
+InternalsVisibleTo, and analyzer isolation.
+"""
+
 import re
 import shutil
 import subprocess
@@ -5,20 +13,35 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from testgen.dotnet import get_dotnet_cmd
+from testgen.dotnet import (
+    get_base_tfm,
+    get_dotnet_cmd,
+    get_supported_installed_sdks,
+    is_supported_tfm,
+    parse_tfm_major,
+    select_supported_tfm,
+)
 from testgen.logger import get_logger
 
 TFM_RE = re.compile(r"<TargetFramework>\s*([^<\s]+)\s*</TargetFramework>", re.IGNORECASE)
 TFMS_RE = re.compile(r"<TargetFrameworks>\s*([^<\s]+)\s*</TargetFrameworks>", re.IGNORECASE)
 
 
-def run(cmd: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+def run(cmd: List[str], cwd: Optional[Path] = None, timeout: float = 180.0) -> subprocess.CompletedProcess:
     logger = get_logger()
     cmd = list(cmd)
     if cmd and cmd[0] == "dotnet":
         cmd[0] = get_dotnet_cmd()
     logger.info(f"$ {' '.join(cmd)}")
-    result = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
+    result = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=timeout,
+    )
     if result.stdout.strip():
         logger.info(result.stdout.strip())
     if result.returncode != 0:
@@ -35,15 +58,13 @@ def run(cmd: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProce
 
 def _resolve_msbuild_property(prop_name: str, start_file: Path, depth: int = 0) -> str:
     """
-    Recursively resolves an MSBuild property $(PropertyName) by checking:
-    1. Direct imports (<Import Project="..." />) within start_file
-    2. Directory hierarchy for Directory.Build.props, common.props, Directory.Build.targets
+    Recursively resolves an MSBuild property $(PropertyName) by checking
+    <Import Project="..." /> and ancestor Directory.Build.props / common.props / Directory.Build.targets.
     """
     if depth > 5:
         return ""
-    cand_files = []
+    cand_files: List[Path] = []
 
-    # 1. Imports inside start_file
     try:
         text = start_file.read_text(encoding="utf-8-sig", errors="ignore")
         for imp in re.findall(r"<Import\s+Project=[\"\x27]([^\"\x27]+)[\"\x27]", text, re.IGNORECASE):
@@ -53,7 +74,6 @@ def _resolve_msbuild_property(prop_name: str, start_file: Path, depth: int = 0) 
     except Exception:
         pass
 
-    # 2. Directory tree up to filesystem root
     cur = start_file.parent
     while cur != cur.parent:
         for name in ["Directory.Build.props", "common.props", "Directory.Build.targets"]:
@@ -84,71 +104,68 @@ def _resolve_msbuild_property(prop_name: str, start_file: Path, depth: int = 0) 
 def detect_target_framework(csproj_path: Path) -> str:
     """
     Detects target framework, handling <TargetFramework>, <TargetFrameworks>,
-    MSBuild property variables (e.g. $(ElectronNetTargetFrameworks)), and Directory.Build.props.
-    Guarantees a concrete, valid TFM string like 'net10.0' or 'net8.0'.
+    MSBuild property variables, and Directory.Build.props.
+    Strictly enforces .NET 8 (net8.0) and .NET 10+ (net10.0+) compatibility.
     """
     text = csproj_path.read_text(encoding="utf-8-sig", errors="ignore")
-    raw_candidates = []
+    raw_candidates: List[str] = []
 
-    m = TFM_RE.search(text)
-    if m:
-        val = m.group(1).strip()
-        if "$(" in val:
-            sub = re.search(r"\$\(([^)]+)\)", val)
-            if sub:
-                resolved = _resolve_msbuild_property(sub.group(1), csproj_path)
-                if resolved:
-                    raw_candidates.append(resolved)
-        else:
-            raw_candidates.append(val)
+    def _collect_from_text(xml_text: str, origin_file: Path) -> None:
+        for regex in (TFM_RE, TFMS_RE):
+            m = regex.search(xml_text)
+            if m:
+                val = m.group(1).strip()
+                if "$(" in val:
+                    sub = re.search(r"\$\(([^)]+)\)", val)
+                    if sub:
+                        resolved = _resolve_msbuild_property(sub.group(1), origin_file)
+                        if resolved:
+                            raw_candidates.append(resolved)
+                else:
+                    raw_candidates.append(val)
 
-    m_multi = TFMS_RE.search(text)
-    if m_multi:
-        val = m_multi.group(1).strip()
-        if "$(" in val:
-            sub = re.search(r"\$\(([^)]+)\)", val)
-            if sub:
-                resolved = _resolve_msbuild_property(sub.group(1), csproj_path)
-                if resolved:
-                    raw_candidates.append(resolved)
-        else:
-            raw_candidates.append(val)
+    _collect_from_text(text, csproj_path)
 
-    # Walk up parent directories to check Directory.Build.props
     cur = csproj_path.parent
     while cur != cur.parent:
         props = cur / "Directory.Build.props"
         if props.is_file():
             try:
                 p_text = props.read_text(encoding="utf-8-sig", errors="ignore")
-                m_p = TFM_RE.search(p_text)
-                if m_p:
-                    raw_candidates.append(m_p.group(1).strip())
-                m_pm = TFMS_RE.search(p_text)
-                if m_pm:
-                    raw_candidates.append(m_pm.group(1).strip())
+                _collect_from_text(p_text, props)
             except Exception:
                 pass
         cur = cur.parent
 
+    all_tokens: List[str] = []
     for cand in raw_candidates:
-        tokens = [t.strip() for t in cand.split(";") if t.strip() and not t.strip().startswith("$")]
-        for pref in ["net10.0", "net9.0", "net8.0", "net7.0", "net6.0"]:
-            if pref in tokens:
-                return pref
-        for t in sorted(tokens, reverse=True):
-            if t.startswith("net") and "." in t:
-                return t
-        if tokens and tokens[0].startswith("net"):
-            return tokens[0]
+        for tok in cand.split(";"):
+            cleaned = tok.strip()
+            if cleaned and not cleaned.startswith("$"):
+                all_tokens.append(cleaned)
 
+    if all_tokens:
+        selected = select_supported_tfm(all_tokens)
+        if selected:
+            return selected
+        raise ValueError(
+            f"Unsupported TargetFramework(s) {all_tokens} in '{csproj_path.name}'. "
+            "Only .NET 8 (net8.0) and .NET 10+ (net10.0+) are supported."
+        )
+
+    # No explicit TFM element found anywhere -> pick default matching installed supported SDK
+    sdks = get_supported_installed_sdks()
+    if any(maj >= 10 for maj, _, _ in sdks):
+        max_maj = max(maj for maj, _, _ in sdks if maj >= 10)
+        return f"net{max_maj}.0"
     return "net8.0"
 
 
 def set_target_framework(csproj_path: Path, tfm: str) -> None:
-    # Ensure tfm is concrete and not empty or a variable
-    if not tfm or "$" in tfm or ";" in tfm:
-        tfm = "net8.0"
+    if not is_supported_tfm(tfm):
+        raise ValueError(
+            f"Unsupported TargetFramework '{tfm}'. Only .NET 8 (net8.0) and .NET 10+ (net10.0+) are supported."
+        )
 
     raw_bytes = csproj_path.read_bytes()
     has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
@@ -172,7 +189,7 @@ def ensure_internals_visible_to(main_csproj: Path, test_project_name: str) -> No
     encoding = "utf-8-sig" if has_bom else "utf-8"
 
     text = raw_bytes.decode(encoding, errors="ignore")
-    if f'InternalsVisibleTo Include="{test_project_name}"' in text or f'InternalsVisibleTo Include="$(AssemblyName).Tests"' in text:
+    if f'InternalsVisibleTo Include="{test_project_name}"' in text or 'InternalsVisibleTo Include="$(AssemblyName).Tests"' in text:
         return
 
     internals_xml = (
@@ -186,8 +203,11 @@ def ensure_internals_visible_to(main_csproj: Path, test_project_name: str) -> No
         logger.info(f"Granted InternalsVisibleTo to {test_project_name} in {main_csproj.name}")
 
 
-def ensure_main_project_excludes_tests(main_csproj: Path) -> None:
-    """Prevents the main C# project from compiling test files if tests/ is a subfolder."""
+def ensure_main_project_excludes_tests(main_csproj: Path) -> bool:
+    """
+    Prevents the main C# project from compiling test files if tests/ is a subfolder.
+    Returns True if the project file was modified.
+    """
     logger = get_logger()
     raw_bytes = main_csproj.read_bytes()
     has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
@@ -195,7 +215,7 @@ def ensure_main_project_excludes_tests(main_csproj: Path) -> None:
 
     text = raw_bytes.decode(encoding, errors="ignore")
     if "tests\\**" in text or "tests/**" in text:
-        return
+        return False
 
     exclude_xml = (
         "\n  <PropertyGroup>\n"
@@ -206,12 +226,14 @@ def ensure_main_project_excludes_tests(main_csproj: Path) -> None:
         new_text = text.replace("</Project>", f"{exclude_xml}</Project>")
         main_csproj.write_text(new_text, encoding=encoding)
         logger.info(f"Added tests folder exclusion to {main_csproj.name}")
+        return True
+    return False
 
 
 def add_package_if_missing(test_csproj: Path, package_name: str, version: Optional[str] = None) -> None:
     logger = get_logger()
     text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
-    if f'Include="{package_name}"' in text or f'include="{package_name}"' in text.lower():
+    if f'include="{package_name.lower()}"' in text.lower():
         logger.info(f"Package {package_name} already referenced in {test_csproj.name}")
         return
 
@@ -229,39 +251,32 @@ def get_efcore_version(main_csproj: Path, tfm: str) -> Optional[str]:
     if "Microsoft.EntityFrameworkCore" not in text and "Npgsql.EntityFrameworkCore" not in text:
         return None
 
-    # Check if a specific version is used
     m = re.search(r'Include="Microsoft\.EntityFrameworkCore(?:\.[\w]+)?"\s+Version="([^"]+)"', text)
     if m:
-        ver = m.group(1).split(".")[0]  # Get major version like "8" or "9"
-        return f"{ver}.*"
+        ver_major = m.group(1).split(".")[0]
+        if ver_major.isdigit() and (int(ver_major) == 8 or int(ver_major) >= 10):
+            return f"{ver_major}.*"
 
-    # Fallback to TFM major version (e.g. net8.0 -> 8.*)
-    tfm_match = re.search(r"net(\d+)", tfm)
-    if tfm_match:
-        return f"{tfm_match.group(1)}.*"
+    major = parse_tfm_major(tfm)
+    if major is not None and (major == 8 or major >= 10):
+        return f"{major}.*"
     return "8.*"
 
 
 def clean_obj_bin(folder: Path) -> None:
-    """Removes contaminated bin and obj folders if build was corrupted."""
-    # Bug 6 fix: searches folder for obj and bin directories properly
-    for p in folder.glob("**/obj"):
-        if p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-    for p in folder.glob("**/bin"):
+    """Removes obj/ and bin/ directly inside `folder` to avoid stale generated attributes."""
+    for sub in ("obj", "bin"):
+        p = folder / sub
         if p.is_dir():
             shutil.rmtree(p, ignore_errors=True)
 
 
 def ensure_test_project_isolation(test_csproj: Path, tests_dir: Path) -> None:
     """
-    Isolates test projects from parent solution's strict code analysis/StyleCop/editorconfig rules.
-    1. Creates .editorconfig with root = true in tests_dir to block parent rules like CA1707 (no underscores in method names).
-    2. Configures test_csproj to disable analyzers and warnings-as-errors during build.
+    Isolates test projects from parent solution's code analysis / StyleCop / editorconfig rules.
     """
     logger = get_logger()
 
-    # 1. Isolate via .editorconfig in the test project directory
     editorconfig_path = tests_dir / ".editorconfig"
     if not editorconfig_path.exists():
         editorconfig_content = (
@@ -278,7 +293,6 @@ def ensure_test_project_isolation(test_csproj: Path, tests_dir: Path) -> None:
         editorconfig_path.write_text(editorconfig_content, encoding="utf-8")
         logger.info(f"Created isolated .editorconfig at {editorconfig_path}")
 
-    # 2. Configure test_csproj MSBuild properties
     text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
     if "RunAnalyzersDuringBuild" not in text:
         isolation_xml = (
@@ -293,7 +307,6 @@ def ensure_test_project_isolation(test_csproj: Path, tests_dir: Path) -> None:
             "  </PropertyGroup>\n"
         )
         if "</Project>" in text:
-            # Clean up older standalone NU1605 block if present
             if "<NoWarn>$(NoWarn);NU1605</NoWarn>" in text:
                 text = re.sub(r"\s*<PropertyGroup>\s*<NoWarn>\$\(NoWarn\);NU1605</NoWarn>\s*</PropertyGroup>", "", text)
             new_text = text.replace("</Project>", f"{isolation_xml}</Project>")
@@ -308,7 +321,7 @@ def ensure_aspnetcore_reference_if_needed(main_csproj: Path, test_csproj: Path) 
     test_text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
 
     is_web = (
-        'Sdk="Microsoft.NET.Sdk.Web"' in main_text
+        'sdk="microsoft.net.sdk.web"' in main_text.lower()
         or "Microsoft.AspNetCore.App" in main_text
         or "Microsoft.AspNetCore" in main_text
     )
@@ -322,6 +335,7 @@ def ensure_aspnetcore_reference_if_needed(main_csproj: Path, test_csproj: Path) 
             new_text = test_text.replace("</Project>", f"{framework_ref}</Project>")
             test_csproj.write_text(new_text, encoding="utf-8")
             logger.info(f"Added Microsoft.AspNetCore.App framework reference to {test_csproj.name}")
+
 
 def ensure_electronnet_metadata_if_needed(main_csproj: Path, test_csproj: Path) -> None:
     """Ensures test project has ElectronExecutable AssemblyMetadata if testing Electron.NET apps."""
@@ -392,9 +406,9 @@ def scaffold_test_project(
     root_path = Path(root).resolve()
     main_csproj = Path(csproj_path).resolve()
     tfm = detect_target_framework(main_csproj)
+    base_tfm = get_base_tfm(tfm)
 
-    # 1. Prevent main project from compiling tests subfolder & grant access to internal types
-    ensure_main_project_excludes_tests(main_csproj)
+    excluded_added = ensure_main_project_excludes_tests(main_csproj)
     ensure_internals_visible_to(main_csproj, f"{project_name}.Tests")
 
     tests_dir = root_path / "tests" / f"{project_name}.Tests"
@@ -402,45 +416,39 @@ def scaffold_test_project(
 
     if not test_csproj.exists():
         tests_dir.parent.mkdir(parents=True, exist_ok=True)
-        # Create xUnit test project
-        run(["dotnet", "new", "xunit", "-n", f"{project_name}.Tests", "-o", str(tests_dir)])
+        try:
+            run(["dotnet", "new", "xunit", "-n", f"{project_name}.Tests", "-o", str(tests_dir), "-f", base_tfm])
+        except RuntimeError:
+            run(["dotnet", "new", "xunit", "-n", f"{project_name}.Tests", "-o", str(tests_dir)])
+
         set_target_framework(test_csproj, tfm)
         logger.info(f"Set {test_csproj.name} TargetFramework to {tfm}")
 
-        # Wire reference to the target project
         run(["dotnet", "add", str(test_csproj), "reference", str(main_csproj)])
 
-        # Remove boilerplate UnitTest1.cs
         default_test_file = tests_dir / "UnitTest1.cs"
         if default_test_file.exists():
             default_test_file.unlink()
             logger.info(f"Removed boilerplate {default_test_file.name}")
     else:
         logger.info(f"Test project already exists at {test_csproj}")
-        # Repair/update target framework if missing or invalid
         set_target_framework(test_csproj, tfm)
         default_test_file = tests_dir / "UnitTest1.cs"
         if default_test_file.exists():
             default_test_file.unlink()
 
-    # 2. Suppress package downgrade & analyzer warnings on test project
     ensure_test_project_isolation(test_csproj, tests_dir)
-
-    # 3. Universal references for multi-project solutions & ASP.NET Core
     ensure_aspnetcore_reference_if_needed(main_csproj, test_csproj)
     ensure_electronnet_metadata_if_needed(main_csproj, test_csproj)
     ensure_referenced_projects_linked(main_csproj, test_csproj)
 
-    # 4. Add core unit testing & mocking packages
     add_package_if_missing(test_csproj, "Moq")
     add_package_if_missing(test_csproj, "FluentAssertions")
 
-    # 5. Add EF Core InMemory provider if main project uses EF Core
     ef_ver = get_efcore_version(main_csproj, tfm)
     if ef_ver:
         add_package_if_missing(test_csproj, "Microsoft.EntityFrameworkCore.InMemory", ef_ver)
 
-    # 6. Wire to solution (safely, never failing scaffolding if sln cannot be updated)
     sln_path = find_solution_file(root_path)
     if not sln_path:
         sln_path = root_path / f"{project_name}.sln"
@@ -457,23 +465,20 @@ def scaffold_test_project(
             run(["dotnet", "sln", str(sln_path), "add", str(main_csproj)])
         except Exception:
             pass
-
         try:
             run(["dotnet", "sln", str(sln_path), "add", str(test_csproj)])
         except Exception:
             pass
 
     if verify_build:
-        # Clean corrupted obj/bin in main project to avoid duplicate attribute errors.
-        clean_obj_bin(main_csproj.parent)
+        if excluded_added:
+            clean_obj_bin(main_csproj.parent)
 
         logger.info("\n--- Verifying test project build ---")
         try:
             run(["dotnet", "build", str(test_csproj)])
             logger.info("Test project built successfully!\n")
         except RuntimeError as e:
-            # If the test project already had test files and failed due to them,
-            # warn instead of hard aborting so the user can use the Critic/Author loop to heal them.
             existing_tests = [f for f in tests_dir.glob("**/*.cs") if f.name != "UnitTest1.cs"]
             if existing_tests:
                 logger.warning(f"Build verification warning on existing test files: {e}")
