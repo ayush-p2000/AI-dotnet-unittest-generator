@@ -1,91 +1,95 @@
-import os
-import sys
-import urllib.request
-import json
-from dotenv import load_dotenv
-from openai import OpenAI
+"""
+Environment & Connectivity Verification Script
+==============================================
+Checks Custom AI Model configuration, .NET 8 / .NET 10+ SDK availability,
+and Roslyn AST Scanner readiness. Pass `--live` to send a test prompt.
+"""
 
-# Ensure UTF-8 output on Windows terminals
+import argparse
+import subprocess
+import sys
+
+from dotenv import load_dotenv
+
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 load_dotenv()
 
+parser = argparse.ArgumentParser(description="Verify C# TestGen Studio environment")
+parser.add_argument("--live", action="store_true", help="Send a live test prompt to the configured AI endpoint")
+args = parser.parse_args()
+
 print("=" * 60)
-print("  AI UNIT TEST GENERATOR - MULTI-AGENT CONNECTIVITY CHECK")
+print("  C# TESTGEN STUDIO - ENVIRONMENT VERIFICATION")
 print("=" * 60)
 
-# 1. Check Local Ollama (Qwen 3 Coder)
-ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-ollama_model = os.environ.get("OLLAMA_MODEL", "qwen3-coder:latest")
-print(f"\n[1] Checking Local Ollama ({ollama_url})...")
+# 1. Check Custom AI Model Client
+print("\n[1] Checking Custom AI Model Client...")
 try:
-    tags_url = ollama_url.replace("/v1", "/api/tags").rstrip("/")
-    if "/api/tags" not in tags_url:
-        tags_url = "http://localhost:11434/api/tags"
-    req = urllib.request.Request(tags_url, headers={"User-Agent": "AI-TestGen-Verify"})
-    with urllib.request.urlopen(req, timeout=3) as resp:
-        if resp.status == 200:
-            data = json.loads(resp.read().decode())
-            models = [m["name"] for m in data.get("models", [])]
-            print("    [OK] Ollama Service: ONLINE")
-            print(f"    [OK] Installed Models: {', '.join(models) if models else 'None'}")
+    from testgen.model_client import CustomModelClient
 
-            # Test prompt completion
-            print(f"    Testing generation with model '{ollama_model}'...")
-            client = OpenAI(base_url=ollama_url, api_key="ollama")
-            res = client.chat.completions.create(
-                model=ollama_model,
-                messages=[{"role": "user", "content": "Reply with exactly: OLLAMA_QWEN_OK"}],
-                max_tokens=15,
+    client = CustomModelClient()
+    if client.is_configured():
+        print(f"    [READY] Endpoint:   {client.endpoint}")
+        print(f"    [READY] Model:      {client.model_name}")
+        print(f"    [READY] SSL Verify: {client.verify_ssl}")
+        print(f"    [READY] Use Proxy:  {client.use_proxy}")
+        print(f"    [READY] Timeout:    {client.default_timeout:.0f}s")
+        if args.live:
+            print("    Testing live completion...")
+            res = client.generate(
+                system_prompt="You are a helpful assistant.",
+                user_prompt="Reply with exactly: OK",
+                timeout=30.0,
             )
-            reply = res.choices[0].message.content.strip()
-            print(f"    [OK] Response: {reply}")
-            print("    [READY] LOCAL QWEN 3 CODER IS FULLY OPERATIONAL")
+            print(f"    [OK] Live response: {res.content.strip()[:100]}")
+    else:
+        print("    [PENDING] Custom model is not configured yet.")
+        print("    [INFO] Set CUSTOM_MODEL_BASE_URL, CUSTOM_MODEL_API_KEY, and CUSTOM_MODEL_NAME in .env.")
 except Exception as e:
-    print(f"    [FAIL] Ollama not reachable or error: {e}")
-    print("    [INFO] To use Local Qwen 3 Coder, start Ollama ('ollama serve') and run 'ollama pull qwen3-coder:latest'.")
+    print(f"    [FAIL] Model client check error: {e}")
 
-# 2. Check Google Gemini
-gemini_key = os.environ.get("GEMINI_API_KEY")
-print(f"\n[2] Checking Google Gemini API...")
-if not gemini_key or gemini_key.startswith("your_"):
-    print("    [SKIP] GEMINI_API_KEY not configured in .env")
-else:
-    try:
-        gemini_client = OpenAI(
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-            api_key=gemini_key,
-        )
-        res = gemini_client.chat.completions.create(
-            model="gemini-3.5-flash-lite",
-            messages=[{"role": "user", "content": "Reply with exactly: GEMINI_OK"}],
-            max_tokens=15,
-        )
-        reply = res.choices[0].message.content.strip()
-        print(f"    [OK] Response: {reply}")
-        print("    [READY] GOOGLE GEMINI IS FULLY OPERATIONAL")
-    except Exception as e:
-        print(f"    [FAIL] Gemini verification error: {e}")
-
-# 3. Check .NET SDK
-print(f"\n[3] Checking .NET SDK...")
+# 2. Check .NET SDK (.NET 8 and .NET 10+ only)
+print("\n[2] Checking .NET SDK (.NET 8 and .NET 10+ only)...")
 try:
-    from testgen.dotnet import find_dotnet, ensure_dotnet_env
+    from testgen.dotnet import (
+        ensure_dotnet_env,
+        find_dotnet,
+        get_installed_dotnet_sdks,
+        get_supported_installed_sdks,
+    )
+
     ensure_dotnet_env()
     dotnet_bin = find_dotnet()
     if dotnet_bin:
-        import subprocess
-        proc = subprocess.run([dotnet_bin, "--version"], capture_output=True, text=True)
-        version = proc.stdout.strip()
+        proc = subprocess.run([dotnet_bin, "--version"], capture_output=True, text=True, timeout=15)
+        all_sdks = get_installed_dotnet_sdks()
+        supported_sdks = get_supported_installed_sdks()
         print(f"    [OK] dotnet binary: {dotnet_bin}")
-        print(f"    [OK] .NET SDK Version: {version}")
-        print("    [READY] .NET SDK IS FULLY OPERATIONAL")
+        print(f"    [OK] Active SDK:    {proc.stdout.strip()}")
+        print(f"    [OK] Installed SDKs:{', '.join(v for _, _, v in all_sdks) or 'None'}")
+        if supported_sdks:
+            print(f"    [READY] Supported (.NET 8 / .NET 10+): {', '.join(v for _, _, v in supported_sdks)}")
+        else:
+            print("    [WARN] No .NET 8 or .NET 10+ SDK detected. Only .NET 8 and .NET 10+ are supported.")
     else:
         print("    [FAIL] .NET SDK ('dotnet') not found.")
-        print("    [INFO] Please install .NET 8+ SDK: https://dotnet.microsoft.com/download")
+        print("    [INFO] Install .NET 8 or .NET 10+ SDK: https://dotnet.microsoft.com/download")
 except Exception as e:
     print(f"    [FAIL] Could not verify .NET SDK: {e}")
+
+# 3. Check Roslyn AST Scanner
+print("\n[3] Checking Roslyn AST Scanner...")
+try:
+    from testgen.scanner import get_roslyn_status
+
+    status = get_roslyn_status()
+    print(f"    [OK] {status['message']}")
+    if not status["compiled"]:
+        print(f"    [INFO] Build manually with: {status['setup_command']}")
+except Exception as e:
+    print(f"    [FAIL] Could not verify Roslyn scanner: {e}")
 
 print("\n" + "=" * 60)
 print("  VERIFICATION COMPLETE")

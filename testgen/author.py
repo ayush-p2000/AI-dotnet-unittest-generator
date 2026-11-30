@@ -1,303 +1,338 @@
+"""
+Author Agent (Unit Test Generator)
+==================================
+Assembles priority-ordered C# unit test prompts and delegates completion
+to the configured `CustomModelClient`. Includes syntax-aware C# code extraction.
+"""
+
 import os
 import re
-import time
 from typing import Any, Dict, List, Optional
-from dotenv import load_dotenv
-from openai import OpenAI
 
-from testgen.logger import get_logger
-
-load_dotenv()
-
-
-def get_gemini_api_keys() -> List[str]:
-    """Finds all GEMINI_API_KEY* defined in environment or .env."""
-    keys = []
-    main_k = os.environ.get("GEMINI_API_KEY")
-    if main_k and main_k not in keys:
-        keys.append(main_k)
-
-    for k, v in os.environ.items():
-        if k.startswith("GEMINI_API_KEY_") and v and v not in keys:
-            keys.append(v)
-
-    if not keys:
-        raise ValueError("No GEMINI_API_KEY or GEMINI_API_KEY_* found in .env")
-    return keys
-
-
-def get_qwen_api_keys() -> List[str]:
-    """Finds all QWEN_API_KEY* or DASHSCOPE_API_KEY defined in environment or .env."""
-    keys = []
-    main_k = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY")
-    if main_k and main_k not in keys:
-        keys.append(main_k)
-
-    for k, v in os.environ.items():
-        if (k.startswith("QWEN_API_KEY_") or k.startswith("DASHSCOPE_API_KEY_")) and v and v not in keys:
-            keys.append(v)
-
-    if not keys:
-        raise ValueError("No QWEN_API_KEY or DASHSCOPE_API_KEY found in .env for Qwen Cloud")
-    return keys
-
-
-def resolve_provider(provider: Optional[str] = None, model_name: Optional[str] = None) -> str:
-    """
-    Determines whether to use 'ollama', 'gemini', 'qwen-cloud', or 'openrouter'.
-    """
-    if provider and provider.lower() not in ["auto", ""]:
-        return provider.lower()
-
-    if model_name:
-        m = model_name.lower()
-        if m.startswith("gemini"):
-            return "gemini"
-        if "/" in m:
-            return "openrouter"
-        if m.startswith("qwen") or "coder" in m:
-            if os.environ.get("AI_PROVIDER") == "qwen-cloud":
-                return "qwen-cloud"
-            if os.environ.get("AI_PROVIDER") == "openrouter":
-                return "openrouter"
-            return "ollama"
-
-    return os.environ.get("AI_PROVIDER", "ollama").lower()
+from testgen.chunker import (
+    build_optimized_target_code,
+    build_priority_blueprint,
+    extract_method_chunks,
+    prioritize_methods,
+)
+from testgen.csharp_lexer import count_braces
+from testgen.logger import get_logger, log_ai_result_details, log_prompt_details
+from testgen.model_client import (
+    CustomModelClient,
+    ModelNotConfiguredError,
+    ModelRateLimitError,
+)
 
 
 def extract_csharp_code(text: str) -> str:
-    """Extracts raw C# code from markdown code fences or raw text."""
-    match = re.search(r"```(?:csharp|cs)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-    return text.strip()
+    """
+    Extracts raw C# code from markdown code fences or raw text.
+    Handles multiple code blocks (picking the largest C# block), unclosed fences
+    on truncated responses, conversational prose, and unbalanced braces using
+    a syntax-aware C# lexer so braces inside strings/comments are never miscounted.
+    """
+    if not text or not text.strip():
+        return ""
+
+    # 1. Prefer closed ```csharp / ```cs / ``` blocks; pick the largest block if multiple exist
+    closed_blocks = re.findall(
+        r"```(?:csharp|cs)?[ \t]*\r?\n([\s\S]*?)\r?\n```(?=[ \t]*(?:\r?\n|$))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if closed_blocks:
+        extracted = max(closed_blocks, key=lambda b: len(b.strip())).strip()
+    else:
+        # Handle unclosed fence (e.g. response truncated at max_tokens) or single-line fence
+        open_fence = re.search(r"```(?:csharp|cs)?[ \t]*\r?\n?([\s\S]*?)(?:```|$)", text, re.IGNORECASE)
+        extracted = open_fence.group(1).strip() if open_fence else text.strip()
+
+    # 2. Strip any accidental leading/trailing fence remnants
+    extracted = re.sub(r"^```(?:csharp|cs)?[ \t]*\r?\n?", "", extracted, flags=re.IGNORECASE)
+    extracted = re.sub(r"\r?\n?```\s*$", "", extracted).strip()
+
+    # 3. Strip leading conversational text before the first C# token
+    first_code = re.search(
+        r"^(?=\s*(?:using\s+[A-Za-z0-9_.]+|global\s+using\s+|namespace\s+[A-Za-z0-9_.]+|\[\s*(?:Fact|Theory|assembly|TestFixture|Collection)|#region|//|/\*))",
+        extracted,
+        re.MULTILINE,
+    )
+    if first_code:
+        extracted = extracted[first_code.start() :].strip()
+
+    # 4. Strip trailing non-C# commentary after the last closing brace
+    last_brace = extracted.rfind("}")
+    if last_brace != -1:
+        after_brace = extracted[last_brace + 1 :].strip()
+        if after_brace and not any(
+            kw in after_brace for kw in [";", "{", "}", "class ", "namespace ", "using ", "#endregion", "#endif"]
+        ):
+            extracted = extracted[: last_brace + 1].strip()
+
+    # 5. Repair truncated output ONLY if code braces (excluding strings/comments) are unbalanced
+    open_braces, close_braces = count_braces(extracted)
+    if open_braces > close_braces:
+        lines = extracted.splitlines()
+        while lines:
+            tail = lines[-1].strip()
+            if not tail or tail.endswith((";", "}", "{", "*/")) or tail.startswith(("//", "#")):
+                break
+            lines.pop()
+
+        current_code = "\n".join(lines)
+        open_braces, close_braces = count_braces(current_code)
+        if open_braces > close_braces:
+            missing = open_braces - close_braces
+            lines.append("\n// [AUTO-REPAIR] Added closing braces for truncated output")
+            lines.extend(["}"] * missing)
+        extracted = "\n".join(lines)
+
+    return extracted.strip()
 
 
-class AllKeysRateLimitedError(Exception):
-    """Raised when all available API keys have exhausted their rate limit."""
-    pass
+def _parse_int_env(keys: List[str], default: int) -> int:
+    for k in keys:
+        raw = os.environ.get(k)
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return default
 
 
 class AuthorAgent:
     """
-    Multi-Provider Unit Test Author Agent.
-    Supports:
-      - 'ollama': Local Qwen 3 Coder (http://localhost:11434/v1)
-      - 'gemini': Google Gemini API with multi-key failover rotation
-      - 'qwen-cloud': Alibaba Cloud DashScope / OpenRouter OpenAI-compatible endpoint
+    Unit Test Author Agent.
+    Builds rich C# context prompts and delegates generation to `CustomModelClient`.
     """
+
+    SYSTEM_PROMPT = (
+        "You are an expert modern .NET (.NET 8 and .NET 10+) / C# (C# 12 / C# 14) Unit Test Engineer specializing in xUnit, Moq, and FluentAssertions.\n"
+        "Your task is to write comprehensive, production-grade unit tests for the provided C# file to achieve >= 90% code coverage.\n\n"
+        "Guidelines:\n"
+        "1. Frameworks & Naming: Use xUnit ([Fact], [Theory], [InlineData]), Moq (Mock<T>, It.IsAny<T>(), Setup, Verify), and FluentAssertions (.Should().Be(), .Should().ThrowAsync<T>(), .Should().NotBeNull()). Name the test class `public class <TargetFileNameWithoutExtension>Test`.\n"
+        "2. Modern C# (.NET 8 & .NET 10+ / C# 12 - C# 14):\n"
+        "   - PRIMARY CONSTRUCTORS: Target classes may use C# 12+ primary constructors. Instantiate them directly in test setups.\n"
+        "   - REQUIRED MEMBERS: If a class or DTO defines `required` properties or `init`-only setters, set ALL required members in object initializers to avoid CS9035.\n"
+        "   - COLLECTION EXPRESSIONS: Prefer modern C# collection expressions (`[]`, `[item1, item2]`) or standard collections when initializing lists/arrays.\n"
+        "   - TIMEPROVIDER: If the class injects `System.TimeProvider`, mock `new Mock<TimeProvider>()` with `.Setup(t => t.GetUtcNow()).Returns(...)`, or use `TimeProvider.System`.\n"
+        "   - FILE-SCOPED NAMESPACES & RAW STRING LITERALS: Supported cleanly.\n"
+        "3. NAMESPACE (CRITICAL): Use the exact test namespace provided in the prompt ('Test Namespace'). "
+        "Do NOT derive the test namespace from the source namespace or append '.Tests' manually.\n"
+        "4. Dependency Injection & Mocking:\n"
+        "   - Only mock interfaces or virtual/abstract methods. Never mock non-virtual methods, sealed classes, records, or DTOs.\n"
+        "   - STATIC EXTENSION METHODS (CRITICAL): Static C# extension methods cannot be mocked with Moq (NotSupportedException). Mock the underlying declared interface method instead.\n"
+        "   - METHOD OVERLOADS (CRITICAL): Match the exact parameter count and types called in the source code.\n"
+        "   - Async methods: use `.ReturnsAsync(...)` for Task<T>/ValueTask<T>, and `.Returns(Task.CompletedTask)` for Task. Use `It.IsAny<CancellationToken>()` for CancellationToken parameters.\n"
+        "   - For `ILogger<T>`, use `Mock.Of<ILogger<T>>()` or `new Mock<ILogger<T>>()`.\n"
+        "   - For `HttpClient` / `IHttpClientFactory`, mock `HttpMessageHandler.Protected().Setup<Task<HttpResponseMessage>>(\"SendAsync\", ...)`.\n"
+        "5. DbContext & EF Core Entities (if applicable):\n"
+        "   - Use `DbContextOptionsBuilder<TContext>().UseInMemoryDatabase(Guid.NewGuid().ToString())` per test.\n"
+        "   - Initialize ALL `required` and non-nullable properties and navigation collections.\n"
+        "6. ASP.NET Core & Web APIs (if applicable):\n"
+        "   - For MVC `Controller` classes returning `View()`, `RedirectToAction()`, or using `TempData`/`ModelState`, configure `ControllerContext` with `DefaultHttpContext` and `TempDataDictionary`.\n"
+        "7. Factory Methods & Private Constructors: Use static factory methods when constructors are private.\n"
+        "8. High Coverage & Edge Cases: Cover happy paths, null/invalid arguments, empty collections, exception flows, and every conditional branch.\n"
+        "9. Type Name Disambiguation: If a local type shadows a BCL type (e.g. `Process`, `Timer`, `Task`), use `global::System...`.\n"
+        "10. Large Files & Refinement: Organize large test suites with `#region <FunctionName> Tests` blocks. During refinement, PRESERVE all existing passing tests.\n"
+        "11. Output Format: Return ONLY valid, complete C# code within a single ```csharp ... ``` code block with balanced braces.\n"
+        "12. IDisposable & Finalizers Safety: Never throw inside `Dispose(bool disposing)` when `disposing == false`; call `GC.SuppressFinalize(this)` in mock/subclass constructors."
+    )
 
     def __init__(
         self,
         model_name: Optional[str] = None,
         provider: Optional[str] = None,
+        model_client: Optional[CustomModelClient] = None,
     ):
         self.logger = get_logger()
-        self.provider = resolve_provider(provider=provider, model_name=model_name)
+        self.provider = provider or "custom"
+        self.model_client = model_client or CustomModelClient(model_name=model_name)
+        self.model_name = model_name or self.model_client.model_name
 
-        if self.provider == "ollama":
-            self.base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-            self.model_name = model_name or os.environ.get("OLLAMA_MODEL", "qwen3-coder:latest")
-            api_key = os.environ.get("OLLAMA_API_KEY", "ollama")
-            self.api_keys = [api_key]
-            self.clients = [OpenAI(base_url=self.base_url, api_key=api_key)]
-            self.fallback_models = []
-            self.logger.info(f"[INFO] AuthorAgent initialized with Ollama (Model: {self.model_name}, Endpoint: {self.base_url}).")
+    def build_prompts(
+        self,
+        context: Dict[str, Any],
+        critic_feedback: Optional[Dict[str, Any]] = None,
+        previous_code: Optional[str] = None,
+        memory_prompt: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Constructs the system and user prompts with token-budgeted dependencies."""
+        file_name = context["file_name"]
+        source_code = context["source_code"]
+        source_namespace = context.get("namespace") or "Tests"
+        test_namespace = context.get("test_namespace", f"{source_namespace}.Tests")
+        dependencies_context = context.get("formatted_dependencies_context", "No additional dependencies.")
 
-        elif self.provider == "qwen-cloud":
-            self.base_url = os.environ.get("QWEN_BASE_URL", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
-            self.model_name = model_name or "qwen3-coder-plus"
-            self.api_keys = get_qwen_api_keys()
-            self.clients = [OpenAI(base_url=self.base_url, api_key=k) for k in self.api_keys]
-            self.fallback_models = ["qwen3-coder-next"]
-            self.logger.info(f"[INFO] AuthorAgent initialized with Qwen Cloud ({len(self.clients)} key(s), Model: {self.model_name}).")
+        main_type_name = context["types"][0]["name"] if context.get("types") else None
+        method_chunks = context.get("method_chunks") or extract_method_chunks(source_code, class_name=main_type_name)
+        uncovered_lines = critic_feedback.get("uncovered_lines", []) if critic_feedback else []
+        test_failures = critic_feedback.get("test_failures", []) if critic_feedback else []
 
-        elif self.provider == "openrouter":
-            self.base_url = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-            self.model_name = model_name or os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
-            api_key = os.environ.get("OPENROUTER_API_KEY", "")
-            self.api_keys = [api_key] if api_key else []
-            self.clients = [OpenAI(base_url=self.base_url, api_key=api_key or "no-key")]
-            self.fallback_models = []
-            self.logger.info(f"[INFO] AuthorAgent initialized with OpenRouter (Model: {self.model_name}, Endpoint: {self.base_url}).")
+        prioritized_chunks = prioritize_methods(
+            method_chunks,
+            uncovered_lines=uncovered_lines,
+            failing_tests=test_failures,
+        )
+        priority_blueprint = build_priority_blueprint(prioritized_chunks)
 
-        else:  # "gemini"
-            self.provider = "gemini"
-            self.base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
-            self.model_name = model_name or "gemini-3.6-flash"
-            self.api_keys = get_gemini_api_keys()
-            self.clients = [OpenAI(base_url=self.base_url, api_key=k) for k in self.api_keys]
-            self.fallback_models = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
-            self.logger.info(f"[INFO] AuthorAgent initialized with Gemini ({len(self.clients)} key(s), Model: {self.model_name}).")
+        is_refinement = bool(critic_feedback and previous_code)
+        optimized_source_code = build_optimized_target_code(
+            source_code,
+            prioritized_chunks,
+            focus_mode=is_refinement,
+        )
 
-        self.current_client_idx = 0
+        critical_targets = [c.name for c in prioritized_chunks if c.priority_score >= 4]
+        if critical_targets:
+            self.logger.info(f"   [CHUNKER] Priority method targets for {file_name}: {', '.join(critical_targets)}")
 
-    def _rotate_client(self) -> OpenAI:
-        self.current_client_idx = (self.current_client_idx + 1) % len(self.clients)
-        self.logger.info(f"   [KEY ROTATION] Switched to {self.provider.upper()} API Key #{self.current_client_idx + 1}")
-        return self.clients[self.current_client_idx]
+        is_large_file = len(prioritized_chunks) > 4 or len(source_code) > 6000
+
+        header_section = "\n".join([
+            f"## Target File to Test: `{file_name}`",
+            f"Source Namespace: `{source_namespace}`",
+            f"Test Namespace (USE THIS EXACTLY): `{test_namespace}`\n",
+            "### Priority Coverage Plan (Target Functions to Cover):\n" + (priority_blueprint or "Cover all public methods.") + "\n",
+        ])
+        target_code_section = f"### Target File Source Code:\n```csharp\n{optimized_source_code}\n```\n"
+        deps_section = f"### Context & Resolved Dependencies (DTOs, Interfaces to Mock, Enums, DbContext):\n{dependencies_context}\n"
+
+        extra_sections: List[str] = []
+        if is_large_file:
+            extra_sections.append(
+                "### LARGE FILE NOTICE - SPLIT FUNCTION-BY-FUNCTION:\n"
+                "This target class has multiple functions. Structure your unit tests function-by-function using `#region <FunctionName> Tests` blocks.\n"
+                "Prioritize writing test methods for the highest-priority functions listed above. Keep all tests modular and self-contained.\n"
+            )
+
+        if memory_prompt:
+            extra_sections.extend(["---", memory_prompt])
+
+        if is_refinement:
+            clean_previous_code = extract_csharp_code(previous_code) if previous_code else ""
+            extra_sections.extend([
+                "---",
+                "## CRITIC FEEDBACK & EXISTING TEST CODE TO REFINE:",
+                f"Status: {critic_feedback.get('status')}",
+                f"Coverage achieved so far: {critic_feedback.get('coverage_pct', 0.0):.1f}%\n",
+                f"Issues / Failure Details / Missing Lines:\n{critic_feedback.get('feedback_message', 'Please review and fix errors.')}\n",
+                "### Existing Test Code:\n```csharp\n" + clean_previous_code + "\n```\n",
+                "Please fix the compiler errors / failing tests and add missing test methods for uncovered branches. Preserve all existing working tests and output the COMPLETE updated C# test file.",
+            ])
+        else:
+            extra_sections.append(
+                "Generate the complete C# xUnit test file for this class now. Cover the high-priority methods first."
+            )
+
+        context_limit = _parse_int_env(["CONTEXT_LIMIT", "MAX_CONTEXT_TOKENS"], 32768)
+        max_tokens_val = _parse_int_env(["MAX_OUTPUT_TOKENS", "MAX_TOKENS"], 16384)
+
+        def assemble(dep_sec: str) -> str:
+            return "\n".join([header_section, target_code_section, dep_sec, *extra_sections])
+
+        user_prompt = assemble(deps_section)
+        est_tokens = int((len(self.SYSTEM_PROMPT) + len(user_prompt)) / 3.5)
+
+        if est_tokens > context_limit and dependencies_context:
+            excess_chars = int((est_tokens - context_limit) * 3.5)
+            available_dep_chars = max(1000, len(dependencies_context) - excess_chars)
+            if len(dependencies_context) > available_dep_chars:
+                trimmed_deps = dependencies_context[:available_dep_chars]
+                if trimmed_deps.count("```") % 2 == 1:
+                    trimmed_deps += "\n```"
+                trimmed_deps += "\n\n// ... [Dependencies trimmed to fit CONTEXT_LIMIT]"
+                deps_section = f"### Context & Resolved Dependencies (DTOs, Interfaces to Mock, Enums, DbContext):\n{trimmed_deps}\n"
+                user_prompt = assemble(deps_section)
+                est_tokens = int((len(self.SYSTEM_PROMPT) + len(user_prompt)) / 3.5)
+                self.logger.info(f"   [CONTEXT LIMIT] Trimmed prompt dependencies to fit CONTEXT_LIMIT={context_limit} tokens.")
+
+        return {
+            "system_prompt": self.SYSTEM_PROMPT,
+            "user_prompt": user_prompt,
+            "est_tokens": est_tokens,
+            "context_limit": context_limit,
+            "max_tokens": max_tokens_val,
+        }
 
     def generate_tests(
         self,
         context: Dict[str, Any],
         critic_feedback: Optional[Dict[str, Any]] = None,
         previous_code: Optional[str] = None,
+        iteration: int = 1,
+        memory_prompt: Optional[str] = None,
     ) -> str:
         """
-        Generates or refines unit test code for the target C# file using the configured AI agent.
-        Works generically for any .NET 8 C# project.
+        Generates or refines unit test code for the target C# file using `CustomModelClient`.
         """
         file_name = context["file_name"]
-        source_code = context["source_code"]
-        source_namespace = context["namespace"] or "Tests"
-        test_namespace = context.get("test_namespace", f"{source_namespace}.Tests")
-        dependencies_context = context.get("formatted_dependencies_context", "No additional dependencies.")
-
-        system_prompt = (
-            "You are an expert .NET 8 / C# Unit Test Engineer specializing in xUnit, Moq, and FluentAssertions.\n"
-            "Your task is to write comprehensive, production-grade unit tests for the provided C# file to achieve >= 90% code coverage.\n\n"
-            "Guidelines:\n"
-            "1. Frameworks & Naming: Use xUnit ([Fact], [Theory], [InlineData]), Moq (Mock<T>, It.IsAny<T>(), Setup, Verify), and FluentAssertions (.Should().Be(), .Should().ThrowAsync<T>(), .Should().NotBeNull()). Name the test class `public class <TargetFileNameWithoutExtension>Test`.\n"
-            "2. NAMESPACE (CRITICAL): You MUST use the exact test namespace provided in the prompt (labeled 'Test Namespace'). "
-            "Do NOT derive the test namespace from the source namespace. Do NOT append '.Tests' to the source namespace. "
-            "The test namespace is pre-computed to match the test project's folder structure.\n"
-            "3. Dependency Injection & Mocking:\n"
-            "   - Only mock interfaces (e.g., `Mock<IMyService>()`) or virtual/abstract methods. Do NOT attempt to mock non-virtual methods of concrete or sealed classes (Moq will throw NotSupportedException). For concrete classes, instantiate them directly with test data.\n"
-            "   - For async methods returning Task<T> or ValueTask<T>, use `.ReturnsAsync(...)`. For Task, use `.Returns(Task.CompletedTask)`.\n"
-            "   - For async methods with CancellationToken, use `It.IsAny<CancellationToken>()` in setups.\n"
-            "   - For `ILogger<T>`, use `Mock.Of<ILogger<T>>()` or `new Mock<ILogger<T>>()`; do not attempt strict verification on ILogger extension methods.\n"
-            "4. DbContext & EF Core Entities (if applicable):\n"
-            "   - If testing a class that depends on DbContext, use DbContextOptionsBuilder<TContext> with UseInMemoryDatabase(Guid.NewGuid().ToString()) so every test gets an isolated in-memory DB.\n"
-            "   - When creating EF model entities, initialise ALL `required` and non-nullable properties shown in the dependency context. Pay close attention to enum types, navigation properties, and validation logic visible in the entity source code.\n"
-            "5. ASP.NET Core Controllers & APIs (if testing a Controller or ControllerBase):\n"
-            "   - When testing classes that inherit from `Controller` or return `View()`, `RedirectToAction()`, or use `TempData`/`ModelState`:\n"
-            "     Always configure `ControllerContext` and `TempData` to avoid InvalidOperationException on ITempDataDictionaryFactory:\n"
-            "     ```csharp\n"
-            "     var httpContext = new DefaultHttpContext();\n"
-            "     var tempData = new TempDataDictionary(httpContext, Mock.Of<ITempDataProvider>());\n"
-            "     var controller = new YourController(...) {\n"
-            "         ControllerContext = new ControllerContext { HttpContext = httpContext },\n"
-            "         TempData = tempData\n"
-            "     };\n"
-            "     ```\n"
-            "     Ensure necessary usings are present: `using Microsoft.AspNetCore.Http;` `using Microsoft.AspNetCore.Mvc;` `using Microsoft.AspNetCore.Mvc.ViewFeatures;`\n"
-            "6. Factory Methods & Private Constructors:\n"
-            "   - Check if the target class or DTO uses private constructors with static factory methods (e.g., `Result.Success(...)`, `Result.Error(...)`). Use the factory methods instead of calling private constructors.\n"
-            "7. High Coverage & Edge Cases: Cover all public and internal methods, happy paths, null/invalid arguments (verify ArgumentNullException / ArgumentException), empty collections, non-matching IDs, exception flows, and every conditional branch.\n"
-            "8. Syntax & References: All mock setups, method names, and DTO/record properties must strictly match the definitions in the Context. Do not invent non-existent properties or methods.\n"
-            "   - When verifying message bus events (e.g. `publishEndpoint.Publish<T>()`), use `_publishEndpointMock.Verify(p => p.Publish(It.IsAny<T>(), It.IsAny<CancellationToken>()), ...)` unless the exact record properties are provided in Context.\n"
-            "   - When arranging domain entities with collection properties (e.g. `wallet.Assets`), always initialize the collection (e.g. `Assets = new List<Asset>()` or `Assets = []`) rather than leaving it null, because domain methods often invoke `.Add()` directly on navigation collections.\n"
-            "9. Output Format: Return ONLY valid, complete C# code within a single ```csharp ... ``` code block. Do not include extra conversational text outside the code block."
+        prompt_bundle = self.build_prompts(
+            context=context,
+            critic_feedback=critic_feedback,
+            previous_code=previous_code,
+            memory_prompt=memory_prompt,
         )
 
-        user_content_parts = [
-            f"## Target File to Test: `{file_name}`",
-            f"Source Namespace: `{source_namespace}`",
-            f"Test Namespace (USE THIS EXACTLY): `{test_namespace}`\n",
-            "### Target File Source Code:\n```csharp\n" + source_code + "\n```\n",
-            "### Context & Resolved Dependencies (DTOs, Interfaces to Mock, Enums, DbContext):\n" + dependencies_context + "\n"
-        ]
+        system_prompt = prompt_bundle["system_prompt"]
+        user_prompt = prompt_bundle["user_prompt"]
+        est_tokens = prompt_bundle["est_tokens"]
+        context_limit = prompt_bundle["context_limit"]
+        max_tokens_val = prompt_bundle["max_tokens"]
 
-        if critic_feedback and previous_code:
-            user_content_parts.extend([
-                "---",
-                "## CRITIC FEEDBACK & EXISTING TEST CODE TO REFINE:",
-                f"Status: {critic_feedback.get('status')}",
-                f"Coverage achieved so far: {critic_feedback.get('coverage_pct', 0.0):.1f}%\n",
-                f"Issues / Failure Details / Missing Lines:\n{critic_feedback.get('feedback_message', 'Please review and fix errors.')}\n",
-                "### Existing Test Code:\n```csharp\n" + previous_code + "\n```\n",
-                "Please fix the compiler errors / failing tests and add missing test methods for uncovered branches. Output the COMPLETE updated C# test file."
-            ])
-        else:
-            user_content_parts.append(
-                "Generate the complete C# xUnit test file for this class now."
+        self.logger.info(
+            f"   [INFO] Generation request for {self.provider.upper()} ({self.model_name}) "
+            f"| CONTEXT_LIMIT: {context_limit} tokens | MAX_OUTPUT_TOKENS: {max_tokens_val}"
+        )
+
+        log_prompt_details(
+            target_file=file_name,
+            iteration=iteration,
+            model_name=self.model_name,
+            provider=self.provider,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            est_tokens=est_tokens,
+        )
+
+        response = self.model_client.generate(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            model=self.model_name,
+            temperature=0.1,
+            max_tokens=max_tokens_val,
+            timeout=self.model_client.default_timeout,
+        )
+
+        if response.finish_reason == "length":
+            self.logger.warning(
+                f"   [OUTPUT TRUNCATED] Model hit max_tokens limit ({max_tokens_val}). "
+                "Applying automatic syntax repair and brace balancing."
             )
 
-        user_prompt = "\n".join(user_content_parts)
+        raw_content = response.content or ""
+        extracted_code = extract_csharp_code(raw_content)
 
-        # Ollama local execution
-        if self.provider == "ollama":
-            client = self.clients[0]
-            try:
-                response = client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    temperature=0.2,
-                    timeout=120.0,
-                )
-                raw_content = response.choices[0].message.content or ""
-                return extract_csharp_code(raw_content)
-            except Exception as e:
-                err_str = str(e)
-                if "Connection error" in err_str or "connection refused" in err_str.lower():
-                    self.logger.error(
-                        f"   [OLLAMA ERROR] Cannot connect to Ollama at {self.base_url}. "
-                        "Please ensure the Ollama service is running ('ollama serve')."
-                    )
-                elif "model" in err_str.lower() and "not found" in err_str.lower():
-                    self.logger.error(
-                        f"   [OLLAMA ERROR] Model '{self.model_name}' not found. "
-                        f"Run 'ollama pull {self.model_name}' to install it."
-                    )
-                else:
-                    self.logger.error(f"   [OLLAMA ERROR] {e}")
-                raise
+        log_ai_result_details(
+            target_file=file_name,
+            iteration=iteration,
+            model_name=response.model or self.model_name,
+            provider=self.provider,
+            generated_code=extracted_code,
+            elapsed_sec=response.elapsed_sec,
+            raw_response=raw_content,
+            usage=response.usage,
+        )
 
-        # Cloud-based providers (Gemini / Qwen Cloud) with key rotation
-        models_to_try = [self.model_name]
-        # Only use fallback models if explicitly enabled via environment variable
-        if os.environ.get("ENABLE_MODEL_FALLBACK", "false").lower() in ("true", "1"):
-            for fm in self.fallback_models:
-                if fm not in models_to_try:
-                    models_to_try.append(fm)
+        return extracted_code
 
-        for current_model in models_to_try:
-            num_keys = len(self.clients)
-            rate_limited_count = 0
 
-            for attempt in range(1, num_keys + 1):
-                client = self.clients[self.current_client_idx]
-                key_num = self.current_client_idx + 1
-                try:
-                    response = client.chat.completions.create(
-                        model=current_model,
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        temperature=0.2,
-                        timeout=120.0,
-                    )
-                    raw_content = response.choices[0].message.content or ""
-                    return extract_csharp_code(raw_content)
-                except Exception as e:
-                    err_str = str(e)
-                    # Rate limit / Quota errors -> rotate to next key
-                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "RateLimitError" in err_str:
-                        rate_limited_count += 1
-                        self.logger.warning(f"   [RATE LIMIT] Key #{key_num} reached quota limit on {current_model}.")
-                        if rate_limited_count < num_keys:
-                            self._rotate_client()
-                            time.sleep(1.0)
-                            continue
-                        else:
-                            self.logger.warning(f"   [QUOTA EXHAUSTED] All keys exhausted quota for model {current_model}.")
-                            break  # Try next fallback model
-                    elif any(err_code in err_str for err_code in ["503", "502", "504", "500", "UNAVAILABLE"]):
-                        self.logger.warning(f"   [SERVER BUSY/503] Service temporarily unavailable on {current_model}. Backing off 3s and retrying...")
-                        time.sleep(3.0)
-                        self._rotate_client()
-                        continue
-                    elif any(err_code in err_str for err_code in ["400", "401", "403", "API_KEY_INVALID"]):
-                        self.logger.warning(f"   [INVALID KEY] Key #{key_num} returned authorization error. Rotating to next key...")
-                        self._rotate_client()
-                        continue
-                    else:
-                        self.logger.error(f"   [API ERROR] Unexpected error: {e}")
-                        raise
-
-        self.logger.error(f"   [ALL KEYS & MODELS EXHAUSTED] All provided {self.provider.upper()} API keys and models have reached their quota limits.")
-        raise AllKeysRateLimitedError(f"All {self.provider.upper()} API keys and models reached rate limit quota.")
+__all__ = [
+    "AuthorAgent",
+    "ModelNotConfiguredError",
+    "ModelRateLimitError",
+    "extract_csharp_code",
+]

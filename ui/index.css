@@ -114,6 +114,7 @@ body {
   font-weight: 700;
   letter-spacing: -0.02em;
   background: linear-gradient(to right, #fff, #cbd5e1);
+  background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
 }
@@ -655,6 +656,14 @@ body {
   transition: all var(--transition-fast);
 }
 
+.btn:disabled,
+.btn[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  filter: none;
+}
+
 .btn-primary {
   background: linear-gradient(135deg, var(--primary), #4f46e5);
   color: #fff;
@@ -867,12 +876,6 @@ body {
   background: linear-gradient(135deg, rgba(99, 102, 241, 0.2), rgba(168, 85, 247, 0.2));
   color: #a855f7;
   border: 1px solid rgba(168, 85, 247, 0.3);
-}
-
-.sonar-icon {
-  background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(16, 185, 129, 0.2));
-  color: #38bdf8;
-  border: 1px solid rgba(56, 189, 248, 0.3);
 }
 
 .choice-card h3 {
