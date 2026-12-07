@@ -24,7 +24,7 @@ from testgen.chunker import (
     splice_method_region,
 )
 from testgen.context import ContextBuilder
-from testgen.critic import CriticAgent
+from testgen.critic import CriticAgent, _get_project_lock
 from testgen.logger import get_logger, log_critic_evaluation, log_file_final_summary
 from testgen.memory import FileIterationMemory
 from testgen.model_client import parse_bool_env, parse_int_env
@@ -136,11 +136,18 @@ class TestGenLoop:
             "raw_output": f"CS0246: Uninstalled library {', '.join(bad_libs)}",
         }
 
-    def process_file(self, target_file_name_or_path: str) -> Dict[str, Any]:
+    def process_file(
+        self,
+        target_file_name_or_path: str,
+        project_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Runs the Author/Critic test generation pipeline for a single source file."""
         file_start_time = time.time()
-        context = self.context_builder.build_prompt_context(target_file_name_or_path)
-        target_file_name = context["file_name"]
+        context = self.context_builder.build_prompt_context(
+            target_file_name_or_path,
+            project_name=project_name,
+        )
+        target_file_name = context.get("file_name", "")
         target_full_path = context.get("full_path")
         sub_folder = context.get("sub_folder", "")
         test_file_path = self.get_test_file_path(target_file_name, sub_folder)
@@ -198,6 +205,9 @@ class TestGenLoop:
                 }
 
         # Step 2: Choose Method-by-Method Orchestration vs Whole-File Path
+        # Method-by-method is the default and preferred path. Whole-file is only
+        # used as a last resort when there are zero extractable methods or the
+        # operator explicitly disables method batching AND no methods exist.
         method_batch_enabled = parse_bool_env("METHOD_BATCH_ENABLED", True)
         method_batch_min = parse_int_env(["METHOD_BATCH_MIN_METHODS"], 1)
         all_chunks: List[MethodChunk] = prioritize_methods(context.get("method_chunks") or [])
@@ -212,6 +222,10 @@ class TestGenLoop:
         )
 
         if can_method_batch:
+            self.logger.info(
+                f"[MODE] Method-by-method generation: {len(entry_chunks)} entry method(s) "
+                f"({len(all_chunks)} total method(s))"
+            )
             return self._process_file_method_by_method(
                 context=context,
                 test_file_path=test_file_path,
@@ -225,6 +239,12 @@ class TestGenLoop:
                 file_start_time=file_start_time,
             )
 
+        # Fallback: whole-file path (no testable methods found, or method batching
+        # explicitly disabled with zero methods). Log clearly so operators know why.
+        self.logger.warning(
+            "[MODE] Whole-file fallback: no entry methods detected or method batching "
+            "disabled. Generating a single complete test file."
+        )
         return self._process_file_whole(
             context=context,
             test_file_path=test_file_path,
@@ -348,6 +368,24 @@ class TestGenLoop:
                     rate_limit_error = str(e)
                     self.logger.error(f"   [RATE LIMITED] Model quota/rate limit reached during `{entry_chunk.name}`: {e}")
                     break
+                except Exception as e:
+                    self.logger.warning(f"   [MODEL ERROR] Attempt {attempt}/{method_retries} for `{entry_chunk.name}` failed: {e}")
+                    synth_err = {
+                        "status": "MODEL_ERROR",
+                        "passed": False,
+                        "coverage_pct": 0.0,
+                        "total_lines": 0,
+                        "covered_lines": 0,
+                        "uncovered_lines": [],
+                        "target_met": False,
+                        "test_counts": {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "duration_s": 0.0},
+                        "compile_errors": [],
+                        "feedback_message": str(e),
+                        "raw_output": str(e),
+                    }
+                    method_memory.record_iteration(attempt, current_region_code, synth_err)
+                    critic_feedback = synth_err
+                    continue
 
                 has_tests = bool(ai_code and ("[Fact]" in ai_code or "[Theory]" in ai_code))
                 if not has_tests:
@@ -385,31 +423,59 @@ class TestGenLoop:
                     ai_code,
                     test_class_name=f"{stem}Test",
                 )
-                candidate_file_code = self._auto_inject_missing_usings(candidate_file_code, context)
-                test_file_path.write_text(candidate_file_code, encoding="utf-8")
 
-                eval_result = self.critic.run_tests_and_evaluate(
-                    target_file_name,
-                    target_full_path=target_full_path,
+                # Proactively inject all known dependency namespaces before compiling
+                all_dep_namespaces = list(
+                    dict.fromkeys(
+                        [
+                            *(method_dep_ctx.get("dependency_namespaces") or []),
+                            *(context.get("dependency_namespaces") or []),
+                            *(context.get("usings") or []),
+                            *(context.get("global_usings") or []),
+                        ]
+                    )
                 )
+                candidate_file_code = ensure_usings_in_test_file(
+                    candidate_file_code,
+                    [ns for ns in all_dep_namespaces if ns],
+                )
+                candidate_file_code = self._auto_inject_missing_usings(candidate_file_code, context)
 
-                # Deterministic CS0246/CS0103 self-healing before burning an LLM retry
-                if eval_result.get("status") == "COMPILE_ERROR":
-                    failure_cls = CriticAgent.classify_failure(eval_result)
-                    if failure_cls["category"] == "COMPILE_NAMESPACE_TYPE" and failure_cls["missing_symbols"]:
-                        healed = self._auto_inject_missing_usings(
-                            candidate_file_code,
-                            context,
-                            extra_missing_symbols=failure_cls["missing_symbols"],
-                        )
-                        if healed != candidate_file_code:
-                            self.logger.info(f"   [AUTO-HEAL] Injected missing namespace using(s) for: {', '.join(failure_cls['missing_symbols'])}")
-                            candidate_file_code = healed
-                            test_file_path.write_text(candidate_file_code, encoding="utf-8")
-                            eval_result = self.critic.run_tests_and_evaluate(
-                                target_file_name,
-                                target_full_path=target_full_path,
+                with _get_project_lock(self.test_csproj):
+                    test_file_path.write_text(candidate_file_code, encoding="utf-8")
+
+                    eval_result = self.critic.run_tests_and_evaluate(
+                        target_file_name,
+                        target_full_path=target_full_path,
+                    )
+
+                    # Deterministic namespace/type self-healing before burning an LLM retry
+                    if eval_result.get("status") == "COMPILE_ERROR":
+                        failure_cls = CriticAgent.classify_failure(eval_result)
+                        if failure_cls["category"] in (
+                            "COMPILE_NAMESPACE_TYPE",
+                            "COMPILE_SIGNATURE_CONTRACT",
+                        ) and failure_cls["missing_symbols"]:
+                            healed = self._auto_inject_missing_usings(
+                                candidate_file_code,
+                                context,
+                                extra_missing_symbols=failure_cls["missing_symbols"],
                             )
+                            if healed != candidate_file_code:
+                                self.logger.info(
+                                    f"   [AUTO-HEAL] Injected missing namespace using(s) for: "
+                                    f"{', '.join(failure_cls['missing_symbols'])}"
+                                )
+                                candidate_file_code = healed
+                                test_file_path.write_text(candidate_file_code, encoding="utf-8")
+                                eval_result = self.critic.run_tests_and_evaluate(
+                                    target_file_name,
+                                    target_full_path=target_full_path,
+                                )
+
+                    # Never leave an uncompilable candidate on disk for concurrent workers
+                    if eval_result.get("status") == "COMPILE_ERROR":
+                        test_file_path.write_text(pre_method_snapshot, encoding="utf-8")
 
                 log_critic_evaluation(target_file_name, total_llm_iterations, eval_result, self.target_coverage_pct)
                 new_region_code = get_region_block(candidate_file_code, entry_chunk.region_key)
@@ -515,6 +581,32 @@ class TestGenLoop:
                 "error": rate_limit_error,
             }
 
+        # Bounded full-file fallback resolve pass if target not yet met and fallback enabled
+        has_any_test_attr = "[Fact]" in current_best_file_code or "[Theory]" in current_best_file_code
+        if not original_existing_code and not has_any_test_attr:
+            if test_file_path.exists():
+                try:
+                    test_file_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            log_file_final_summary(
+                target_file=target_file_name,
+                test_file_path="",
+                status="ERROR",
+                initial_cov=initial_coverage,
+                final_cov=0.0,
+                iterations_used=total_llm_iterations,
+                duration_sec=time.time() - file_start_time,
+                target_coverage_pct=self.target_coverage_pct,
+            )
+            return {
+                "file": target_file_name,
+                "test_file": "",
+                "status": "ERROR",
+                "coverage_pct": 0.0,
+                "iterations": total_llm_iterations,
+            }
+
         self.logger.info(f"\n>>> [FINAL RESOLVE CHECK] Verifying full test suite for {target_file_name}...")
         test_file_path.write_text(current_best_file_code, encoding="utf-8")
         final_eval = self.critic.run_tests_and_evaluate(target_file_name, target_full_path=target_full_path)
@@ -523,7 +615,8 @@ class TestGenLoop:
         final_passed = bool(final_eval.get("passed", False))
 
         # Bounded full-file fallback resolve pass if target not yet met and fallback enabled
-        if not final_eval.get("target_met") and allow_full_fallback and self.max_retries > 0:
+        skip_resolve_for_infra = bool(final_eval.get("infra_error"))
+        if not final_eval.get("target_met") and allow_full_fallback and self.max_retries > 0 and not skip_resolve_for_infra:
             resolve_budget = min(2, self.max_retries)
             self.logger.info(
                 f"[RESOLVE PASS] Running up to {resolve_budget} full-file resolve iteration(s) "
@@ -662,6 +755,24 @@ class TestGenLoop:
                     "iterations": iteration - 1,
                     "error": str(e),
                 }
+            except Exception as e:
+                self.logger.warning(f"   [MODEL ERROR] Iteration {step}/{retries} for `{target_file_name}` failed: {e}")
+                synth_err = {
+                    "status": "MODEL_ERROR",
+                    "passed": False,
+                    "coverage_pct": current_best_coverage(),
+                    "total_lines": 0,
+                    "covered_lines": 0,
+                    "uncovered_lines": [],
+                    "target_met": False,
+                    "test_counts": {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "duration_s": 0.0},
+                    "compile_errors": [],
+                    "feedback_message": str(e),
+                    "raw_output": str(e),
+                }
+                file_memory.record_iteration(step, previous_code or "", synth_err)
+                critic_feedback = synth_err
+                continue
 
             is_valid_csharp = bool(test_code and ("class " in test_code or "namespace " in test_code))
             if not is_valid_csharp:
@@ -688,6 +799,21 @@ class TestGenLoop:
                     continue
 
             test_code = self._auto_inject_missing_usings(test_code, context)
+
+            # Proactively inject all known dependency namespaces before compiling.
+            all_dep_namespaces = list(
+                dict.fromkeys(
+                    [
+                        *(context.get("dependency_namespaces") or []),
+                        *(context.get("usings") or []),
+                        *(context.get("global_usings") or []),
+                    ]
+                )
+            )
+            for ns in all_dep_namespaces:
+                if ns:
+                    test_code = ensure_usings_in_test_file(test_code, [ns])
+
             test_file_path.write_text(test_code, encoding="utf-8")
 
             self.logger.info(f">>> [ITERATION {step}/{retries}] Critic Agent executing tests & measuring coverage...")
@@ -698,7 +824,10 @@ class TestGenLoop:
 
             if eval_result.get("status") == "COMPILE_ERROR":
                 failure_cls = CriticAgent.classify_failure(eval_result)
-                if failure_cls["category"] == "COMPILE_NAMESPACE_TYPE" and failure_cls["missing_symbols"]:
+                if failure_cls["category"] in (
+                    "COMPILE_NAMESPACE_TYPE",
+                    "COMPILE_SIGNATURE_CONTRACT",
+                ) and failure_cls["missing_symbols"]:
                     healed = self._auto_inject_missing_usings(
                         test_code,
                         context,

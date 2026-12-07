@@ -4,6 +4,9 @@ Custom AI Model Client Implementation
 OpenAI-compatible HTTP chat-completions client configured for internal / custom
 endpoints (supporting self-signed SSL certificates with verify=False, Bearer auth,
 and `content` / `reasoning` message extraction with explicit final-content retry).
+
+This client is provider-agnostic: any OpenAI-compatible `/v1/chat/completions`
+endpoint works (Qwen-coder, internal LLM gateways, local vLLM/TGI, etc.).
 """
 
 import json
@@ -98,16 +101,31 @@ def parse_float_env(names: List[str], default: float) -> float:
     return default
 
 
+# Qwen3.5-122B-A10B hard model limits (262K context window, 65K max output)
+QWEN_MAX_CONTEXT_WINDOW = 262144
+QWEN_MAX_OUTPUT_TOKENS = 65536
+
+
+def _estimate_tokens_conservative(text: str) -> int:
+    """Conservative token estimate (~3.2 chars/token + overhead) so prompts stay safely under window limits."""
+    return int(len(text) / 3.2) + 32 if text else 0
+
+
 def get_token_budget(requested_output_tokens: Optional[int] = None) -> Dict[str, int]:
     """
-    Computes the effective input + output token budget from `.env` controls:
+    Computes the effective input + output token budget from `.env` controls,
+    strictly clamped to Qwen3.5-122B-A10B's 262K context / 65K max-output limits:
     MODEL_CONTEXT_WINDOW, CONTEXT_LIMIT, MAX_CONTEXT_TOKENS,
     MODEL_HARD_MAX_OUTPUT_TOKENS, CUSTOM_MODEL_MAX_TOKENS, MAX_OUTPUT_TOKENS, MAX_TOKENS,
     MODEL_CONTEXT_SAFETY_TOKENS, and PROMPT_OVERFLOW_TOLERANCE_TOKENS.
     """
+    model_max_ctx = parse_int_env(["MODEL_MAX_CONTEXT_CEILING"], QWEN_MAX_CONTEXT_WINDOW)
+    model_max_out = parse_int_env(["MODEL_MAX_OUTPUT_CEILING"], QWEN_MAX_OUTPUT_TOKENS)
+
     window_candidates = [
         parse_int_env(["MODEL_CONTEXT_WINDOW"], 24000),
         parse_int_env(["CONTEXT_LIMIT", "MAX_CONTEXT_TOKENS"], 24000),
+        model_max_ctx,
     ]
     context_window = min(window_candidates)
 
@@ -115,6 +133,7 @@ def get_token_budget(requested_output_tokens: Optional[int] = None) -> Dict[str,
         parse_int_env(["MODEL_HARD_MAX_OUTPUT_TOKENS"], 9000),
         parse_int_env(["CUSTOM_MODEL_MAX_TOKENS"], 9000),
         parse_int_env(["MAX_OUTPUT_TOKENS", "MAX_TOKENS"], 9000),
+        model_max_out,
     ]
     output_ceiling = min(global_out_ceilings)
     if requested_output_tokens is not None and requested_output_tokens > 0:
@@ -125,7 +144,11 @@ def get_token_budget(requested_output_tokens: Optional[int] = None) -> Dict[str,
     safety_tokens = parse_int_env(["MODEL_CONTEXT_SAFETY_TOKENS"], 1000)
     tolerance_tokens = parse_int_env(["PROMPT_OVERFLOW_TOLERANCE_TOKENS"], 150)
 
-    max_input_tokens = max(2048, context_window - max_output_tokens - safety_tokens + tolerance_tokens)
+    max_input_tokens = min(
+        context_window - max_output_tokens,
+        max(2048, context_window - max_output_tokens - safety_tokens + tolerance_tokens),
+    )
+    max_input_tokens = max(512, max_input_tokens)
     return {
         "context_window": context_window,
         "max_output_tokens": max_output_tokens,
@@ -137,9 +160,11 @@ def get_token_budget(requested_output_tokens: Optional[int] = None) -> Dict[str,
 
 class CustomModelClient:
     """
-    HTTP client for custom OpenAI-compatible `/v1/chat/completions` endpoints,
-    plus an optional local `MODEL_PROVIDER=gemini` mode using the same token
-    window and output budgets for local testing.
+    HTTP client for custom OpenAI-compatible `/v1/chat/completions` endpoints.
+    Works with any OpenAI-compatible provider (Qwen-coder, internal gateways,
+    vLLM, TGI, LocalAI, etc.) using Bearer auth with configurable SSL verification
+    and proxy bypass.
+
     Thread-safe via per-thread `requests.Session` (with stdlib `urllib` fallback).
     """
 
@@ -156,73 +181,42 @@ class CustomModelClient:
         provider: Optional[str] = None,
     ):
         self.logger = get_logger()
-        resolved_provider = (
-            provider
-            or os.environ.get("MODEL_PROVIDER")
-            or "custom"
-        ).strip().lower()
-        self.provider_name = "gemini" if resolved_provider == "gemini" else "custom"
+        # Provider is intentionally fixed to "custom"; the `provider` argument is
+        # accepted for API compatibility but ignored — this client only speaks the
+        # OpenAI-compatible chat-completions protocol.
+        self.provider_name = "custom"
 
-        if self.provider_name == "gemini":
-            self.model_name = (
-                model_name
-                or os.environ.get("GEMINI_MODEL")
-                or "gemini-3.5-flash-lite"
-            ).strip()
-            raw_endpoint = (
-                base_url
-                or os.environ.get("GEMINI_BASE_URL")
-                or "https://generativelanguage.googleapis.com/v1beta"
-            ).strip()
-            self.base_url = raw_endpoint
-            self.endpoint = self._normalize_gemini_endpoint(raw_endpoint, self.model_name)
-            self.api_key = (
-                api_key
-                or os.environ.get("GEMINI_API_KEY")
-                or ""
-            ).strip()
-            self.verify_ssl = (
-                verify_ssl
-                if verify_ssl is not None
-                else _parse_bool(os.environ.get("GEMINI_SSL_VERIFY"), default=True)
-            )
-            self.use_proxy = (
-                use_proxy
-                if use_proxy is not None
-                else _parse_bool(os.environ.get("GEMINI_USE_PROXY"), default=True)
-            )
-        else:
-            self.model_name = (
-                model_name
-                or os.environ.get("CUSTOM_MODEL_NAME")
-                or os.environ.get("QwenModel")
-                or "custom-model"
-            ).strip()
-            raw_endpoint = (
-                base_url
-                or os.environ.get("CUSTOM_MODEL_BASE_URL")
-                or os.environ.get("CUSTOM_MODEL_URL")
-                or os.environ.get("QwenEndpoint")
-                or ""
-            ).strip()
-            self.base_url = raw_endpoint
-            self.endpoint = self._normalize_endpoint(raw_endpoint)
-            self.api_key = (
-                api_key
-                or os.environ.get("CUSTOM_MODEL_API_KEY")
-                or os.environ.get("QwenApiKey")
-                or ""
-            ).strip()
-            self.verify_ssl = (
-                verify_ssl
-                if verify_ssl is not None
-                else _parse_bool(os.environ.get("CUSTOM_MODEL_SSL_VERIFY"), default=False)
-            )
-            self.use_proxy = (
-                use_proxy
-                if use_proxy is not None
-                else _parse_bool(os.environ.get("CUSTOM_MODEL_USE_PROXY"), default=True)
-            )
+        self.model_name = (
+            model_name
+            or os.environ.get("CUSTOM_MODEL_NAME")
+            or os.environ.get("QwenModel")
+            or "custom-model"
+        ).strip()
+        raw_endpoint = (
+            base_url
+            or os.environ.get("CUSTOM_MODEL_BASE_URL")
+            or os.environ.get("CUSTOM_MODEL_URL")
+            or os.environ.get("QwenEndpoint")
+            or ""
+        ).strip()
+        self.base_url = raw_endpoint
+        self.endpoint = self._normalize_endpoint(raw_endpoint)
+        self.api_key = (
+            api_key
+            or os.environ.get("CUSTOM_MODEL_API_KEY")
+            or os.environ.get("QwenApiKey")
+            or ""
+        ).strip()
+        self.verify_ssl = (
+            verify_ssl
+            if verify_ssl is not None
+            else _parse_bool(os.environ.get("CUSTOM_MODEL_SSL_VERIFY"), default=False)
+        )
+        self.use_proxy = (
+            use_proxy
+            if use_proxy is not None
+            else _parse_bool(os.environ.get("CUSTOM_MODEL_USE_PROXY"), default=True)
+        )
 
         self.default_timeout = (
             timeout
@@ -234,15 +228,6 @@ class CustomModelClient:
         ).strip().lower()
         self._supports_thinking_kwargs: Optional[bool] = None
         self._thread_local = threading.local()
-
-    @staticmethod
-    def _normalize_gemini_endpoint(raw_url: str, model_name: str) -> str:
-        cleaned = (raw_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        if cleaned.endswith(":generateContent"):
-            return cleaned
-        if "/models/" in cleaned:
-            return f"{cleaned}:generateContent"
-        return f"{cleaned}/models/{model_name}:generateContent"
 
     @staticmethod
     def _normalize_endpoint(raw_url: str) -> str:
@@ -272,11 +257,10 @@ class CustomModelClient:
         if session is None:
             session = requests.Session()
             session.trust_env = self.use_proxy
-            headers = {"Content-Type": "application/json"}
-            if self.provider_name == "gemini":
-                headers["x-goog-api-key"] = self.api_key
-            else:
-                headers["Authorization"] = f"Bearer {self.api_key}"
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            }
             session.headers.update(headers)
             self._thread_local.session = session
         return session
@@ -293,11 +277,10 @@ class CustomModelClient:
             return resp.status_code, resp.text
 
         # Stdlib fallback when `requests` is not installed
-        headers = {"Content-Type": "application/json"}
-        if self.provider_name == "gemini":
-            headers["x-goog-api-key"] = self.api_key
-        else:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
 
         req = urllib.request.Request(
             url=self.endpoint,
@@ -335,7 +318,11 @@ class CustomModelClient:
         response_contract: str = "complete_file",
     ) -> ModelResponse:
         """
-        Sends chat-completion prompt to the configured endpoint and returns `ModelResponse`.
+        Sends chat-completion prompt to the configured OpenAI-compatible endpoint
+        and returns `ModelResponse`.
+
+        Handles reasoning models that emit `reasoning` without `content` by
+        issuing one explicit final-answer retry.
         """
         if not self.is_configured():
             raise ModelNotConfiguredError(
@@ -390,21 +377,30 @@ class CustomModelClient:
                     hard_output_cap,
                 )
 
-        if effective_max_tokens is not None and effective_max_tokens > 0:
-            request_payload["max_tokens"] = effective_max_tokens
+        budget = get_token_budget(requested_output_tokens=effective_max_tokens)
+        est_input_tokens = _estimate_tokens_conservative(system_prompt) + _estimate_tokens_conservative(user_prompt)
+        remaining_window = budget["context_window"] - est_input_tokens - 256
+        if remaining_window < 512:
+            # Emergency trim of oversized user_prompt to guarantee input + output never exceeds context_window (<=262K)
+            max_allowed_user_chars = max(1000, int((budget["context_window"] - budget["max_output_tokens"] - 512) * 3.2) - len(system_prompt))
+            if len(user_prompt) > max_allowed_user_chars:
+                self.logger.warning(
+                    "Prompt (~%d tokens) exceeded context window (%d); truncating user prompt to fit.",
+                    est_input_tokens,
+                    budget["context_window"],
+                )
+                user_prompt = user_prompt[:max_allowed_user_chars] + "\n// ... [Prompt trimmed to fit model context window]"
+                request_payload["messages"][1]["content"] = user_prompt
+                est_input_tokens = _estimate_tokens_conservative(system_prompt) + _estimate_tokens_conservative(user_prompt)
+                remaining_window = budget["context_window"] - est_input_tokens - 256
 
-        if self.provider_name != "gemini" and self.thinking_control == "off" and self._supports_thinking_kwargs is not False:
+        effective_max_tokens = min(budget["max_output_tokens"], max(512, remaining_window))
+        request_payload["max_tokens"] = effective_max_tokens
+
+        # Some gateways reject unknown parameters; only send thinking control
+        # when we believe the endpoint supports it.
+        if self.thinking_control == "off" and self._supports_thinking_kwargs is not False:
             request_payload["chat_template_kwargs"] = {"enable_thinking": False}
-
-        if self.provider_name == "gemini":
-            return self._generate_gemini(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                target_model=target_model,
-                temperature=temperature,
-                max_output_tokens=effective_max_tokens,
-                timeout=effective_timeout,
-            )
 
         request_json = json.dumps(request_payload)
         self.logger.debug("Sending prompt to endpoint %s (model=%s)", self.endpoint, target_model)
@@ -413,7 +409,8 @@ class CustomModelClient:
         status_code, response_body = self._post_json(request_json, timeout=effective_timeout)
         elapsed = time.time() - start_time
 
-        # If server/proxy rejected optional chat_template_kwargs with 400/422, remember and retry cleanly
+        # If server/proxy rejected optional chat_template_kwargs with 400/422,
+        # remember and retry cleanly without it.
         if status_code in (400, 422) and "chat_template_kwargs" in request_payload:
             self.logger.info("Endpoint rejected `chat_template_kwargs` (%s); falling back to standard OpenAI payload.", status_code)
             self._supports_thinking_kwargs = False
@@ -442,7 +439,16 @@ class CustomModelClient:
             )
             raise RuntimeError(f"Model API Error: {status_code}\n{response_body}")
 
-        completion = json.loads(response_body)
+        try:
+            completion = json.loads(response_body)
+        except json.JSONDecodeError as e:
+            self.logger.error(
+                "Model API returned invalid JSON (%s), raw response: %s",
+                status_code,
+                response_body.replace("\\n", "").replace('\\"', '"')[:2000],
+            )
+            raise RuntimeError(f"Model API returned invalid JSON: {e}\n{response_body[:500]}")
+
         choices = completion.get("choices") or [{}]
         first_choice = choices[0] if choices else {}
         message = first_choice.get("message") or {}
@@ -506,6 +512,13 @@ class CustomModelClient:
                     "content": final_instruction,
                 }
             ]
+            retry_est_in = est_input_tokens + _estimate_tokens_conservative(final_instruction)
+            retry_rem = budget["context_window"] - retry_est_in - 256
+            retry_payload["max_tokens"] = min(
+                retry_payload.get("max_tokens") or budget["max_output_tokens"],
+                parse_int_env(["MODEL_MAX_OUTPUT_CEILING"], QWEN_MAX_OUTPUT_TOKENS),
+                max(512, retry_rem),
+            )
             retry_start = time.time()
             retry_status, retry_body = self._post_json(
                 json.dumps(retry_payload),
@@ -535,7 +548,18 @@ class CustomModelClient:
                     f"Model API Error during final-content retry: "
                     f"{retry_status}\n{retry_body}"
                 )
-            completion = json.loads(retry_body)
+            try:
+                completion = json.loads(retry_body)
+            except json.JSONDecodeError as e:
+                self.logger.error(
+                    "Model API returned invalid JSON during retry (%s), raw response: %s",
+                    retry_status,
+                    retry_body.replace("\\n", "").replace('\\"', '"')[:2000],
+                )
+                raise RuntimeError(
+                    f"Model API returned invalid JSON during retry: {e}\n{retry_body[:500]}"
+                )
+
             choices = completion.get("choices") or [{}]
             first_choice = choices[0] if choices else {}
             message = first_choice.get("message") or {}
@@ -563,72 +587,6 @@ class CustomModelClient:
             content=str(content),
             model=completion.get("model") or target_model,
             finish_reason=first_choice.get("finish_reason"),
-            usage=usage_dict,
-            elapsed_sec=elapsed,
-        )
-
-    def _generate_gemini(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        target_model: str,
-        temperature: float,
-        max_output_tokens: Optional[int],
-        timeout: float,
-    ) -> ModelResponse:
-        """Calls Gemini `generateContent` using the same context/output token ceilings."""
-        gen_config: Dict[str, Any] = {"temperature": temperature}
-        if max_output_tokens is not None and max_output_tokens > 0:
-            gen_config["maxOutputTokens"] = max_output_tokens
-
-        payload: Dict[str, Any] = {
-            "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": gen_config,
-        }
-        self.logger.debug("Sending prompt to Gemini endpoint %s (model=%s)", self.endpoint, target_model)
-
-        start_time = time.time()
-        status_code, response_body = self._post_json(json.dumps(payload), timeout=timeout)
-        elapsed = time.time() - start_time
-
-        if status_code == 429:
-            self.logger.error("Gemini rate limited (HTTP 429): %s", response_body)
-            raise ModelRateLimitError(f"Gemini API rate limit (429): {response_body}")
-
-        if not (200 <= status_code < 300):
-            self.logger.error("Gemini API error (%s): %s", status_code, response_body[:2000])
-            raise RuntimeError(f"Gemini API Error: {status_code}\n{response_body}")
-
-        data = json.loads(response_body)
-        candidates = data.get("candidates") or []
-        first_cand = candidates[0] if candidates else {}
-        parts = (first_cand.get("content") or {}).get("parts") or []
-        text_chunks = [
-            p.get("text", "")
-            for p in parts
-            if isinstance(p, dict) and p.get("text") and not p.get("thought")
-        ]
-        content = "\n".join(text_chunks).strip()
-        if not content:
-            raise RuntimeError(f"No content returned from Gemini: {response_body[:500]}")
-
-        usage_raw = data.get("usageMetadata")
-        usage_dict = None
-        if isinstance(usage_raw, dict):
-            usage_dict = {
-                "prompt_tokens": usage_raw.get("promptTokenCount"),
-                "completion_tokens": usage_raw.get("candidatesTokenCount"),
-                "total_tokens": usage_raw.get("totalTokenCount"),
-            }
-
-        raw_finish = (first_cand.get("finishReason") or "").lower()
-        finish_reason = "length" if "max_tokens" in raw_finish else (raw_finish or "stop")
-
-        return ModelResponse(
-            content=content,
-            model=data.get("modelVersion") or target_model,
-            finish_reason=finish_reason,
             usage=usage_dict,
             elapsed_sec=elapsed,
         )

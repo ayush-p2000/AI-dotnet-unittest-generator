@@ -105,6 +105,27 @@ class CriticAgent:
                 stderr = proc.stderr
                 executed_cmd = " ".join(cmd)
 
+                combined_pre = f"{stdout}\n{stderr}"
+                if proc.returncode != 0 and ("NU1301" in combined_pre or "Unable to load the service index" in combined_pre):
+                    assets_file = self.test_csproj.parent / "obj" / "project.assets.json"
+                    if assets_file.exists():
+                        self.logger.warning("Critic: NuGet restore failed (`NU1301`); retrying `dotnet test --no-restore` using cached assets...")
+                        cmd_no_restore = list(cmd) + ["--no-restore"]
+                        executed_cmd = " ".join(cmd_no_restore)
+                        try:
+                            proc = subprocess.run(
+                                cmd_no_restore,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="ignore",
+                                timeout=timeout_sec,
+                            )
+                            stdout = proc.stdout
+                            stderr = proc.stderr
+                        except subprocess.TimeoutExpired:
+                            return self._timeout_result(target_file_name, executed_cmd=executed_cmd, timeout_sec=timeout_sec)
+
                 filter_miss = (
                     "No test matches the given testcase filter" in stdout
                     or "No test matches the given testcase filter" in stderr
@@ -144,6 +165,7 @@ class CriticAgent:
             # 1. Compilation / Build Errors
             compile_errors = self._parse_compile_errors(combined_output)
             if compile_errors:
+                is_infra_err = any("NU1301" in err or "Unable to load the service index" in err for err in compile_errors)
                 self.logger.warning(f"Critic: Compilation failed with {len(compile_errors)} error(s)")
                 feedback = "Compilation failed with the following C# compiler errors:\n"
                 feedback += "\n".join(f"- {err}" for err in compile_errors[:15])
@@ -156,6 +178,7 @@ class CriticAgent:
                     "covered_lines": 0,
                     "uncovered_lines": [],
                     "target_met": False,
+                    "infra_error": is_infra_err,
                     "test_counts": test_counts,
                     "compile_errors": compile_errors,
                     "feedback_message": feedback,
@@ -754,6 +777,9 @@ class CriticAgent:
         compile_errors = eval_result.get("compile_errors") or []
         test_failures = eval_result.get("test_failures") or []
         raw_out = eval_result.get("raw_output", "")
+
+        if status == "MODEL_ERROR":
+            return {"category": "MODEL_ERROR", "missing_symbols": [], "failed_test_names": []}
 
         if status == "NO_TESTS":
             return {"category": "NO_TESTS", "missing_symbols": [], "failed_test_names": []}

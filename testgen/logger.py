@@ -18,6 +18,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+# Ensure UTF-8 console output on Windows (cp1252 cannot encode box-drawing chars).
+import sys as _sys
+if _sys.stdout and hasattr(_sys.stdout, "reconfigure"):
+    try:
+        _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if _sys.stderr and hasattr(_sys.stderr, "reconfigure"):
+    try:
+        _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
 # Global logger instances
 _logger: Optional[logging.Logger] = None
 _log_file_path: Optional[Path] = None

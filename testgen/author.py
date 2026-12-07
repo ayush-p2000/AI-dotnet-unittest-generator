@@ -215,6 +215,15 @@ def _build_fallback_guidance(
             "- Never block synchronously with `.Result` or `.Wait()`; always `await` async calls and keep loops/tokens bounded."
         )
 
+    if category == "MODEL_ERROR":
+        return (
+            "### FALLBACK RECOVERY — CONCISE DIRECT C# OUTPUT (CRITICAL):\n"
+            "- The previous call failed or exhausted tokens in reasoning before emitting final C# code.\n"
+            "- Do NOT think step-by-step or write long setup helpers.\n"
+            "- Generate ONLY 2-3 short, direct `[Fact]` tests covering the primary happy path and main error/branch.\n"
+            "- Output ONLY the ```csharp ... ``` block immediately."
+        )
+
     return ""
 
 
@@ -230,16 +239,17 @@ class AuthorAgent:
         "Your goal is zero compile errors and high source-grounded branch/line coverage.\n\n"
         "Non-Negotiable Rules:\n"
         "1. STRICTLY ALLOWED PACKAGES: Use ONLY `Xunit` ([Fact], [Theory], [InlineData]), `Moq` (Mock<T>, It.IsAny<T>(), Setup, Verify), `FluentAssertions` (.Should()...), and types explicitly shown in the prompt or `System.*`. NEVER use NSubstitute, FakeItEasy, AutoFixture, Bogus, Shouldly, NUnit, or MSTest.\n"
-        "2. EXACT NAMESPACES & CONTRACTS: Never invent types, properties, constructors, or method overloads. Follow the Verified Namespace Map and dependency contracts character-for-character.\n"
-        "3. SOURCE-GROUNDED SCENARIOS ONLY: Write tests ONLY for execution paths, conditionals, null checks, and exceptions that actually exist in the provided source code. NEVER invent undocumented validation rules or exceptions.\n"
-        "4. MODERN C# SUPPORT: Handle primary constructors, `required` / `init` members (initialize all `required` properties), collection expressions (`[]`), `TimeProvider` mocks, and `global::System...` disambiguation if a local type shadows a BCL type.\n"
-        "5. MOCKING & EF CORE SAFETY:\n"
+        "2. EXACT NAMESPACES & CONTRACTS: Never invent types, properties, constructors, or method overloads. Follow the Verified Namespace Map and dependency contracts character-for-character. Every type you reference MUST appear in the Verified Namespace Map, the dependency contracts, or `System.*`.\n"
+        "3. CROSS-PROJECT TYPES: If a type lives in another project (shown as `Project: ...` in the dependency map), you MUST add the exact `using <Namespace>;` directive shown. If unsure, use the fully-qualified name `Namespace.TypeName` or `global::Namespace.TypeName`. Never guess a namespace.\n"
+        "4. SOURCE-GROUNDED SCENARIOS ONLY: Write tests ONLY for execution paths, conditionals, null checks, and exceptions that actually exist in the provided source code. NEVER invent undocumented validation rules or exceptions.\n"
+        "5. MODERN C# SUPPORT: Handle primary constructors, `required` / `init` members (initialize all `required` properties), collection expressions (`[]`), `TimeProvider` mocks, and `global::System...` disambiguation if a local type shadows a BCL type.\n"
+        "6. MOCKING & EF CORE SAFETY:\n"
         "   - Mock ONLY interfaces or virtual/abstract methods (never static extension methods, sealed classes, DTOs, or records).\n"
         "   - Match exact overloads and async return types (`ReturnsAsync` for Task<T>, `Returns(Task.CompletedTask)` for Task, `It.IsAny<CancellationToken>()`).\n"
         "   - For `ILogger<T>`, use `Mock.Of<ILogger<T>>()` or `new Mock<ILogger<T>>()`.\n"
         "   - For `DbContext`, use `DbContextOptionsBuilder<TContext>().UseInMemoryDatabase(Guid.NewGuid().ToString())` per test.\n"
         "   - Never throw from finalizers / `Dispose(false)`.\n"
-        "6. OUTPUT FORMAT: Return ONLY valid C# code inside ONE ```csharp ... ``` code block with balanced braces and zero commentary."
+        "7. OUTPUT FORMAT: Return ONLY valid C# code inside ONE ```csharp ... ``` code block with balanced braces and zero commentary."
     )
 
     def __init__(
@@ -274,8 +284,8 @@ class AuthorAgent:
             ("memory", 800, "Iteration memory trimmed for token budget"),
             ("dependencies", 2500, "Dependencies trimmed to fit CONTEXT_LIMIT"),
             ("existing_test", 4000, "Existing test trimmed for token budget"),
-            ("dependencies", 1000, "Dependencies heavily trimmed for token budget"),
-            ("failures", 1200, "Failure details trimmed for token budget"),
+            ("dependencies", 200, "Dependencies trimmed to fit CONTEXT_LIMIT"),
+            ("failures", 800, "Failure details trimmed for token budget"),
         ]
 
         for key, min_keep, note in trim_order:
@@ -294,17 +304,16 @@ class AuthorAgent:
                     f"   [CONTEXT LIMIT] Trimmed `{key}` section to fit budget ({est_tokens}/{max_input_tokens} input tokens)."
                 )
 
-        # Compatibility fallback for unit tests checking `[Dependencies trimmed to fit CONTEXT_LIMIT]`
-        if est_tokens > max_input_tokens and section_values.get("dependencies"):
-            excess_chars = int((est_tokens - max_input_tokens) * 3.5) + 400
-            avail = max(1000, len(section_values["dependencies"]) - excess_chars)
-            section_values["dependencies"] = _truncate_block(
-                section_values["dependencies"],
-                avail,
-                label="Dependencies trimmed to fit CONTEXT_LIMIT",
-            )
-            user_prompt = build_user_prompt_fn(section_values)
-            est_tokens = int((len(system_prompt) + len(user_prompt)) / 3.5)
+        # Final hard safety cap so `system_prompt + user_prompt` NEVER exceeds `max_input_tokens`
+        if est_tokens > max_input_tokens:
+            max_user_chars = max(1500, int(max_input_tokens * 3.4) - len(system_prompt) - 200)
+            if len(user_prompt) > max_user_chars:
+                user_prompt = _truncate_block(
+                    user_prompt,
+                    max_user_chars,
+                    label="Prompt trimmed to stay within model context window",
+                )
+                est_tokens = int((len(system_prompt) + len(user_prompt)) / 3.5)
 
         return {
             "system_prompt": system_prompt,
@@ -330,7 +339,7 @@ class AuthorAgent:
         Constructs a tightly scoped prompt targeting ONE entry method (`entry_chunk`),
         its required local helpers, and ONLY its relevant dependency/namespace contracts.
         """
-        file_name = file_context["file_name"]
+        file_name = file_context.get("file_name", "")
         source_ns = file_context.get("namespace") or "Global"
         test_ns = file_context.get("test_namespace") or f"{source_ns}.Tests"
         stem = Path(file_name).stem
@@ -362,14 +371,17 @@ class AuthorAgent:
 
         method_out_tokens = parse_int_env(["METHOD_BATCH_MAX_OUTPUT_TOKENS", "MAX_OUTPUT_TOKENS"], 8500)
 
+        is_model_error_retry = bool(critic_feedback and critic_feedback.get("status") == "MODEL_ERROR")
+        effective_helpers = [] if is_model_error_retry else helper_chunks
+
         # Method source + transitive local helpers
         source_parts = [
             f"// === TARGET ENTRY METHOD (Lines {entry_chunk.start_line}-{entry_chunk.end_line}) ===",
             entry_chunk.full_text.strip(),
         ]
-        if helper_chunks:
+        if effective_helpers:
             source_parts.append("\n// === TRANSITIVELY CALLED LOCAL HELPER METHODS IN SAME CLASS ===")
-            for h in helper_chunks:
+            for h in effective_helpers:
                 source_parts.append(f"// Helper Lines {h.start_line}-{h.end_line}\n{h.full_text.strip()}")
         method_source_block = _truncate_block("\n\n".join(source_parts), source_max_chars, label="method source trimmed")
 

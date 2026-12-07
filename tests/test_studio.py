@@ -728,22 +728,40 @@ class TestMethodByMethodArchitecture(unittest.TestCase):
                 self.assertEqual(mock_post.call_count, 2)
                 self.assertIn("[Fact]", out.content)
 
-        with patch.dict(os.environ, {"MODEL_PROVIDER": "gemini", "GEMINI_API_KEY": "gem-test-key", "GEMINI_MODEL": "gemini-2.5-flash"}, clear=False):
-            gem = CustomModelClient()
-            self.assertEqual(gem.provider_name, "gemini")
-            self.assertTrue(gem.is_configured())
-            self.assertEqual(gem.endpoint, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
-            gem_resp = json.dumps({
-                "modelVersion": "gemini-2.5-flash",
-                "candidates": [{"content": {"parts": [{"text": "```csharp\n[Fact] public void G() {}\n```"}]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 8, "totalTokenCount": 20},
+        with patch.dict(os.environ, {"CUSTOM_MODEL_BASE_URL": "https://alias-llm.local/v1/chat/completions", "CUSTOM_MODEL_API_KEY": "custom-test-key", "CUSTOM_MODEL_NAME": "qwen-coder-3.5"}, clear=False):
+            cust = CustomModelClient()
+            self.assertEqual(cust.provider_name, "custom")
+            self.assertTrue(cust.is_configured())
+            self.assertEqual(cust.endpoint, "https://alias-llm.local/v1/chat/completions")
+            self.assertEqual(cust.model_name, "qwen-coder-3.5")
+            cust_resp = json.dumps({
+                "model": "qwen-coder-3.5",
+                "choices": [{"message": {"content": "```csharp\n[Fact] public void C() {}\n```"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
             })
-            with patch.object(gem, "_post_json", return_value=(200, gem_resp)) as mock_gem_post:
-                out_gem = gem.generate("sys", "usr", max_tokens=8500)
-                sent_gem = json.loads(mock_gem_post.call_args[0][0])
-                self.assertEqual(sent_gem["generationConfig"]["maxOutputTokens"], 8500)
-                self.assertEqual(out_gem.usage["total_tokens"], 20)
-                self.assertIn("public void G()", out_gem.content)
+            with patch.object(cust, "_post_json", return_value=(200, cust_resp)) as mock_cust_post:
+                out_cust = cust.generate("sys", "usr", max_tokens=8500)
+                sent_cust = json.loads(mock_cust_post.call_args[0][0])
+                self.assertEqual(sent_cust["max_tokens"], 8500)
+                self.assertEqual(out_cust.usage["total_tokens"], 20)
+                self.assertIn("public void C()", out_cust.content)
+
+        # Verify hard 262K context / 65K output ceilings for Qwen3.5-122B-A10B
+        with patch.dict(
+            os.environ,
+            {
+                "MODEL_CONTEXT_WINDOW": "500000",
+                "CONTEXT_LIMIT": "500000",
+                "MODEL_HARD_MAX_OUTPUT_TOKENS": "100000",
+                "CUSTOM_MODEL_MAX_TOKENS": "100000",
+                "MAX_OUTPUT_TOKENS": "100000",
+            },
+            clear=False,
+        ):
+            clamped_budget = get_token_budget(requested_output_tokens=100000)
+            self.assertEqual(clamped_budget["context_window"], 262144)
+            self.assertEqual(clamped_budget["max_output_tokens"], 65536)
+            self.assertLessEqual(clamped_budget["max_input_tokens"] + clamped_budget["max_output_tokens"], 262144)
 
     def test_method_by_method_agent_loop_e2e_mocked(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -854,4 +872,140 @@ class TestMethodByMethodArchitecture(unittest.TestCase):
             self.assertIn("#region DoubleIt Tests", final_text)
             self.assertIn("#region Square Tests", final_text)
             self.assertIn("using DemoApp.Models;", final_text)
+
+    def test_qwen_reasoning_retry_and_chat_template_fallback(self):
+        with patch.dict(os.environ, {"MODEL_PROVIDER": "custom", "CUSTOM_MODEL_THINKING_CONTROL": "auto", "CUSTOM_MODEL_RETRY_FINAL_CONTENT": "true"}, clear=False):
+            client = CustomModelClient(
+                model_name="Qwen3.5-122B-A10B",
+                base_url="https://mock-llm.local/v1/chat/completions",
+                api_key="tok",
+                provider="custom",
+            )
+            r_reason = json.dumps({"choices": [{"message": {"content": "", "reasoning": "long think"}, "finish_reason": "length"}]})
+            r_ok = json.dumps({"choices": [{"message": {"content": "```csharp\n[Fact] public void Ok() {}\n```"}, "finish_reason": "stop"}]})
+
+            # Call 1 returns reasoning-only; Retry 1 attaches chat_template_kwargs -> server returns 400 -> auto-strips and succeeds
+            with patch.object(client, "_post_json", side_effect=[(200, r_reason), (400, "unknown field"), (200, r_ok)]) as mock_post:
+                res = client.generate("sys", "usr", response_contract="method_tests")
+                self.assertEqual(mock_post.call_count, 3)
+                first_retry_payload = json.loads(mock_post.call_args_list[1][0][0])
+                second_retry_payload = json.loads(mock_post.call_args_list[2][0][0])
+                self.assertIn("chat_template_kwargs", first_retry_payload)
+                self.assertNotIn("chat_template_kwargs", second_retry_payload)
+                self.assertIn("/no_think", second_retry_payload["messages"][-1]["content"])
+                self.assertEqual(second_retry_payload["temperature"], 0.0)
+                self.assertIn("public void Ok()", res.content)
+                self.assertIs(client._supports_thinking_kwargs, False)
+
+    def test_agent_loop_recovers_from_model_error_without_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "DemoApp"
+            tests_dir = root / "tests" / "DemoApp.Tests"
+            app_dir.mkdir(parents=True)
+            tests_dir.mkdir(parents=True)
+
+            (app_dir / "DemoApp.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            test_csproj = tests_dir / "DemoApp.Tests.csproj"
+            test_csproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            (app_dir / "Worker.cs").write_text(
+                "namespace DemoApp;\npublic class Worker { public int Run(int x) => x + 1; }",
+                encoding="utf-8",
+            )
+
+            manifest = scan_project_regex(str(root))
+            builder = ContextBuilder(manifest)
+            author = AuthorAgent(
+                model_client=CustomModelClient(
+                    model_name="Qwen3.5-122B-A10B",
+                    base_url="https://mock.local/v1/chat/completions",
+                    api_key="tok",
+                    provider="custom",
+                )
+            )
+            loop = TestGenLoop(builder, test_csproj, target_coverage_pct=90.0, max_retries=2, author_agent=author)
+
+            calls = {"n": 0}
+
+            def flaky_gen(**kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("Model returned reasoning but no final content after one final-answer retry.")
+                self.assertEqual((kwargs.get("critic_feedback") or {}).get("status"), "MODEL_ERROR")
+                return "[Fact]\npublic void Run_Valid_ReturnsPlusOne() { }\n"
+
+            eval_ok = {
+                "status": "SUCCESS", "passed": True, "coverage_pct": 100.0,
+                "total_lines": 1, "covered_lines": 1, "uncovered_lines": [],
+                "line_hits": {2: 1}, "target_met": True,
+                "test_counts": {"total": 1, "passed": 1, "failed": 0, "skipped": 0, "duration_s": 0.1},
+                "raw_output": "Passed",
+            }
+            with patch.dict(os.environ, {"METHOD_BATCH_ENABLED": "true", "METHOD_BATCH_MAX_RETRIES": "3"}):
+                with patch.object(author, "generate_method_tests", side_effect=flaky_gen):
+                    with patch.object(loop.critic, "run_tests_and_evaluate", side_effect=[eval_ok, eval_ok]):
+                        res = loop.process_file("Worker.cs", project_name="DemoApp")
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(calls["n"], 2)
+
+            # Verify empty skeleton is removed cleanly if ALL attempts fail with MODEL_ERROR
+            test_file_path = Path(res["test_file"])
+            test_file_path.unlink(missing_ok=True)
+            with patch.dict(os.environ, {"METHOD_BATCH_ENABLED": "true", "METHOD_BATCH_MAX_RETRIES": "2"}):
+                with patch.object(author, "generate_method_tests", side_effect=RuntimeError("offline")):
+                    res_fail = loop.process_file("Worker.cs", project_name="DemoApp")
+            self.assertEqual(res_fail["status"], "ERROR")
+            self.assertFalse(test_file_path.exists())
+
+    def test_batch_multi_project_disambiguates_duplicate_filenames(self):
+        import batch_generate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for proj in ("ProjA", "ProjB"):
+                pdir = root / proj
+                tdir = root / "tests" / f"{proj}.Tests"
+                pdir.mkdir(parents=True)
+                tdir.mkdir(parents=True)
+                (pdir / f"{proj}.csproj").write_text(
+                    '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>',
+                    encoding="utf-8",
+                )
+                (tdir / f"{proj}.Tests.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+                (pdir / "Helper.cs").write_text(
+                    f"namespace {proj};\npublic class Helper {{ public int Val() => 1; }}",
+                    encoding="utf-8",
+                )
+
+            manifest = scan_project_regex(str(root))
+            builder = ContextBuilder(manifest)
+            author = AuthorAgent(
+                model_client=CustomModelClient(
+                    model_name="Qwen3.5-122B-A10B",
+                    base_url="https://mock.local/v1/chat/completions",
+                    api_key="tok",
+                    provider="custom",
+                )
+            )
+            loop_b = TestGenLoop(builder, root / "tests" / "ProjB.Tests" / "ProjB.Tests.csproj", author_agent=author)
+            proj_b_file = next(p["files"][0]["path"] for p in manifest["projects"] if p["project_name"] == "ProjB")
+
+            eval_ok = {
+                "status": "SUCCESS", "passed": True, "coverage_pct": 100.0,
+                "total_lines": 1, "covered_lines": 1, "uncovered_lines": [],
+                "line_hits": {2: 1}, "target_met": True,
+                "test_counts": {"total": 1, "passed": 1, "failed": 0, "skipped": 0, "duration_s": 0.1},
+                "raw_output": "Passed",
+            }
+            with patch.object(author, "generate_method_tests", return_value="[Fact]\npublic void Val_ReturnsOne() {}\n"):
+                with patch.object(loop_b.critic, "run_tests_and_evaluate", side_effect=[eval_ok, eval_ok]):
+                    res = batch_generate.process_single_file(loop_b, proj_b_file, project_name="ProjB")
+
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertIn("ProjB.Tests", res["test_file"])
+            test_code = Path(res["test_file"]).read_text(encoding="utf-8")
+            self.assertIn("namespace ProjB.Tests;", test_code)
 

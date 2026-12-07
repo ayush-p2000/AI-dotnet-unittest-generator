@@ -696,14 +696,14 @@ def build_symbol_table(projects: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     symbols: Dict[str, Any] = {}
     for proj in projects:
-        proj_name = proj["project_name"]
+        proj_name = proj.get("project_name", "Unknown")
         for f in proj.get("files", []):
-            file_path = f["path"]
+            file_path = f.get("path", "")
             namespace = f.get("namespace")
             for t in f.get("types", []):
-                t_name = t["name"]
+                t_name = t.get("name", "Unknown")
                 entry = {
-                    "kind": t["kind"],
+                    "kind": t.get("kind", "class"),
                     "namespace": namespace,
                     "project": proj_name,
                     "file_path": file_path,
@@ -711,9 +711,9 @@ def build_symbol_table(projects: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "constructors": list(t.get("constructors", [])),
                     "properties": [
                         {
-                            "name": p["name"],
-                            "type": p["type"],
-                            "modifiers": p["modifiers"],
+                            "name": p.get("name", ""),
+                            "type": p.get("type", ""),
+                            "modifiers": p.get("modifiers", ""),
                             "has_getter": p.get("has_getter", True),
                             "has_setter": p.get("has_setter", True),
                             "is_required": "required" in (p.get("modifiers") or "").split(),
@@ -722,20 +722,20 @@ def build_symbol_table(projects: List[Dict[str, Any]]) -> Dict[str, Any]:
                     ],
                     "fields": [
                         {
-                            "name": fld["name"],
-                            "type": fld["type"],
-                            "modifiers": fld["modifiers"],
+                            "name": fld.get("name", ""),
+                            "type": fld.get("type", ""),
+                            "modifiers": fld.get("modifiers", ""),
                             "value": fld.get("value"),
                         }
                         for fld in t.get("fields", [])
                     ],
                     "methods": [
                         {
-                            "name": m["name"],
-                            "return_type": m["return_type"],
+                            "name": m.get("name", ""),
+                            "return_type": m.get("return_type", ""),
                             "generics": m.get("generics"),
-                            "params": m["params"],
-                            "modifiers": m["modifiers"],
+                            "params": m.get("params", ""),
+                            "modifiers": m.get("modifiers", ""),
                         }
                         for m in t.get("methods", [])
                     ],
@@ -781,7 +781,7 @@ def build_project_dependency_graph(projects: List[Dict[str, Any]]) -> Dict[str, 
     direct_edges: Dict[str, List[str]] = {}
 
     for p in projects:
-        p_name = p["project_name"]
+        p_name = p.get("project_name", "Unknown")
         csproj_raw = p.get("csproj") or ""
         if csproj_raw:
             try:
@@ -792,7 +792,7 @@ def build_project_dependency_graph(projects: List[Dict[str, Any]]) -> Dict[str, 
         by_stem[p_name.lower()] = p_name
 
     for p in projects:
-        p_name = p["project_name"]
+        p_name = p.get("project_name", "Unknown")
         csproj_raw = p.get("csproj") or ""
         proj_dir = Path(csproj_raw).parent if csproj_raw else None
         refs: List[str] = []

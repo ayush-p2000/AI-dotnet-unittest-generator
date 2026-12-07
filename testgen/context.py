@@ -174,19 +174,39 @@ class ContextBuilder:
         source_project: Optional[str],
         reachable_projects: Set[str],
     ) -> int:
+        """
+        Score a candidate symbol match for `type_name`. Higher = better match.
+
+        Priority order:
+          1. Same project as the source file (most likely correct for internal types)
+          2. Same namespace as source file
+          3. Namespace present in source file's `using` directives
+          4. Reachable via transitive `<ProjectReference>`
+          5. Qualified name (contains a dot)
+          6. Short-name only match (least preferred — may be ambiguous)
+        """
         score = 0
-        ns = entry.get("namespace")
-        proj = entry.get("project")
+        ns = entry.get("namespace") or ""
+        proj = entry.get("project") or ""
+
+        # Same project wins outright for user-defined types
         if source_project and proj == source_project:
-            score += 100
+            score += 1000
+        # Reachable referenced projects (cross-project deps)
         elif proj and proj in reachable_projects:
-            score += 60
+            score += 700
+        # Same namespace as source
         if source_namespace and ns == source_namespace:
-            score += 50
+            score += 500
+        # Namespace imported via `using`
         elif ns and ns in usings:
-            score += 35
+            score += 300
+        # Fully qualified key (Namespace.Type) preferred over short name
         if "." in key:
-            score += 5
+            score += 50
+        # Prefer entries that have actual member detail (not just a stub)
+        if entry.get("methods") or entry.get("properties") or entry.get("constructors"):
+            score += 10
         return score
 
     def _lookup_symbol(
@@ -199,26 +219,49 @@ class ContextBuilder:
     ) -> Optional[Tuple[str, Dict[str, Any]]]:
         """
         Resolves `type_name` from `symbol_table` + `symbol_index`, preferring:
-        1. Same namespace / imported usings
-        2. Same project or transitively referenced `<ProjectReference>` projects
-        3. Any matching symbol across the solution
+
+          1. Same project as source file
+          2. Same namespace / imported `using`
+          3. Transitively referenced `<ProjectReference>` projects
+          4. Any matching symbol across the entire solution
+
+        Also tries common namespace prefixes (source_namespace + sub-namespaces)
+        so that `OrderDto` in `MyApp.Models` is found even when the using directive
+        is `using MyApp;` but the symbol lives under `MyApp.Models.OrderDto`.
         """
         effective_usings = list(usings or [])
         reachable = reachable_projects or self.get_reachable_projects(source_project)
 
-        direct_keys: List[str] = []
+        # Build candidate qualified keys to try
+        candidate_keys: List[str] = []
+
+        # 1. Same-namespace qualified: Namespace.TypeName
         if source_namespace:
-            direct_keys.append(f"{source_namespace}.{type_name}")
+            candidate_keys.append(f"{source_namespace}.{type_name}")
+
+        # 2. Using-qualified: UsingNamespace.TypeName
         for u in effective_usings:
-            direct_keys.append(f"{u}.{type_name}")
+            candidate_keys.append(f"{u}.{type_name}")
+
+        # 3. Namespace-prefix expansion: for nested namespaces like
+        #    source_namespace = "Company.App", also try "Company.App.Services.TypeName"
+        if source_namespace:
+            parts = source_namespace.split(".")
+            for i in range(len(parts)):
+                prefix = ".".join(parts[: i + 1])
+                candidate_keys.append(f"{prefix}.{type_name}")
+
+        # 4. All symbol_index entries for the short name
         for idx_key in self.symbol_index.get(type_name, []):
-            if idx_key not in direct_keys:
-                direct_keys.append(idx_key)
-        if type_name in self.symbol_table and type_name not in direct_keys:
-            direct_keys.append(type_name)
+            if idx_key not in candidate_keys:
+                candidate_keys.append(idx_key)
+
+        # 5. Short-name entry in symbol_table (ambiguous fallback)
+        if type_name in self.symbol_table and type_name not in candidate_keys:
+            candidate_keys.append(type_name)
 
         best_match: Optional[Tuple[int, str, Dict[str, Any]]] = None
-        for k in direct_keys:
+        for k in candidate_keys:
             entry = self.symbol_table.get(k)
             if not entry:
                 continue
@@ -226,7 +269,7 @@ class ContextBuilder:
                 k, entry, source_namespace, effective_usings, source_project, reachable
             )
             if best_match is None or score > best_match[0]:
-                best_match = (score, type_name, entry)
+                best_match = (score, k, entry)
 
         if best_match is not None:
             return best_match[1], best_match[2]
@@ -275,8 +318,8 @@ class ContextBuilder:
         self,
         file_info: Dict[str, Any],
         source_code: str = "",
-        max_depth: int = 3,
-        max_types: int = 40,
+        max_depth: int = 5,
+        max_types: int = 80,
         source_project: Optional[str] = None,
         global_usings: Optional[List[str]] = None,
         extra_seed_tokens: Optional[Set[str]] = None,
@@ -286,10 +329,13 @@ class ContextBuilder:
         Performs bounded BFS over bases, constructors, properties, fields, methods,
         and source identifiers to resolve dependent DTOs, interfaces, enums, and DbContexts.
         Supports cross-project resolution via `source_project` and `project_dependencies`.
+
+        Defaults are raised (depth=5, types=80) so solutions with many transitive
+        project references get their full dependency surface injected into the prompt.
         """
         source_ns = file_info.get("namespace")
         usings = list(dict.fromkeys([*(file_info.get("usings") or []), *(global_usings or [])]))
-        target_type_names = {t["name"] for t in file_info.get("types", [])}
+        target_type_names = {t.get("name", "") for t in file_info.get("types", []) if t.get("name")}
         reachable = self.get_reachable_projects(source_project)
 
         seed_tokens: Set[str] = set()
@@ -311,8 +357,15 @@ class ContextBuilder:
 
             if source_code:
                 masked_code = mask_comments_and_strings(source_code)
+                # Collect every identifier that exists in our symbol table or index.
                 for word in set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", masked_code)):
                     if word in self.symbol_table or word in self.symbol_index:
+                        seed_tokens.add(word)
+
+                # Also try to resolve PascalCase identifiers that look like types
+                # but may not yet be indexed (e.g. nested namespace types).
+                for word in set(re.findall(r"\b[A-Z][a-zA-Z0-9_]*\b", masked_code)):
+                    if word not in SYSTEM_TYPES and len(word) > 1:
                         seed_tokens.add(word)
 
         if extra_seed_tokens:
@@ -341,12 +394,105 @@ class ContextBuilder:
             sym_key, sym = match
             resolved_symbols[sym_key] = sym
 
+            # Also register a short-name key so downstream code and tests can
+            # look up by short type name (e.g. deps["OrderItem"]). Only add when
+            # there is no existing short-name entry, to avoid ambiguity.
+            if "." in sym_key:
+                short_name = sym_key.rsplit(".", 1)[-1]
+                if short_name not in resolved_symbols:
+                    resolved_symbols[short_name] = dict(sym)
+
             if depth + 1 < max_depth:
                 for nt in sorted(self._collect_symbol_seed_tokens(sym)):
                     if nt not in visited:
                         queue.append((nt, depth + 1))
 
         return resolved_symbols
+
+    def resolve_method_dependencies(
+        self,
+        file_context: Dict[str, Any],
+        entry_chunk: Any,
+        helper_chunks: Optional[List[Any]] = None,
+        max_depth: int = 5,
+        max_types: int = 80,
+    ) -> Dict[str, Any]:
+        """
+        Resolves ONLY the contracts needed to instantiate the class under test
+        and exercise `entry_chunk` (+ optional `helper_chunks`).
+
+        This is a tighter, method-scoped dependency slice used for per-method
+        generation prompts. It seeds from:
+          - The target class's constructors / bases / properties
+          - The entry method's return type, params, generics, and body identifiers
+          - Each helper method's return type, params, generics, and body identifiers
+
+        Returns a dict suitable for `build_method_prompt_context`:
+            {
+                "resolved_dependencies": {...},
+                "formatted_dependencies_context": "...",
+                "dependency_namespaces": [...],
+                "namespace_map": "...",
+            }
+        """
+        file_info = file_context.get("_file_info") or {
+            "namespace": file_context.get("namespace"),
+            "usings": file_context.get("usings", []),
+            "types": file_context.get("types", []),
+        }
+        source_project = file_context.get("project_name")
+        global_usings = file_context.get("global_usings", [])
+        source_ns = file_info.get("namespace")
+
+        seed_tokens: Set[str] = set()
+
+        # Seed from the target class structure
+        for t in file_info.get("types", []):
+            for base in t.get("bases", []):
+                seed_tokens.update(extract_type_tokens(base))
+            for ctor in t.get("constructors", []):
+                seed_tokens.update(extract_type_tokens(ctor.get("params", "")))
+            for fld in t.get("fields", []):
+                seed_tokens.update(extract_type_tokens(fld.get("type", "")))
+            for prop in t.get("properties", []):
+                if "required" in (prop.get("modifiers") or "").split():
+                    seed_tokens.update(extract_type_tokens(prop.get("type", "")))
+
+        # Seed from entry chunk + helper chunks
+        for chunk in [entry_chunk, *(helper_chunks or [])]:
+            if chunk is None:
+                continue
+            seed_tokens.update(extract_type_tokens(chunk.return_type or ""))
+            seed_tokens.update(extract_type_tokens(chunk.params or ""))
+            seed_tokens.update(extract_type_tokens(chunk.generics or ""))
+            masked_body = mask_comments_and_strings(chunk.body or "")
+            for word in set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", masked_body)):
+                if word in self.symbol_table or word in self.symbol_index:
+                    seed_tokens.add(word)
+            # Also add PascalCase type-looking tokens from the body
+            for word in set(re.findall(r"\b[A-Z][a-zA-Z0-9_]*\b", masked_body)):
+                if word not in SYSTEM_TYPES and len(word) > 1:
+                    seed_tokens.add(word)
+
+        method_deps = self.resolve_dependencies(
+            file_info=file_info,
+            source_code="",
+            max_depth=max_depth,
+            max_types=max_types,
+            source_project=source_project,
+            global_usings=global_usings,
+            override_seed_tokens=seed_tokens,
+        )
+
+        dep_limit = parse_int_env(["MAX_CONTEXT_CHARS"], 13500)
+        formatted_str, dep_namespaces, ns_map = self._format_dependencies(method_deps, max_chars=dep_limit)
+
+        return {
+            "resolved_dependencies": method_deps,
+            "formatted_dependencies_context": formatted_str,
+            "dependency_namespaces": dep_namespaces,
+            "namespace_map": ns_map,
+        }
 
     def _format_dependencies(
         self,
@@ -423,54 +569,16 @@ class ContextBuilder:
         """
         Builds a tight dependency + namespace slice containing ONLY the contracts needed
         to instantiate the class under test and exercise `entry_chunk` (+ `helper_chunks`).
+
+        Uses `resolve_method_dependencies` (deeper BFS, default depth=5/types=80) so
+        solutions with many transitive project references get their full dependency
+        surface injected into the per-method prompt.
         """
-        file_info = file_context.get("_file_info") or {"namespace": file_context.get("namespace"), "usings": file_context.get("usings", []), "types": file_context.get("types", [])}
-        source_project = file_context.get("project_name")
-        global_usings = file_context.get("global_usings", [])
-
-        seed_tokens: Set[str] = set()
-        for t in file_info.get("types", []):
-            for base in t.get("bases", []):
-                seed_tokens.update(extract_type_tokens(base))
-            for ctor in t.get("constructors", []):
-                seed_tokens.update(extract_type_tokens(ctor.get("params", "")))
-            for fld in t.get("fields", []):
-                seed_tokens.update(extract_type_tokens(fld.get("type", "")))
-            for prop in t.get("properties", []):
-                if "required" in (prop.get("modifiers") or "").split():
-                    seed_tokens.update(extract_type_tokens(prop.get("type", "")))
-
-        for chunk in [entry_chunk, *(helper_chunks or [])]:
-            if chunk is None:
-                continue
-            seed_tokens.update(extract_type_tokens(chunk.return_type or ""))
-            seed_tokens.update(extract_type_tokens(chunk.params or ""))
-            seed_tokens.update(extract_type_tokens(chunk.generics or ""))
-            masked_body = mask_comments_and_strings(chunk.body or "")
-            for word in set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", masked_body)):
-                if word in self.symbol_table or word in self.symbol_index:
-                    seed_tokens.add(word)
-            seed_tokens.update(extract_type_tokens(chunk.body or ""))
-
-        method_deps = self.resolve_dependencies(
-            file_info=file_info,
-            source_code="",
-            max_depth=3,
-            max_types=30,
-            source_project=source_project,
-            global_usings=global_usings,
-            override_seed_tokens=seed_tokens,
+        return self.resolve_method_dependencies(
+            file_context=file_context,
+            entry_chunk=entry_chunk,
+            helper_chunks=helper_chunks,
         )
-
-        dep_limit = max_dep_chars if max_dep_chars is not None else parse_int_env(["MAX_CONTEXT_CHARS"], 13500)
-        formatted_str, dep_namespaces, ns_map = self._format_dependencies(method_deps, max_chars=dep_limit)
-
-        return {
-            "resolved_dependencies": method_deps,
-            "formatted_dependencies_context": formatted_str,
-            "dependency_namespaces": dep_namespaces,
-            "namespace_map": ns_map,
-        }
 
     def build_prompt_context(
         self, file_path_or_name: str, project_name: Optional[str] = None

@@ -87,7 +87,7 @@ def main() -> None:
     )
 
     try:
-        result = loop.process_file(args.target_file)
+        result = loop.process_file(args.target_file, project_name=project_name)
         logger.info("\n" + "=" * 50)
         logger.info("[SUMMARY] EXECUTION SUMMARY:")
         logger.info(json.dumps(result, indent=2))

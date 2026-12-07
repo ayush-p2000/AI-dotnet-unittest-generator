@@ -409,7 +409,7 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                         max_retries=max_retries,
                         provider=provider,
                     )
-                    res = loop.process_file(file_info["path"])
+                    res = loop.process_file(file_info["path"], project_name=project_name)
                     res["passed"] = res.get("status") == "SUCCESS"
                     add_log(
                         f"Finished {file_name}: {res.get('status')} (Coverage: {res.get('coverage_pct')}%)",

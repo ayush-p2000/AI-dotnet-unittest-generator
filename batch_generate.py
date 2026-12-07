@@ -121,17 +121,17 @@ def find_project(manifest: dict, project_hint: str = None) -> dict:
     sys.exit(1)
 
 
-def process_single_file(loop: TestGenLoop, file_name: str) -> Dict[str, Any]:
+def process_single_file(loop: TestGenLoop, file_path_or_name: str, project_name: str = None) -> Dict[str, Any]:
     """Wrapper that catches non-fatal per-file exceptions so one file cannot abort the batch."""
     try:
-        return loop.process_file(file_name)
+        return loop.process_file(file_path_or_name, project_name=project_name)
     except (ModelRateLimitError, ModelNotConfiguredError):
         raise
     except Exception as exc:
         logger = get_logger()
-        logger.error(f"\n[ERROR] Exception processing {file_name}: {exc}", exc_info=True)
+        logger.error(f"\n[ERROR] Exception processing {file_path_or_name}: {exc}", exc_info=True)
         return {
-            "file": file_name,
+            "file": Path(file_path_or_name).name,
             "test_file": "",
             "status": "ERROR",
             "coverage_pct": 0.0,
@@ -298,11 +298,11 @@ def main() -> None:
 
         all_files = project["files"]
         skipped: List[Dict[str, str]] = []
-        to_process: List[str] = []
+        to_process: List[Dict[str, Any]] = []
 
         for f in all_files:
             name = f["file_name"]
-            if args.only_file and name != args.only_file:
+            if args.only_file and name != args.only_file and f.get("relative_path") != args.only_file:
                 continue
 
             if not args.no_skip:
@@ -311,14 +311,14 @@ def main() -> None:
                     skipped.append({"file": name, "reason": reason})
                     continue
 
-            to_process.append(name)
+            to_process.append(f)
 
         all_batch_skipped.extend(skipped)
 
         logger.info(f"\n{'=' * 70}")
         logger.info("  BATCH TEST GENERATOR")
         logger.info(f"  Project:    {project_name}")
-        logger.info(f"  Model:      {args.model}")
+        logger.info(f"  Model:      {shared_author.model_name}")
         logger.info(f"  Target:     >= {args.coverage}% coverage")
         logger.info(f"  Files:      {len(to_process)} testable, {len(skipped)} skipped")
         logger.info(f"  Workers:    {args.concurrency}")
@@ -332,8 +332,9 @@ def main() -> None:
         use_checkpoint = not args.force
 
         try:
-            pending_files: List[str] = []
-            for i, file_name in enumerate(to_process, 1):
+            pending_files: List[Dict[str, Any]] = []
+            for i, f_info in enumerate(to_process, 1):
+                file_name = f_info["file_name"]
                 if use_checkpoint and state_tracker.is_completed(project_name, file_name, min_coverage=args.coverage):
                     entry = state_tracker.get_file_entry(project_name, file_name) or {}
                     logger.info(f"[{i}/{len(to_process)}] [CHECKPOINT-HIT] {file_name} already completed ({entry.get('coverage_pct', 0.0):.1f}% cov).")
@@ -345,19 +346,20 @@ def main() -> None:
                         "iterations": entry.get("iterations", 0),
                     })
                 else:
-                    pending_files.append(file_name)
+                    pending_files.append(f_info)
 
             if args.concurrency <= 1:
-                for i, file_name in enumerate(pending_files, 1):
+                for i, f_info in enumerate(pending_files, 1):
+                    file_name = f_info["file_name"]
                     logger.info(f"\n[{i}/{len(pending_files)}] Processing: {file_name}")
-                    result = process_single_file(loop, file_name)
+                    result = process_single_file(loop, f_info["path"], project_name=project_name)
                     state_tracker.record_file_result(project_name, file_name, result)
                     all_batch_results.append(result)
             elif pending_files:
                 with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
                     future_to_file = {
-                        pool.submit(process_single_file, loop, name): name
-                        for name in pending_files
+                        pool.submit(process_single_file, loop, f_info["path"], project_name): f_info["file_name"]
+                        for f_info in pending_files
                     }
                     try:
                         for i, future in enumerate(as_completed(future_to_file), 1):
