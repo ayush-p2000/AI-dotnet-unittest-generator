@@ -340,6 +340,7 @@ class TestGenLoop:
             best_method_passing_cov: float = current_best_cov
             best_method_compiling_file: Optional[str] = None
             best_method_compiling_cov: float = 0.0
+            infra_error_abort = False
 
             self.logger.info(
                 f"\n>>> [METHOD {m_idx}/{len(entry_chunks)}] Targeting `{entry_chunk.name}` "
@@ -415,71 +416,103 @@ class TestGenLoop:
                     current_region_code = ai_code
                     continue
 
-                # Deterministically splice ONLY this method's #region into the verified snapshot
-                base_for_splice = pre_method_snapshot
-                candidate_file_code = splice_method_region(
-                    base_for_splice,
-                    entry_chunk.region_key,
-                    ai_code,
-                    test_class_name=f"{stem}Test",
-                )
-
-                # Proactively inject all known dependency namespaces before compiling
-                all_dep_namespaces = list(
-                    dict.fromkeys(
-                        [
-                            *(method_dep_ctx.get("dependency_namespaces") or []),
-                            *(context.get("dependency_namespaces") or []),
-                            *(context.get("usings") or []),
-                            *(context.get("global_usings") or []),
-                        ]
-                    )
-                )
-                candidate_file_code = ensure_usings_in_test_file(
-                    candidate_file_code,
-                    [ns for ns in all_dep_namespaces if ns],
-                )
-                candidate_file_code = self._auto_inject_missing_usings(candidate_file_code, context)
-
-                with _get_project_lock(self.test_csproj):
-                    test_file_path.write_text(candidate_file_code, encoding="utf-8")
-
-                    eval_result = self.critic.run_tests_and_evaluate(
-                        target_file_name,
-                        target_full_path=target_full_path,
+                self.logger.info(f"   [CRITIC] Splicing & evaluating `{entry_chunk.name}`...")
+                try:
+                    # Deterministically splice ONLY this method's #region into the verified snapshot
+                    base_for_splice = pre_method_snapshot
+                    candidate_file_code = splice_method_region(
+                        base_for_splice,
+                        entry_chunk.region_key,
+                        ai_code,
+                        test_class_name=f"{stem}Test",
                     )
 
-                    # Deterministic namespace/type self-healing before burning an LLM retry
-                    if eval_result.get("status") == "COMPILE_ERROR":
-                        failure_cls = CriticAgent.classify_failure(eval_result)
-                        if failure_cls["category"] in (
-                            "COMPILE_NAMESPACE_TYPE",
-                            "COMPILE_SIGNATURE_CONTRACT",
-                        ) and failure_cls["missing_symbols"]:
-                            healed = self._auto_inject_missing_usings(
-                                candidate_file_code,
-                                context,
-                                extra_missing_symbols=failure_cls["missing_symbols"],
-                            )
-                            if healed != candidate_file_code:
-                                self.logger.info(
-                                    f"   [AUTO-HEAL] Injected missing namespace using(s) for: "
-                                    f"{', '.join(failure_cls['missing_symbols'])}"
-                                )
-                                candidate_file_code = healed
-                                test_file_path.write_text(candidate_file_code, encoding="utf-8")
-                                eval_result = self.critic.run_tests_and_evaluate(
-                                    target_file_name,
-                                    target_full_path=target_full_path,
-                                )
+                    # Proactively inject all known dependency namespaces before compiling
+                    all_dep_namespaces = list(
+                        dict.fromkeys(
+                            [
+                                *(method_dep_ctx.get("dependency_namespaces") or []),
+                                *(context.get("dependency_namespaces") or []),
+                                *(context.get("usings") or []),
+                                *(context.get("global_usings") or []),
+                            ]
+                        )
+                    )
+                    candidate_file_code = ensure_usings_in_test_file(
+                        candidate_file_code,
+                        [ns for ns in all_dep_namespaces if ns],
+                    )
+                    candidate_file_code = self._auto_inject_missing_usings(candidate_file_code, context)
 
-                    # Never leave an uncompilable candidate on disk for concurrent workers
-                    if eval_result.get("status") == "COMPILE_ERROR":
+                    with _get_project_lock(self.test_csproj):
+                        test_file_path.write_text(candidate_file_code, encoding="utf-8")
+
+                        eval_result = self.critic.run_tests_and_evaluate(
+                            target_file_name,
+                            target_full_path=target_full_path,
+                        )
+
+                        # Deterministic namespace/type self-healing before burning an LLM retry
+                        if eval_result.get("status") == "COMPILE_ERROR":
+                            failure_cls = CriticAgent.classify_failure(eval_result)
+                            if failure_cls["category"] in (
+                                "COMPILE_NAMESPACE_TYPE",
+                                "COMPILE_SIGNATURE_CONTRACT",
+                            ) and failure_cls["missing_symbols"]:
+                                healed = self._auto_inject_missing_usings(
+                                    candidate_file_code,
+                                    context,
+                                    extra_missing_symbols=failure_cls["missing_symbols"],
+                                )
+                                if healed != candidate_file_code:
+                                    self.logger.info(
+                                        f"   [AUTO-HEAL] Injected missing namespace using(s) for: "
+                                        f"{', '.join(failure_cls['missing_symbols'])}"
+                                    )
+                                    candidate_file_code = healed
+                                    test_file_path.write_text(candidate_file_code, encoding="utf-8")
+                                    eval_result = self.critic.run_tests_and_evaluate(
+                                        target_file_name,
+                                        target_full_path=target_full_path,
+                                    )
+
+                        # Never leave an uncompilable candidate on disk for concurrent workers
+                        if eval_result.get("status") == "COMPILE_ERROR":
+                            test_file_path.write_text(pre_method_snapshot, encoding="utf-8")
+                except Exception as eval_exc:
+                    self.logger.warning(f"   [CRITIC ERROR] Evaluation failed for `{entry_chunk.name}`: {eval_exc}")
+                    with _get_project_lock(self.test_csproj):
                         test_file_path.write_text(pre_method_snapshot, encoding="utf-8")
+                    synth_eval_err = {
+                        "status": "TEST_FAILURE",
+                        "passed": False,
+                        "coverage_pct": 0.0,
+                        "total_lines": 0,
+                        "covered_lines": 0,
+                        "uncovered_lines": [],
+                        "target_met": False,
+                        "test_counts": {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "duration_s": 0.0},
+                        "compile_errors": [],
+                        "test_failures": [f"Test splice/evaluation error: {eval_exc}"],
+                        "feedback_message": f"Evaluation error: {eval_exc}",
+                        "raw_output": str(eval_exc),
+                    }
+                    method_memory.record_iteration(attempt, current_region_code, synth_eval_err)
+                    critic_feedback = synth_eval_err
+                    continue
 
                 log_critic_evaluation(target_file_name, total_llm_iterations, eval_result, self.target_coverage_pct)
                 new_region_code = get_region_block(candidate_file_code, entry_chunk.region_key)
                 method_memory.record_iteration(attempt, new_region_code or ai_code, eval_result)
+
+                if eval_result.get("infra_error"):
+                    self.logger.error(
+                        f"   [INFRA ERROR] Stopping `{entry_chunk.name}` retries due to NuGet/SDK environment error. "
+                        "Check NUGET_SOURCE_URL / Artifactory connectivity."
+                    )
+                    critic_feedback = dict(eval_result)
+                    infra_error_abort = True
+                    break
 
                 file_cov = float(eval_result.get("coverage_pct", 0.0))
                 status = eval_result.get("status", "UNKNOWN")
@@ -525,14 +558,23 @@ class TestGenLoop:
                     # Attempt targeted test-method salvage (remove only failing [Fact]/[Theory] tests in this region)
                     last_eval = critic_feedback or {}
                     fail_names = CriticAgent.classify_failure(last_eval).get("failed_test_names", [])
-                    salvaged = salvage_region_without_failing_tests(
-                        best_method_compiling_file,
-                        entry_chunk.region_key,
-                        fail_names,
-                    )
+                    try:
+                        salvaged = salvage_region_without_failing_tests(
+                            best_method_compiling_file,
+                            entry_chunk.region_key,
+                            fail_names,
+                        )
+                    except Exception as salv_exc:
+                        self.logger.warning(f"   [SALVAGE ERROR] Could not parse/salvage `{entry_chunk.name}`: {salv_exc}")
+                        salvaged = None
                     if salvaged:
-                        test_file_path.write_text(salvaged, encoding="utf-8")
-                        salv_eval = self.critic.run_tests_and_evaluate(target_file_name, target_full_path=target_full_path)
+                        try:
+                            with _get_project_lock(self.test_csproj):
+                                test_file_path.write_text(salvaged, encoding="utf-8")
+                            salv_eval = self.critic.run_tests_and_evaluate(target_file_name, target_full_path=target_full_path)
+                        except Exception as salv_eval_exc:
+                            self.logger.warning(f"   [SALVAGE EVAL ERROR] `{entry_chunk.name}` salvage failed: {salv_eval_exc}")
+                            salv_eval = {"passed": False}
                         if salv_eval.get("passed"):
                             current_best_file_code = salvaged
                             current_best_cov = float(salv_eval.get("coverage_pct", 0.0))
@@ -556,7 +598,7 @@ class TestGenLoop:
                     self.logger.warning(f"   [ROLLBACK METHOD] `{entry_chunk.name}` failed to compile; rolled back to safe baseline.")
 
             method_memory.clear()
-            if rate_limit_error:
+            if rate_limit_error or infra_error_abort:
                 break
 
         # Final File Verification & Bounded Whole-File Resolve Pass

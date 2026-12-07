@@ -74,6 +74,13 @@ try:
             print(f"    [READY] Supported (.NET 8 / .NET 10+): {', '.join(v for _, _, v in supported_sdks)}")
         else:
             print("    [WARN] No .NET 8 or .NET 10+ SDK detected. Only .NET 8 and .NET 10+ are supported.")
+        from testgen.dotnet import get_nuget_source_name, get_nuget_source_url
+
+        nuget_url = get_nuget_source_url()
+        if nuget_url:
+            print(f"    [READY] NuGet source ({get_nuget_source_name()}): {nuget_url}")
+        else:
+            print("    [INFO] NUGET_SOURCE_URL not set; using system NuGet.config.")
     else:
         print("    [FAIL] .NET SDK ('dotnet') not found.")
         print("    [INFO] Install .NET 8 or .NET 10+ SDK: https://dotnet.microsoft.com/download")

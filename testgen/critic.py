@@ -16,9 +16,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from testgen.dotnet import get_dotnet_cmd
+from testgen.dotnet import ensure_test_nuget_config, get_dotnet_cmd, get_nuget_source_url, run_subprocess_safe
 from testgen.logger import get_logger
-from testgen.model_client import parse_float_env
+from testgen.model_client import parse_bool_env, parse_float_env, parse_int_env
+from testgen.scaffold import repair_nuget_nu1102
 
 _PROJECT_LOCKS: Dict[str, threading.Lock] = {}
 _PROJECT_LOCKS_GUARD = threading.Lock()
@@ -69,7 +70,17 @@ class CriticAgent:
         results_dir.mkdir(parents=True, exist_ok=True)
 
         dotnet_cmd = get_dotnet_cmd()
+        nuget_cfg = ensure_test_nuget_config(self.test_csproj.parent) if self.test_csproj.parent.exists() else None
+        nuget_url = get_nuget_source_url(search_from=self.test_csproj.parent)
+        restore_props: List[str] = []
+        if nuget_url and ";" not in nuget_url and parse_bool_env("NUGET_ONLY_CUSTOM_SOURCE", True):
+            restore_props.append(f"-p:RestoreSources={nuget_url}")
+        if nuget_cfg is not None:
+            restore_props.append(f"-p:RestoreConfigFile={nuget_cfg}")
+
         timeout_sec = max(_get_test_timeout(), _get_build_timeout()) if results_dir is None else _get_test_timeout()
+        per_test_hang_sec = max(15, min(int(timeout_sec), parse_int_env(["DOTNET_BLAME_HANG_TIMEOUT"], 90)))
+        blame_args = ["--blame-hang-dump-type", "none", "--blame-hang-timeout", f"{per_test_hang_sec}s"]
         filter_expr = f"FullyQualifiedName~.{stem}Test|FullyQualifiedName={stem}Test"
         cmd = [
             dotnet_cmd,
@@ -84,28 +95,38 @@ class CriticAgent:
             str(results_dir),
             "-v",
             "normal",
+            *blame_args,
+            *restore_props,
         ]
 
         lock = _get_project_lock(self.test_csproj)
         try:
             with lock:
+                self.logger.info(
+                    f"Critic: Running `dotnet test` for {target_file_name} "
+                    f"(timeout={timeout_sec:.0f}s, per-test hang limit={per_test_hang_sec}s)..."
+                )
+                executed_cmd = " ".join(cmd)
                 try:
-                    proc = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="ignore",
-                        timeout=timeout_sec,
-                    )
+                    proc = run_subprocess_safe(cmd, timeout=timeout_sec)
                 except subprocess.TimeoutExpired:
-                    return self._timeout_result(target_file_name, executed_cmd=" ".join(cmd), timeout_sec=timeout_sec)
+                    return self._timeout_result(target_file_name, executed_cmd=executed_cmd, timeout_sec=timeout_sec)
 
                 stdout = proc.stdout
                 stderr = proc.stderr
-                executed_cmd = " ".join(cmd)
-
                 combined_pre = f"{stdout}\n{stderr}"
+
+                if proc.returncode != 0 and "NU1102" in combined_pre and self.test_csproj.exists():
+                    if repair_nuget_nu1102(self.test_csproj, combined_pre):
+                        self.logger.warning("Critic: NuGet NU1102 auto-healed in test .csproj; retrying `dotnet test`...")
+                        try:
+                            proc = run_subprocess_safe(cmd, timeout=timeout_sec)
+                            stdout = proc.stdout
+                            stderr = proc.stderr
+                            combined_pre = f"{stdout}\n{stderr}"
+                        except subprocess.TimeoutExpired:
+                            return self._timeout_result(target_file_name, executed_cmd=executed_cmd, timeout_sec=timeout_sec)
+
                 if proc.returncode != 0 and ("NU1301" in combined_pre or "Unable to load the service index" in combined_pre):
                     assets_file = self.test_csproj.parent / "obj" / "project.assets.json"
                     if assets_file.exists():
@@ -113,14 +134,7 @@ class CriticAgent:
                         cmd_no_restore = list(cmd) + ["--no-restore"]
                         executed_cmd = " ".join(cmd_no_restore)
                         try:
-                            proc = subprocess.run(
-                                cmd_no_restore,
-                                capture_output=True,
-                                text=True,
-                                encoding="utf-8",
-                                errors="ignore",
-                                timeout=timeout_sec,
-                            )
+                            proc = run_subprocess_safe(cmd_no_restore, timeout=timeout_sec)
                             stdout = proc.stdout
                             stderr = proc.stderr
                         except subprocess.TimeoutExpired:
@@ -143,17 +157,12 @@ class CriticAgent:
                         str(results_dir),
                         "-v",
                         "normal",
+                        *blame_args,
+                        *restore_props,
                     ]
                     executed_cmd = " ".join(cmd_unfiltered)
                     try:
-                        proc = subprocess.run(
-                            cmd_unfiltered,
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="ignore",
-                            timeout=timeout_sec,
-                        )
+                        proc = run_subprocess_safe(cmd_unfiltered, timeout=timeout_sec)
                     except subprocess.TimeoutExpired:
                         return self._timeout_result(target_file_name, executed_cmd=executed_cmd, timeout_sec=timeout_sec)
                     stdout = proc.stdout
@@ -165,7 +174,11 @@ class CriticAgent:
             # 1. Compilation / Build Errors
             compile_errors = self._parse_compile_errors(combined_output)
             if compile_errors:
-                is_infra_err = any("NU1301" in err or "Unable to load the service index" in err for err in compile_errors)
+                is_infra_err = any(
+                    marker in err
+                    for err in compile_errors
+                    for marker in ("NU1301", "NU1102", "Unable to load the service index", "Unable to find package")
+                )
                 self.logger.warning(f"Critic: Compilation failed with {len(compile_errors)} error(s)")
                 feedback = "Compilation failed with the following C# compiler errors:\n"
                 feedback += "\n".join(f"- {err}" for err in compile_errors[:15])
@@ -324,6 +337,23 @@ class CriticAgent:
                 "feedback_message": f"SUCCESS! All tests passed with {coverage_pct:.1f}% code coverage.",
                 "raw_output": combined_output,
                 "command": executed_cmd,
+                "test_project": str(self.test_csproj),
+            }
+        except Exception as exc:
+            self.logger.error(f"Critic: Unexpected evaluation exception for {target_file_name}: {exc}")
+            return {
+                "status": "TEST_FAILURE",
+                "passed": False,
+                "coverage_pct": 0.0,
+                "total_lines": 0,
+                "covered_lines": 0,
+                "uncovered_lines": [],
+                "target_met": False,
+                "test_counts": {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "duration_s": 0.0},
+                "test_failures": [f"Unexpected Critic exception: {exc}"],
+                "feedback_message": f"Critic encountered an unexpected error: {exc}",
+                "raw_output": str(exc),
+                "command": str(self.test_csproj),
                 "test_project": str(self.test_csproj),
             }
         finally:

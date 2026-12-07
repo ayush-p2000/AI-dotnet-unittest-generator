@@ -9,6 +9,8 @@ critic parsing, author extraction, custom model blank stub, and Web UI server en
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,7 +40,13 @@ from testgen.csharp_lexer import (
     find_statement_end,
     mask_comments_and_strings,
 )
-from testgen.dotnet import is_supported_tfm, parse_tfm_major, select_supported_tfm
+from testgen.dotnet import (
+    ensure_test_nuget_config,
+    is_supported_tfm,
+    parse_tfm_major,
+    run_subprocess_safe,
+    select_supported_tfm,
+)
 from testgen.memory import FileIterationMemory
 from testgen.model_client import (
     CustomModelClient,
@@ -47,7 +55,13 @@ from testgen.model_client import (
     ModelResponse,
     get_token_budget,
 )
-from testgen.scaffold import add_package_if_missing, detect_target_framework, get_efcore_version
+from testgen.scaffold import (
+    _sync_template_packages_to_available_versions,
+    add_package_if_missing,
+    detect_target_framework,
+    get_efcore_version,
+    repair_nuget_nu1102,
+)
 from testgen.scanner import (
     build_symbol_table,
     extract_file_info,
@@ -99,6 +113,99 @@ class TestDotnetCompatibility(unittest.TestCase):
             with patch("testgen.scaffold.run") as mock_run:
                 add_package_if_missing(csproj, "Moq")
                 mock_run.assert_not_called()
+
+    def test_artifactory_nuget_config_source_args_and_nu1102_heal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir = Path(tmp)
+            csproj = tests_dir / "RIM.BOS.BL.Tests.csproj"
+            csproj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk">\n'
+                '  <ItemGroup>\n'
+                '    <PackageReference Include="xunit" Version="2.5.3" />\n'
+                '    <PackageReference Include="xunit.runner.visualstudio" Version="2.5.3" />\n'
+                '  </ItemGroup>\n'
+                '</Project>\n',
+                encoding="utf-8",
+            )
+
+            art_url = "https://artifactory.example.local/artifactory/api/nuget/v3/nuget-virtual/index.json"
+            with patch.dict(
+                os.environ,
+                {
+                    "NUGET_SOURCE_URL": art_url,
+                    "NUGET_SOURCE_NAME": "Artifactory",
+                    "NUGET_ONLY_CUSTOM_SOURCE": "true",
+                    "NUGET_MOQ_VERSION": "4.20.72",
+                },
+                clear=False,
+            ):
+                cfg = ensure_test_nuget_config(tests_dir)
+                self.assertIsNotNone(cfg)
+                cfg_text = cfg.read_text(encoding="utf-8")
+                self.assertIn("<clear />", cfg_text)
+                self.assertIn(f'key="Artifactory" value="{art_url}" protocolVersion="3"', cfg_text)
+                self.assertIn("<disabledPackageSources>", cfg_text)
+                self.assertIn('<add key="nuget.org" value="true" />', cfg_text)
+
+                with patch("testgen.scaffold.run") as mock_run:
+                    add_package_if_missing(csproj, "Moq")
+                    mock_run.assert_called_once()
+                    cmd = mock_run.call_args[0][0]
+                    self.assertIn("--source", cmd)
+                    self.assertIn(art_url, cmd)
+                    self.assertIn("--version", cmd)
+                    self.assertIn("4.20.72", cmd)
+
+                with patch("testgen.scaffold.run") as mock_sync_run:
+                    _sync_template_packages_to_available_versions(csproj)
+                    # Should resolve latest available xunit & runner from Artifactory without --version
+                    added_pkgs = [call[0][0][4] for call in mock_sync_run.call_args_list]
+                    self.assertEqual(added_pkgs, ["xunit", "xunit.runner.visualstudio"])
+                    for call in mock_sync_run.call_args_list:
+                        cmd = call[0][0]
+                        self.assertIn("--source", cmd)
+                        self.assertNotIn("--version", cmd)
+
+                # Restore original csproj before checking NuGet.config preservation and NU1102 heal
+                csproj.write_text(
+                    '<Project Sdk="Microsoft.NET.Sdk">\n'
+                    '  <ItemGroup>\n'
+                    '    <PackageReference Include="xunit" Version="2.5.3" />\n'
+                    '    <PackageReference Include="xunit.runner.visualstudio" Version="2.5.3" />\n'
+                    '  </ItemGroup>\n'
+                    '</Project>\n',
+                    encoding="utf-8",
+                )
+
+                # Preserves unmanaged user NuGet.config
+                custom_cfg = tests_dir / "NuGet.config"
+                custom_cfg.write_text("<configuration><custom /></configuration>", encoding="utf-8")
+                ensure_test_nuget_config(tests_dir)
+                self.assertIn("<custom />", custom_cfg.read_text(encoding="utf-8"))
+
+            nu1102_err = (
+                "RIM.BOS.BL.Tests.csproj : error NU1102: Unable to find package xunit.extensibility.core with version (= 2.8.1)\n"
+                "  - Found 2 version(s) in Artifactory [ Nearest version: 2.9.2 ]\n"
+                "RIM.BOS.BL.Tests.csproj : error NU1102: Unable to find package xunit.extensibility.execution with version (= 2.8.1)\n"
+                "  - Found 2 version(s) in Artifactory [ Nearest version: 2.9.2 ]\n"
+            )
+            self.assertTrue(repair_nuget_nu1102(csproj, nu1102_err))
+            updated = csproj.read_text(encoding="utf-8")
+            self.assertIn('Include="xunit" Version="2.9.2"', updated)
+
+    def test_run_subprocess_safe_captures_output_and_kills_on_timeout(self):
+        ok_res = run_subprocess_safe(
+            [sys.executable, "-c", "print('hello-safe')"],
+            timeout=5.0,
+        )
+        self.assertEqual(ok_res.returncode, 0)
+        self.assertIn("hello-safe", ok_res.stdout)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run_subprocess_safe(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                timeout=0.3,
+            )
 
 
 class TestCSharpLexer(unittest.TestCase):
@@ -872,6 +979,79 @@ class TestMethodByMethodArchitecture(unittest.TestCase):
             self.assertIn("#region DoubleIt Tests", final_text)
             self.assertIn("#region Square Tests", final_text)
             self.assertIn("using DemoApp.Models;", final_text)
+
+    def test_agent_loop_recovers_from_critic_exception_and_stops_on_infra_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "DemoApp"
+            test_dir = root / "tests" / "DemoApp.Tests"
+            app_dir.mkdir(parents=True)
+            test_dir.mkdir(parents=True)
+
+            (app_dir / "DemoApp.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            test_csproj = test_dir / "DemoApp.Tests.csproj"
+            test_csproj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            (app_dir / "Helper.cs").write_text(
+                "namespace DemoApp;\npublic class Helper { public int Ping() => 1; }\n",
+                encoding="utf-8",
+            )
+
+            manifest = scan_project_regex(str(root))
+            builder = ContextBuilder(manifest)
+            mock_author = AuthorAgent(
+                model_client=CustomModelClient(
+                    model_name="Qwen3.5-122B-A10B",
+                    base_url="https://mock.local/v1/chat/completions",
+                    api_key="tok",
+                )
+            )
+            loop = TestGenLoop(
+                context_builder=builder,
+                test_csproj=test_csproj,
+                target_coverage_pct=90.0,
+                max_retries=3,
+                author_agent=mock_author,
+            )
+
+            calls = {"critic": 0}
+
+            def fake_critic(*args, **kwargs):
+                calls["critic"] += 1
+                if calls["critic"] == 1:
+                    raise OSError("Simulated MSBuild lock / OS exception")
+                return {
+                    "status": "COMPILE_ERROR",
+                    "passed": False,
+                    "infra_error": True,
+                    "coverage_pct": 0.0,
+                    "total_lines": 0,
+                    "covered_lines": 0,
+                    "uncovered_lines": [],
+                    "target_met": False,
+                    "test_counts": {"total": 0, "passed": 0, "failed": 0, "skipped": 0, "duration_s": 0.0},
+                    "compile_errors": ["error NU1102: Unable to find package xunit.extensibility.core"],
+                    "feedback_message": "NU1102",
+                    "raw_output": "NU1102",
+                }
+
+            with patch.dict(os.environ, {"METHOD_BATCH_ENABLED": "true", "METHOD_BATCH_MIN_METHODS": "1", "METHOD_BATCH_MAX_RETRIES": "3"}):
+                with patch.object(
+                    mock_author,
+                    "generate_method_tests",
+                    return_value="[Fact]\npublic void Ping_Works() {}\n",
+                ):
+                    with patch.object(loop.critic, "run_tests_and_evaluate", side_effect=fake_critic):
+                        res = loop.process_file("Helper.cs")
+
+            # Attempt 1 caught OSError gracefully; Attempt 2 stopped early on infra_error without retrying a 3rd time
+            self.assertEqual(calls["critic"], 2)
+            self.assertEqual(res["status"], "ERROR")
 
     def test_qwen_reasoning_retry_and_chat_template_fallback(self):
         with patch.dict(os.environ, {"MODEL_PROVIDER": "custom", "CUSTOM_MODEL_THINKING_CONTROL": "auto", "CUSTOM_MODEL_RETRY_FINAL_CONTENT": "true"}, clear=False):

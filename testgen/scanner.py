@@ -20,7 +20,7 @@ from testgen.csharp_lexer import (
     find_statement_end,
     mask_comments_and_strings,
 )
-from testgen.dotnet import find_dotnet, is_supported_tfm, select_supported_tfm
+from testgen.dotnet import find_dotnet, get_nuget_source_cli_args, is_supported_tfm, select_supported_tfm
 from testgen.logger import get_logger
 
 EXCLUDE_DIRS = {
@@ -965,8 +965,9 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
 
     if not dll_path or not dll_path.exists():
         logger.info(f"Roslyn binary not found. Building: dotnet build {csproj_path} -c Release")
+        build_cmd = [dotnet_bin, "build", str(csproj_path), "-c", "Release"] + get_nuget_source_cli_args()
         build_res = subprocess.run(
-            [dotnet_bin, "build", str(csproj_path), "-c", "Release"],
+            build_cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",

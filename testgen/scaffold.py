@@ -14,11 +14,16 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 from testgen.dotnet import (
+    ensure_test_nuget_config,
     get_base_tfm,
     get_dotnet_cmd,
+    get_nuget_package_version_override,
+    get_nuget_source_cli_args,
+    get_nuget_source_url,
     get_supported_installed_sdks,
     is_supported_tfm,
     parse_tfm_major,
+    run_subprocess_safe,
     select_supported_tfm,
 )
 from testgen.logger import get_logger
@@ -35,15 +40,19 @@ def run(cmd: List[str], cwd: Optional[Path] = None, timeout: Optional[float] = N
         cmd[0] = get_dotnet_cmd()
     effective_timeout = timeout if timeout is not None else parse_float_env(["DOTNET_COMMAND_TIMEOUT"], 300.0)
     logger.info(f"$ {' '.join(cmd)}")
-    result = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="ignore",
-        timeout=effective_timeout,
-    )
+    try:
+        result = run_subprocess_safe(
+            cmd,
+            cwd=cwd,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        partial_out = (str(exc.stderr or "") + "\n" + str(exc.stdout or "")).strip()
+        if partial_out:
+            logger.error(partial_out[:1500])
+        raise RuntimeError(
+            f"Command timed out after {effective_timeout:.0f}s: {' '.join(cmd)}"
+        ) from exc
     if result.stdout.strip():
         logger.info(result.stdout.strip())
     if result.returncode != 0:
@@ -51,9 +60,9 @@ def run(cmd: List[str], cwd: Optional[Path] = None, timeout: Optional[float] = N
         logger.error(err_out)
         err_lines = [
             line.strip() for line in err_out.splitlines()
-            if any(k in line for k in [": error ", "Error(s)", "Build FAILED", "error MSB", "error CS", "error CA"])
+            if any(k in line for k in [": error ", "Error(s)", "Build FAILED", "error MSB", "error CS", "error CA", "Nearest version:"])
         ]
-        summary = "\n".join(err_lines[:5]) if err_lines else err_out[:300]
+        summary = "\n".join(err_lines[:15]) if err_lines else err_out[:500]
         raise RuntimeError(f"Command failed with exit code {result.returncode}: {' '.join(cmd)}\n{summary}")
     return result
 
@@ -232,24 +241,196 @@ def ensure_main_project_excludes_tests(main_csproj: Path) -> bool:
     return False
 
 
+_NU1102_NEAREST_RE = re.compile(
+    r"error\s+NU1102:\s*Unable\s+to\s+find\s+package\s+([^\s]+)\s+with\s+version\s*\([^)]*\)"
+    r"(?:(?!error\s+NU\d+)[\s\S])*?Nearest\s+version:\s*([^\s\]\r\n]+)",
+    re.IGNORECASE,
+)
+
+
+def _update_csproj_package_version(test_csproj: Path, package_name: str, version: str) -> bool:
+    """Updates `<PackageReference Include="..." Version="..." />` if present, returning True if modified."""
+    raw_bytes = test_csproj.read_bytes()
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+    text = raw_bytes.decode(encoding, errors="ignore")
+
+    pat_attr = re.compile(
+        rf'(<PackageReference\s+[^>]*Include="{re.escape(package_name)}"[^>]*\bVersion=")([^"]+)(")',
+        re.IGNORECASE,
+    )
+    new_text, count = pat_attr.subn(rf"\g<1>{version}\g<3>", text)
+    if count > 0 and new_text != text:
+        test_csproj.write_text(new_text, encoding=encoding)
+        return True
+    return False
+
+
+def _apply_env_package_versions(test_csproj: Path) -> None:
+    """Applies optional `.env` package version pins to `test_csproj`."""
+    logger = get_logger()
+    for pkg in ("xunit", "xunit.runner.visualstudio", "Microsoft.NET.Test.Sdk", "coverlet.collector"):
+        ver = get_nuget_package_version_override(pkg)
+        if ver and _update_csproj_package_version(test_csproj, pkg, ver):
+            logger.info(f"Pinned {pkg} to version {ver} from .env in {test_csproj.name}")
+
+
+def _remove_csproj_package_reference(test_csproj: Path, package_name: str) -> bool:
+    """Removes `<PackageReference Include="package_name" ... />` from `test_csproj` if present."""
+    raw_bytes = test_csproj.read_bytes()
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+    text = raw_bytes.decode(encoding, errors="ignore")
+
+    pat = re.compile(
+        rf'^[ \t]*<PackageReference\s+[^>]*Include="{re.escape(package_name)}"[^>]*/>\s*\r?\n?',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    new_text, count = pat.subn("", text)
+    if count > 0 and new_text != text:
+        test_csproj.write_text(new_text, encoding=encoding)
+        return True
+    return False
+
+
+def _sync_template_packages_to_available_versions(test_csproj: Path) -> None:
+    """
+    Replaces stale SDK template versions (e.g. `xunit 2.5.3` / `Microsoft.NET.Test.Sdk 17.8.0`
+    from `dotnet new xunit`) with whichever compatible versions are available on the configured
+    Artifactory / NuGet source (`NUGET_USE_AVAILABLE_VERSIONS=true` when custom source is active).
+    Any package with an explicit `.env` pin (`NUGET_*_VERSION`) keeps its pinned version.
+    """
+    logger = get_logger()
+    source_args = get_nuget_source_cli_args(search_from=test_csproj.parent)
+    if not source_args:
+        return
+
+    template_pkgs = ("Microsoft.NET.Test.Sdk", "xunit", "xunit.runner.visualstudio", "coverlet.collector")
+    raw_bytes = test_csproj.read_bytes()
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    orig_encoding = "utf-8-sig" if has_bom else "utf-8"
+    orig_text = raw_bytes.decode(orig_encoding, errors="ignore")
+
+    to_refresh = [
+        pkg for pkg in template_pkgs
+        if not get_nuget_package_version_override(pkg) and f'include="{pkg.lower()}"' in orig_text.lower()
+    ]
+    if not to_refresh:
+        return
+
+    restore_timeout = parse_float_env(["DOTNET_RESTORE_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
+    # Strip stale template versions first so a sibling broken version cannot block `dotnet add`.
+    for pkg in to_refresh:
+        _remove_csproj_package_reference(test_csproj, pkg)
+
+    for pkg in to_refresh:
+        try:
+            run(["dotnet", "add", str(test_csproj), "package", pkg] + source_args, timeout=restore_timeout)
+        except RuntimeError as e:
+            logger.warning(f"Could not resolve latest available `{pkg}` from feed ({e}); restoring original reference.")
+            test_csproj.write_text(orig_text, encoding=orig_encoding)
+            return
+    logger.info(f"Synced template test packages in {test_csproj.name} to latest available feed versions.")
+
+
+def repair_nuget_nu1102(test_csproj: Path, error_output: str) -> bool:
+    """
+    Self-heals NuGet `error NU1102` when a feed/Artifactory lacks an exact pinned version
+    (for instance, `dotnet new xunit` defaulting to `xunit 2.5.3` -> `2.8.1` when Artifactory
+    only mirrors `xunit 2.9.2`) by aligning the package reference with the feed's nearest version.
+    """
+    logger = get_logger()
+    matches = _NU1102_NEAREST_RE.findall(error_output or "")
+    if not matches:
+        return False
+
+    modified = False
+    aligned_xunit = False
+    for missing_pkg, nearest_ver in matches:
+        pkg_clean = missing_pkg.strip()
+        ver_clean = nearest_ver.strip().rstrip(",;)")
+        if not pkg_clean or not ver_clean:
+            continue
+
+        if _update_csproj_package_version(test_csproj, pkg_clean, ver_clean):
+            logger.warning(f"NuGet NU1102 auto-heal: updated `{pkg_clean}` -> `{ver_clean}` in {test_csproj.name}")
+            modified = True
+            continue
+
+        pkg_lower = pkg_clean.lower()
+        if pkg_lower.startswith("xunit.") and not pkg_lower.startswith("xunit.runner"):
+            if _update_csproj_package_version(test_csproj, "xunit", ver_clean):
+                logger.warning(
+                    f"NuGet NU1102 auto-heal: aligned `xunit` -> `{ver_clean}` "
+                    f"(required by missing `{pkg_clean}`)"
+                )
+                modified = True
+                aligned_xunit = True
+                continue
+            if aligned_xunit:
+                continue
+
+        # Direct fallback pin so NuGet can satisfy the transitive dependency from the feed
+        raw_bytes = test_csproj.read_bytes()
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        encoding = "utf-8-sig" if has_bom else "utf-8"
+        text = raw_bytes.decode(encoding, errors="ignore")
+        if f'include="{pkg_lower}"' not in text.lower() and "</Project>" in text:
+            pkg_xml = f'\n  <ItemGroup>\n    <PackageReference Include="{pkg_clean}" Version="{ver_clean}" />\n  </ItemGroup>\n'
+            test_csproj.write_text(text.replace("</Project>", f"{pkg_xml}</Project>"), encoding=encoding)
+            logger.warning(f"NuGet NU1102 auto-heal: added `{pkg_clean}` version `{ver_clean}` in {test_csproj.name}")
+            modified = True
+
+    return modified
+
+
 def add_package_if_missing(test_csproj: Path, package_name: str, version: Optional[str] = None) -> None:
     logger = get_logger()
+    ensure_test_nuget_config(test_csproj.parent)
+
     text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
     if f'include="{package_name.lower()}"' in text.lower():
         logger.info(f"Package {package_name} already referenced in {test_csproj.name}")
         return
 
+    effective_version = version or get_nuget_package_version_override(package_name)
+    source_args = get_nuget_source_cli_args(search_from=test_csproj.parent)
     restore_timeout = parse_float_env(["DOTNET_RESTORE_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
     cmd = ["dotnet", "add", str(test_csproj), "package", package_name]
-    if version:
-        cmd.extend(["--version", version])
+    if effective_version:
+        cmd.extend(["--version", effective_version])
+    cmd.extend(source_args)
     try:
         run(cmd, timeout=restore_timeout)
     except RuntimeError as e:
         logger.warning(f"Warning: Failed to add package {package_name}: {e}")
+        healed = False
+        if "NU1102" in str(e):
+            if effective_version:
+                # Feed lacked that specific version (e.g. `8.*`): fall back to whichever version is available
+                try:
+                    run(["dotnet", "add", str(test_csproj), "package", package_name] + source_args, timeout=restore_timeout)
+                    healed = True
+                except RuntimeError:
+                    pass
+            if not healed:
+                m = _NU1102_NEAREST_RE.search(str(e))
+                if m and m.group(1).strip().lower() == package_name.lower():
+                    nearest_ver = m.group(2).strip().rstrip(",;)")
+                    try:
+                        cmd_nearest = ["dotnet", "add", str(test_csproj), "package", package_name, "--version", nearest_ver] + source_args
+                        run(cmd_nearest, timeout=restore_timeout)
+                        healed = True
+                    except RuntimeError:
+                        pass
+        if healed:
+            return
         # Offline/restricted Artifactory fallback: try `--no-restore` if package isn't already listed
         try:
-            cmd_offline = list(cmd) + ["--no-restore"]
+            cmd_offline = ["dotnet", "add", str(test_csproj), "package", package_name]
+            if effective_version:
+                cmd_offline.extend(["--version", effective_version])
+            cmd_offline.append("--no-restore")
             run(cmd_offline, timeout=restore_timeout)
             logger.info(f"Added {package_name} with --no-restore fallback; restore will resolve from local cache/NuGet.config.")
         except RuntimeError:
@@ -505,6 +686,14 @@ def scaffold_test_project(
         if default_test_file.exists():
             default_test_file.unlink()
 
+    nuget_cfg = ensure_test_nuget_config(tests_dir)
+    nuget_url = get_nuget_source_url(search_from=tests_dir)
+    if nuget_cfg:
+        logger.info(f"Configured isolated NuGet source ({nuget_url or 'NuGet.config'}) at {nuget_cfg}")
+
+    _apply_env_package_versions(test_csproj)
+    _sync_template_packages_to_available_versions(test_csproj)
+
     ensure_test_project_isolation(test_csproj, tests_dir)
     ensure_aspnetcore_reference_if_needed(main_csproj, test_csproj)
     ensure_electronnet_metadata_if_needed(main_csproj, test_csproj)
@@ -544,21 +733,37 @@ def scaffold_test_project(
 
         restore_timeout = parse_float_env(["DOTNET_RESTORE_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
         build_timeout = parse_float_env(["DOTNET_BUILD_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
+        source_args = get_nuget_source_cli_args(search_from=tests_dir)
 
         logger.info("\n--- Restoring & verifying test project build ---")
-        try:
-            run(["dotnet", "restore", str(test_csproj)], timeout=restore_timeout)
-        except RuntimeError as rest_err:
-            logger.warning(f"Restore warning (attempting build with existing cache): {rest_err}")
+        restore_cmd = ["dotnet", "restore", str(test_csproj)] + source_args
+        for repair_pass in range(3):
+            try:
+                run(restore_cmd, timeout=restore_timeout)
+                break
+            except RuntimeError as rest_err:
+                if repair_pass < 2 and repair_nuget_nu1102(test_csproj, str(rest_err)):
+                    logger.info("Retrying `dotnet restore` after NuGet NU1102 version alignment...")
+                    continue
+                logger.warning(f"Restore warning (attempting build with existing cache): {rest_err}")
+                break
 
         try:
             run(["dotnet", "build", str(test_csproj), "--no-restore"], timeout=build_timeout)
             logger.info("Test project built successfully!\n")
         except RuntimeError:
             try:
-                run(["dotnet", "build", str(test_csproj)], timeout=build_timeout)
+                run(["dotnet", "build", str(test_csproj)] + source_args, timeout=build_timeout)
                 logger.info("Test project built successfully!\n")
             except RuntimeError as e:
+                if repair_nuget_nu1102(test_csproj, str(e)):
+                    try:
+                        run(restore_cmd, timeout=restore_timeout)
+                        run(["dotnet", "build", str(test_csproj), "--no-restore"], timeout=build_timeout)
+                        logger.info("Test project built successfully after NuGet NU1102 alignment!\n")
+                        return test_csproj
+                    except RuntimeError as e2:
+                        e = e2
                 existing_tests = [f for f in tests_dir.glob("**/*.cs") if f.name != "UnitTest1.cs"]
                 if existing_tests:
                     logger.warning(f"Build verification warning on existing test files: {e}")
