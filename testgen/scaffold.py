@@ -6,6 +6,7 @@ Creates isolated xUnit test projects matching the target project's TFM
 InternalsVisibleTo, and analyzer isolation.
 """
 
+import os
 import re
 import shutil
 import subprocess
@@ -29,7 +30,7 @@ from testgen.dotnet import (
 )
 from testgen.logger import get_logger
 from testgen.model_client import parse_float_env
-from testgen.scanner import find_csproj_files, is_test_project
+from testgen.scanner import find_csproj_files
 
 TFM_RE = re.compile(r"<TargetFramework>\s*([^<\s]+)\s*</TargetFramework>", re.IGNORECASE)
 TFMS_RE = re.compile(r"<TargetFrameworks>\s*([^<\s]+)\s*</TargetFrameworks>", re.IGNORECASE)
@@ -578,6 +579,332 @@ def _collect_transitive_csproj_paths(main_csproj: Path) -> List[Path]:
     return ordered
 
 
+_TEST_PROJECT_NAME_RE = re.compile(
+    r"(?:^|[._-])(?:tests?|unittests?|integrationtests?|e2etests?)$",
+    re.IGNORECASE,
+)
+_PROJECT_REF_XML_RE = re.compile(
+    r'<ProjectReference\s+[^>]*\bInclude="([^"]+)"',
+    re.IGNORECASE,
+)
+
+
+def _looks_like_test_project(csproj: Path, main_csproj: Optional[Path] = None) -> bool:
+    """Conservatively detects test projects by name or explicit IsTestProject, never by packages."""
+    try:
+        if main_csproj is not None and csproj.resolve() == main_csproj.resolve():
+            return False
+    except Exception:
+        pass
+    if _TEST_PROJECT_NAME_RE.search(csproj.stem):
+        return True
+    try:
+        text = csproj.read_text(encoding="utf-8-sig", errors="ignore")
+        if re.search(r"<IsTestProject>\s*true\s*</IsTestProject>", text, re.IGNORECASE):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _project_target_frameworks(csproj: Path) -> List[str]:
+    """Reads raw TargetFramework(s) tokens without enforcing the .NET 8/10 support policy."""
+    try:
+        text = csproj.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:
+        return []
+    tokens: List[str] = []
+    for regex in (TFM_RE, TFMS_RE):
+        m = regex.search(text)
+        if not m:
+            continue
+        for tok in m.group(1).split(";"):
+            tok = tok.strip()
+            if tok and "$(" not in tok and tok not in tokens:
+                tokens.append(tok)
+    return tokens
+
+
+def _is_tfm_referenceable(candidate_tfm: str, test_tfm: str) -> bool:
+    """Returns True when a project targeting `candidate_tfm` can be referenced by `test_tfm`."""
+    cand = (candidate_tfm or "").strip().lower()
+    test = (test_tfm or "").strip().lower()
+    if not cand or not test:
+        return True
+    if cand.startswith("netstandard"):
+        return True
+    m_cand = re.match(r"net(\d+)\.(\d+)", cand)
+    m_test = re.match(r"net(\d+)\.(\d+)", test)
+    if not m_cand or not m_test:
+        # net48, net472, etc. cannot be referenced from modern .NET projects.
+        return not re.match(r"net\d+$", cand)
+    cand_major, cand_minor = int(m_cand.group(1)), int(m_cand.group(2))
+    test_major, test_minor = int(m_test.group(1)), int(m_test.group(2))
+    if cand_major < 5 or (cand_major, cand_minor) > (test_major, test_minor):
+        return False
+    platform_markers = ("-windows", "-android", "-ios", "-maccatalyst", "-macos")
+    cand_platform = any(marker in cand for marker in platform_markers)
+    test_platform = any(marker in test for marker in platform_markers)
+    if cand_platform and not test_platform:
+        return False
+    return True
+
+
+def _is_project_reference_compatible(candidate: Path, test_tfm: str) -> bool:
+    tfms = _project_target_frameworks(candidate)
+    return True if not tfms else any(_is_tfm_referenceable(t, test_tfm) for t in tfms)
+
+
+def _parse_solution_project_paths(sln_path: Path) -> List[Path]:
+    """Extracts every .csproj path referenced by a .sln/.slnx file."""
+    try:
+        text = sln_path.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:
+        return []
+
+    results: List[Path] = []
+    seen: Set[Path] = set()
+
+    def add(rel: str) -> None:
+        rel = rel.strip().replace("\\", "/")
+        if not rel.lower().endswith(".csproj"):
+            return
+        p = (sln_path.parent / rel).resolve()
+        if p.is_file() and p not in seen:
+            seen.add(p)
+            results.append(p)
+
+    # Classic .sln: Project("{GUID}") = "Name", "relative\path.csproj", "{GUID}"
+    for m in re.finditer(
+        r'Project\s*\(\s*"[^"]+"\s*\)\s*=\s*"[^"]*"\s*,\s*"([^"]+)"',
+        text,
+        re.IGNORECASE,
+    ):
+        add(m.group(1))
+
+    # .slnx: <Project Path="relative/path.csproj" />
+    for m in re.finditer(r'<Project\s+[^>]*\bPath="([^"]+)"', text, re.IGNORECASE):
+        add(m.group(1))
+
+    return results
+
+
+def _references_project(csproj: Path, target: Path) -> bool:
+    """Returns True when `csproj` already has a ProjectReference to `target`."""
+    try:
+        target_resolved = target.resolve()
+        text = csproj.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:
+        return False
+    for inc in _PROJECT_REF_XML_RE.findall(text):
+        try:
+            if (csproj.parent / inc.replace("\\", "/")).resolve() == target_resolved:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _find_project_workspace(main_csproj: Path) -> Optional[Path]:
+    """
+    Finds the nearest ancestor that looks like a repository/workspace root.
+
+    Used when no .sln/.slnx exists: starts at the project directory and walks up
+    until a directory contains a repo marker (.git, Directory.Build.props,
+    global.json) or at least two sibling project directories.
+    """
+    try:
+        start = main_csproj.parent.resolve()
+    except Exception:
+        return None
+
+    excluded = {"bin", "obj", ".git", ".vs", "node_modules", "packages"}
+    curr = start
+    for _ in range(5):
+        try:
+            has_marker = any(
+                (curr / marker).exists()
+                for marker in (".git", "Directory.Build.props", "Directory.Packages.props", "global.json")
+            )
+            if not has_marker:
+                has_marker = any(curr.glob("*.sln")) or any(curr.glob("*.slnx"))
+            if curr != start and has_marker:
+                return curr
+
+            direct_projects = list(curr.glob("*.csproj"))
+            for child in curr.iterdir():
+                if child.is_dir() and child.name.lower() not in excluded:
+                    direct_projects.extend(child.glob("*.csproj"))
+            if len(direct_projects) >= 2:
+                return curr
+        except Exception:
+            pass
+        if curr == curr.parent:
+            break
+        curr = curr.parent
+    return None
+
+
+def discover_referenceable_projects(
+    root_path: Path,
+    main_csproj: Path,
+    test_csproj: Path,
+    test_tfm: str,
+    additional_projects: Optional[List[Path]] = None,
+) -> List[Path]:
+    """
+    Discovers every source project the test project should reference.
+
+    Sources (merged, in priority order):
+      1. Explicit projects supplied by the scan manifest.
+      2. Every .csproj under the scan root.
+      3. Every .csproj listed in the nearest .sln/.slnx (found from root or main project).
+      4. Every .csproj under the solution directory when it differs from the scan root.
+
+    This makes scaffolding independent of whether the scan was run on the solution
+    directory or on a single project directory. Incompatible TFM projects and test
+    projects are skipped so the resulting build does not break.
+    """
+    logger = get_logger()
+    candidates: List[Path] = []
+    seen: Set[Path] = set()
+    main_resolved = main_csproj.resolve()
+    test_resolved = test_csproj.resolve()
+
+    def add(candidate: Path) -> None:
+        try:
+            resolved = Path(candidate).resolve()
+        except Exception:
+            return
+        if not resolved.is_file() or resolved.suffix.lower() != ".csproj":
+            return
+        if resolved in (main_resolved, test_resolved) or resolved in seen:
+            return
+        seen.add(resolved)
+        candidates.append(resolved)
+
+    for project in additional_projects or []:
+        add(Path(project))
+
+    for project in find_csproj_files(root_path):
+        add(project)
+
+    solution = find_solution_file(root_path, main_csproj) or find_solution_file(main_csproj.parent, main_csproj)
+    if solution:
+        for project in _parse_solution_project_paths(solution):
+            add(project)
+        solution_root = solution.parent.resolve()
+        if solution_root != root_path.resolve():
+            for project in find_csproj_files(solution_root):
+                add(project)
+    else:
+        workspace = _find_project_workspace(main_resolved)
+        if workspace and workspace.resolve() != root_path.resolve():
+            logger.info(f"No solution file found; scanning workspace root '{workspace}' for source projects.")
+            for project in find_csproj_files(workspace):
+                add(project)
+
+    filtered: List[Path] = []
+    skipped_test = 0
+    skipped_cycle = 0
+    skipped_incompatible: List[str] = []
+    for project in candidates:
+        if _looks_like_test_project(project, main_csproj):
+            skipped_test += 1
+            continue
+        if _references_project(project, test_resolved):
+            # Adding it would create a test-project <-> source-project cycle.
+            skipped_cycle += 1
+            continue
+        if not _is_project_reference_compatible(project, test_tfm):
+            skipped_incompatible.append(project.name)
+            continue
+        filtered.append(project)
+
+    if skipped_test:
+        logger.info(f"Reference discovery: skipped {skipped_test} test project(s).")
+    if skipped_cycle:
+        logger.info(f"Reference discovery: skipped {skipped_cycle} project(s) that already reference the test project.")
+    if skipped_incompatible:
+        preview = ", ".join(skipped_incompatible[:8])
+        suffix = ", ..." if len(skipped_incompatible) > 8 else ""
+        logger.warning(f"Reference discovery: skipped incompatible project(s): {preview}{suffix}")
+
+    logger.info(f"Reference discovery: {len(filtered)} source project(s) will be referenced by {test_csproj.name}.")
+    return filtered
+
+
+def add_project_references(test_csproj: Path, projects: List[Path]) -> List[Path]:
+    """
+    Adds all missing `<ProjectReference>` entries in a single csproj write.
+    Returns the list of projects that were newly added.
+    """
+    logger = get_logger()
+    if not projects:
+        return []
+
+    try:
+        text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception as exc:
+        logger.warning(f"Could not read {test_csproj.name} to add project references: {exc}")
+        return []
+
+    try:
+        target_tfm = detect_target_framework(test_csproj)
+    except Exception:
+        target_tfm = ""
+
+    existing: Set[str] = set()
+    for inc in _PROJECT_REF_XML_RE.findall(text):
+        try:
+            resolved = (test_csproj.parent / inc.replace("\\", "/")).resolve()
+            existing.add(os.path.normcase(str(resolved)))
+        except Exception:
+            existing.add(os.path.normcase(inc))
+
+    additions: List[Path] = []
+    for project in projects:
+        try:
+            resolved = Path(project).resolve()
+        except Exception:
+            continue
+        if not resolved.is_file():
+            continue
+        if target_tfm and not _is_project_reference_compatible(resolved, target_tfm):
+            logger.warning(f"Skipping incompatible project reference {resolved.name} for {test_csproj.name} ({target_tfm}).")
+            continue
+        key = os.path.normcase(str(resolved))
+        if key in existing:
+            continue
+        existing.add(key)
+        additions.append(resolved)
+
+    if not additions:
+        return []
+    if "</Project>" not in text:
+        logger.warning(f"Could not add project references: no closing </Project> in {test_csproj.name}.")
+        return []
+
+    lines: List[str] = []
+    for project in additions:
+        try:
+            rel = os.path.relpath(str(project), str(test_csproj.parent))
+        except ValueError:
+            rel = str(project)
+        rel = rel.replace("/", "\\")
+        lines.append(f'    <ProjectReference Include="{rel}" />')
+
+    block = "\n  <ItemGroup>\n" + "\n".join(lines) + "\n  </ItemGroup>\n"
+    new_text = text.replace("</Project>", f"{block}</Project>", 1)
+    write_text_resilient(test_csproj, new_text, encoding="utf-8")
+
+    for project in additions:
+        logger.info(f"Added project reference to {project.name}")
+    logger.info(f"Added {len(additions)} project reference(s) to {test_csproj.name}")
+    return additions
+
+
+
 def get_efcore_version(main_csproj: Path, tfm: str) -> Optional[str]:
     for csproj in _collect_transitive_csproj_paths(main_csproj):
         try:
@@ -710,58 +1037,100 @@ def ensure_referenced_projects_linked(
     main_csproj: Path,
     test_csproj: Path,
     additional_projects: Optional[List[Path]] = None,
-) -> None:
-    """Recursively wires all transitive sibling `<ProjectReference>` dependencies into the test project.
+    root: Optional[Path] = None,
+) -> int:
+    """
+    Wires every source project in the solution into the test project.
 
-    Also accepts `additional_projects` (e.g. all csproj files discovered by the scan manifest)
-    so that every non-test project in the solution is referenced by the test project, even
-    when the main project does not directly `<ProjectReference>` them.
+    The reference set is the union of:
+      - the main project and all of its transitive `<ProjectReference>` dependencies,
+      - every csproj discovered from the scan root / solution file / manifest
+        (`additional_projects`).
+
+    Projects are added in one bulk csproj edit instead of spawning
+    `dotnet add reference` per project, which is dramatically faster and avoids
+    partial failures on large solutions. Returns the number of references added.
     """
     logger = get_logger()
     main_resolved = main_csproj.resolve()
     test_resolved = test_csproj.resolve()
+    root_path = Path(root).resolve() if root else main_resolved.parent
 
-    # Collect all project paths to reference
-    all_project_paths: List[Path] = []
+    try:
+        test_tfm = detect_target_framework(main_resolved)
+    except Exception:
+        test_tfm = ""
 
-    # Add transitive references from main project
-    for referenced_path in _collect_transitive_csproj_paths(main_resolved):
-        if referenced_path == main_resolved or referenced_path == test_resolved:
-            continue
-        all_project_paths.append(referenced_path)
+    transitive = [
+        p.resolve()
+        for p in _collect_transitive_csproj_paths(main_resolved)
+        if p.resolve() not in (main_resolved, test_resolved)
+    ]
+    discovered = discover_referenceable_projects(
+        root_path=root_path,
+        main_csproj=main_resolved,
+        test_csproj=test_resolved,
+        test_tfm=test_tfm,
+        additional_projects=additional_projects,
+    )
 
-    # Add additional projects (from scan manifest or root scan)
-    if additional_projects:
-        for p in additional_projects:
-            resolved = p.resolve()
-            if resolved not in (main_resolved, test_resolved) and resolved not in all_project_paths:
-                all_project_paths.append(resolved)
-
-    for referenced_path in all_project_paths:
-        test_text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
-        if referenced_path.name.lower() in test_text.lower():
-            continue
+    ordered: List[Path] = []
+    seen: Set[Path] = set()
+    for project in [main_resolved, *transitive, *discovered]:
         try:
-            run(["dotnet", "add", str(test_csproj), "reference", str(referenced_path)])
-            logger.info(f"Added project reference to {referenced_path.name}")
-        except Exception as e:
-            logger.warning(f"Could not link project reference {referenced_path.name}: {e}")
+            resolved = Path(project).resolve()
+        except Exception:
+            continue
+        if resolved == test_resolved:
+            continue
+        if resolved in seen:
+            continue
+        if _looks_like_test_project(resolved, main_resolved):
+            continue
+        seen.add(resolved)
+        ordered.append(resolved)
+
+    added = add_project_references(test_resolved, ordered)
+    if not added:
+        logger.info(f"All {len(ordered)} project reference(s) already present in {test_resolved.name}.")
+    return len(added)
 
 
-def find_solution_file(root_path: Path) -> Optional[Path]:
-    """Finds an existing .sln or .slnx file in root_path or up to 3 parent directories."""
+
+def find_solution_file(
+    root_path: Path,
+    preferred_project: Optional[Path] = None,
+) -> Optional[Path]:
+    """Finds an existing .sln/.slnx in root_path or up to 6 parent directories.
+
+    When several solutions exist in the same directory, prefers the one that
+    actually lists `preferred_project`.
+    """
+    def pick(matches: List[Path]) -> Optional[Path]:
+        if not matches:
+            return None
+        if preferred_project is not None and len(matches) > 1:
+            try:
+                target = preferred_project.resolve()
+                for candidate in matches:
+                    if target in _parse_solution_project_paths(candidate):
+                        return candidate
+            except Exception:
+                pass
+        return matches[0]
+
     for pattern in ["*.sln", "*.slnx"]:
-        matches = list(root_path.glob(pattern))
-        if matches:
-            return matches[0]
+        match = pick(sorted(root_path.glob(pattern)))
+        if match:
+            return match
 
     curr = root_path.parent
     depth = 0
-    while curr != curr.parent and depth < 3:
+    while curr != curr.parent and depth < 6:
         for pattern in ["*.sln", "*.slnx"]:
-            matches = list(curr.glob(pattern))
-            if matches:
-                return matches[0]
+            match = pick(sorted(curr.glob(pattern)))
+            if match:
+                return match
         curr = curr.parent
         depth += 1
 
@@ -773,6 +1142,7 @@ def scaffold_test_project(
     csproj_path: str,
     project_name: str,
     verify_build: bool = True,
+    additional_projects: Optional[List[str]] = None,
 ) -> Path:
     logger = get_logger()
     root_path = Path(root).resolve()
@@ -820,14 +1190,16 @@ def scaffold_test_project(
     ensure_test_project_isolation(test_csproj, tests_dir)
     ensure_aspnetcore_reference_if_needed(main_csproj, test_csproj)
     ensure_electronnet_metadata_if_needed(main_csproj, test_csproj)
-    # Discover all non-test csproj files under root so the test project references
-    # every project in the solution (not just transitive <ProjectReference> chains).
-    all_csproj_files = find_csproj_files(root_path)
-    non_test_projects: List[Path] = [
-        Path(f) for f in all_csproj_files if not is_test_project(Path(f))
-    ]
 
-    ensure_referenced_projects_linked(main_csproj, test_csproj, non_test_projects)
+    # Wire every source project from the manifest, the scan root, and the nearest
+    # solution file. This is idempotent: re-running it repairs existing test csproj files.
+    manifest_projects = [Path(p) for p in (additional_projects or [])]
+    ensure_referenced_projects_linked(
+        main_csproj,
+        test_csproj,
+        additional_projects=manifest_projects,
+        root=root_path,
+    )
 
     add_package_if_missing(test_csproj, "Moq")
     add_package_if_missing(test_csproj, "FluentAssertions")
@@ -836,12 +1208,12 @@ def scaffold_test_project(
     if ef_ver:
         add_package_if_missing(test_csproj, "Microsoft.EntityFrameworkCore.InMemory", ef_ver)
 
-    sln_path = find_solution_file(root_path)
+    sln_path = find_solution_file(root_path, main_csproj)
     if not sln_path:
         sln_path = root_path / f"{project_name}.sln"
         try:
             run(["dotnet", "new", "sln", "-n", project_name, "-o", str(root_path), "--force"])
-            sln_path = find_solution_file(root_path) or sln_path
+            sln_path = find_solution_file(root_path, main_csproj) or sln_path
             logger.info(f"Created new solution file: {sln_path}")
         except Exception as sln_err:
             logger.warning(f"Could not create solution file: {sln_err}")

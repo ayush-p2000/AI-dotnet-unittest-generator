@@ -22,7 +22,7 @@ try:
     from testgen.author import AuthorAgent, ModelNotConfiguredError, ModelRateLimitError
     from testgen.context import ContextBuilder
     from testgen.logger import get_current_log_file, get_logger, setup_logger
-    from testgen.scaffold import scaffold_test_project
+    from testgen.scaffold import scaffold_test_project, ensure_referenced_projects_linked
     from testgen.state import StateTracker
 except KeyboardInterrupt:
     print("\n\n[STOPPED] Execution cancelled by user (Ctrl+C). Exiting cleanly.")
@@ -267,6 +267,7 @@ def main() -> None:
         projects_to_run = [find_project(manifest, args.project)]
 
     root = Path(manifest["root"]).resolve()
+    all_manifest_projects = [p["csproj"] for p in manifest.get("projects", [])]
     context_builder = ContextBuilder(manifest)
     state_tracker = StateTracker(state_file=args.state_file)
     shared_author = AuthorAgent(model_name=args.model, provider=args.provider)
@@ -284,7 +285,23 @@ def main() -> None:
 
         if not test_csproj.exists():
             logger.info(f"[INFO] Test project not found at {test_csproj}. Automatically scaffolding test project...")
-            test_csproj = Path(scaffold_test_project(str(root), project["csproj"], project_name)).resolve()
+            test_csproj = Path(
+                scaffold_test_project(
+                    str(root),
+                    project["csproj"],
+                    project_name,
+                    additional_projects=all_manifest_projects,
+                )
+            ).resolve()
+        else:
+            added = ensure_referenced_projects_linked(
+                Path(project["csproj"]),
+                test_csproj,
+                [Path(p) for p in all_manifest_projects],
+                root=root,
+            )
+            if added:
+                logger.info(f"[SCAFFOLD] Linked {added} missing project reference(s) into {test_csproj.name}.")
 
         loop = TestGenLoop(
             context_builder=context_builder,

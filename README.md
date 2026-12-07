@@ -81,12 +81,17 @@ Open `http://127.0.0.1:5000` to scan a solution, scaffold an xUnit test project,
 python scan_project.py "C:\path\to\your\solution"
 
 # 2. Scaffold xUnit test project(s)
-python scaffold_tests.py
+#    (all source projects are referenced automatically from the scan manifest
+#     and the nearest .sln; use --project to scaffold just one)
+python scaffold_tests.py --project PaymentService
 
-# 3. Generate tests for a single file
+# 3. Verify reference wiring (read-only; add --fix to repair the test csproj)
+python diagnose_references.py --project PaymentService
+
+# 4. Generate tests for a single file
 python generate_tests.py PaymentService.cs --manifest scan_output.json
 
-# 4. Run batch test generation across all testable files
+# 5. Run batch test generation across all testable files
 python batch_generate.py --all-projects --resume
 ```
 

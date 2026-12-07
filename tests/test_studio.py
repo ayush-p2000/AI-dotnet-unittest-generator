@@ -61,6 +61,7 @@ from testgen.scaffold import (
     _sync_template_packages_to_available_versions,
     add_package_if_missing,
     detect_target_framework,
+    ensure_referenced_projects_linked,
     get_efcore_version,
     repair_nuget_nu1102,
 )
@@ -115,6 +116,136 @@ class TestDotnetCompatibility(unittest.TestCase):
             with patch("testgen.scaffold.run") as mock_run:
                 add_package_if_missing(csproj, "Moq")
                 mock_run.assert_not_called()
+
+    def _write_csproj(self, path: Path, tfm: str = "net8.0", refs: list = None) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ref_lines = "\n".join(
+            f'    <ProjectReference Include="{ref}" />' for ref in (refs or [])
+        )
+        item_group = f"\n  <ItemGroup>\n{ref_lines}\n  </ItemGroup>\n" if ref_lines else ""
+        path.write_text(
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            f"  <PropertyGroup><TargetFramework>{tfm}</TargetFramework></PropertyGroup>\n"
+            f"{item_group}</Project>\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_reference_wiring_discovers_solution_projects_outside_scan_root(self):
+        """A scan rooted at a project folder must still reference sibling projects via the .sln."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app = self._write_csproj(base / "src" / "App" / "App.csproj", refs=[r"..\Core\Core.csproj"])
+            core = self._write_csproj(base / "src" / "Core" / "Core.csproj")
+            infra = self._write_csproj(base / "src" / "Infra" / "Infra.csproj")
+            web = self._write_csproj(base / "src" / "Web" / "Web.csproj")
+
+            sln_lines = ["Microsoft Visual Studio Solution File, Format Version 12.00"]
+            for i, project in enumerate((app, core, infra, web)):
+                rel = project.relative_to(base)
+                sln_lines.append(
+                    f'Project("{{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}}") = "{project.stem}", '
+                    f'"{rel}", "{{00000000-0000-0000-0000-00000000000{i}}}"'
+                )
+                sln_lines.append("EndProject")
+            (base / "Bos.sln").write_text("\n".join(sln_lines) + "\n", encoding="utf-8")
+
+            test_csproj = self._write_csproj(
+                base / "tests" / "App.Tests" / "App.Tests.csproj",
+                refs=[r"..\..\src\App\App.csproj"],
+            )
+
+            added = ensure_referenced_projects_linked(
+                app,
+                test_csproj,
+                additional_projects=[],
+                root=app.parent,
+            )
+
+            text = test_csproj.read_text(encoding="utf-8")
+            self.assertEqual(added, 3)
+            self.assertIn("Core.csproj", text)
+            self.assertIn("Infra.csproj", text)
+            self.assertIn("Web.csproj", text)
+
+            # Second run must be idempotent (no duplicate references).
+            added_again = ensure_referenced_projects_linked(
+                app,
+                test_csproj,
+                additional_projects=[str(app), str(core), str(infra), str(web)],
+                root=app.parent,
+            )
+            self.assertEqual(added_again, 0)
+            self.assertEqual(test_csproj.read_text(encoding="utf-8").count("App.csproj"), 1)
+
+    def test_reference_wiring_uses_manifest_projects_without_solution(self):
+        """Manifest project paths are authoritative even when no .sln exists."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app = self._write_csproj(base / "App" / "App.csproj")
+            billing = self._write_csproj(base / "Billing" / "Billing.csproj")
+            reporting = self._write_csproj(base / "Reporting" / "Reporting.csproj")
+            test_csproj = self._write_csproj(base / "tests" / "App.Tests" / "App.Tests.csproj")
+
+            added = ensure_referenced_projects_linked(
+                app,
+                test_csproj,
+                additional_projects=[app, billing, reporting],
+                root=app.parent,
+            )
+
+            text = test_csproj.read_text(encoding="utf-8")
+            self.assertEqual(added, 3)
+            self.assertIn("App.csproj", text)
+            self.assertIn("Billing.csproj", text)
+            self.assertIn("Reporting.csproj", text)
+
+    def test_reference_wiring_finds_sibling_projects_without_solution(self):
+        """No .sln: discovery walks up to the workspace root to find sibling projects."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app = self._write_csproj(base / "src" / "App" / "App.csproj")
+            core = self._write_csproj(base / "src" / "Core" / "Core.csproj")
+            infra = self._write_csproj(base / "src" / "Infra" / "Infra.csproj")
+            test_csproj = self._write_csproj(base / "tests" / "App.Tests" / "App.Tests.csproj")
+
+            added = ensure_referenced_projects_linked(
+                app,
+                test_csproj,
+                additional_projects=[],
+                root=app.parent,
+            )
+
+            text = test_csproj.read_text(encoding="utf-8")
+            self.assertEqual(added, 3)
+            self.assertIn("App.csproj", text)
+            self.assertIn("Core.csproj", text)
+            self.assertIn("Infra.csproj", text)
+
+    def test_reference_wiring_skips_test_projects_and_incompatible_tfms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app = self._write_csproj(base / "App" / "App.csproj")
+            good = self._write_csproj(base / "Shared" / "Shared.csproj")
+            legacy = self._write_csproj(base / "Legacy" / "Legacy.csproj", tfm="net48")
+            test_helper = self._write_csproj(base / "Helper.Tests" / "Helper.Tests.csproj")
+            test_csproj = self._write_csproj(base / "tests" / "App.Tests" / "App.Tests.csproj")
+
+            with patch("testgen.scaffold.get_logger") as mock_logger:
+                mock_logger.return_value.info = lambda *a, **k: None
+                mock_logger.return_value.warning = lambda *a, **k: None
+                added = ensure_referenced_projects_linked(
+                    app,
+                    test_csproj,
+                    additional_projects=[app, good, legacy, test_helper],
+                    root=app.parent,
+                )
+
+            text = test_csproj.read_text(encoding="utf-8")
+            self.assertEqual(added, 2)  # App + Shared
+            self.assertIn("Shared.csproj", text)
+            self.assertNotIn("Legacy.csproj", text)
+            self.assertNotIn("Helper.Tests.csproj", text)
 
     def test_artifactory_nuget_config_source_args_and_nu1102_heal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,6 +562,42 @@ class TestContextAuthorMemoryCritic(unittest.TestCase):
             self.assertIn("IOrderRepo", deps)
             self.assertIn("OrderDto", deps)
             self.assertIn("OrderStatus", deps)
+
+    def test_resolve_projects_for_missing_types_and_namespace_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models = root / "Models"
+            common = root / "Common"
+            models.mkdir()
+            common.mkdir()
+
+            (models / "Models.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                "<TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+                encoding="utf-8",
+            )
+            (common / "Common.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                "<TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+                encoding="utf-8",
+            )
+            (models / "UOrder.cs").write_text(
+                "namespace RIMS.BOS.BL.Models;\npublic class UOrder { public int Id { get; set; } }",
+                encoding="utf-8",
+            )
+            (common / "FundProductBasicDetail.cs").write_text(
+                "namespace RIMS.BOS.Common;\npublic class FundProductBasicDetail { public string Code { get; set; } }",
+                encoding="utf-8",
+            )
+
+            manifest = scan_project_regex(str(root))
+            builder = ContextBuilder(manifest)
+
+            resolved = builder.resolve_projects_for_identifiers(
+                {"UOrder", "FundProductBasicDetail", "RIMS"}
+            )
+            self.assertIn("Models", resolved)
+            self.assertIn("Common", resolved)
 
     def test_extract_csharp_code_preserves_json_braces_and_endregion(self):
         raw = (

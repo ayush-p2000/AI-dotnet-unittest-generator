@@ -346,7 +346,13 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
 
                 from testgen.scaffold import scaffold_test_project
                 root = manifest["root"]
-                test_csproj = scaffold_test_project(root, target_proj["csproj"], target_proj["project_name"])
+                all_manifest_projects = [p["csproj"] for p in manifest.get("projects", [])]
+                test_csproj = scaffold_test_project(
+                    root,
+                    target_proj["csproj"],
+                    target_proj["project_name"],
+                    additional_projects=all_manifest_projects,
+                )
                 add_log(f"Scaffolded test project: {test_csproj}", "success")
                 self._send_json({"test_csproj": str(test_csproj)})
             except Exception as e:
@@ -387,7 +393,7 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
 
                     from testgen.agent_loop import TestGenLoop
                     from testgen.context import ContextBuilder
-                    from testgen.scaffold import scaffold_test_project
+                    from testgen.scaffold import scaffold_test_project, ensure_referenced_projects_linked
 
                     builder = ContextBuilder(manifest)
                     file_info, project_info = builder.find_file_and_project(file_name, project_name=req_project_name or None)
@@ -396,10 +402,25 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
 
                     root = manifest["root"]
                     project_name = project_info["project_name"]
+                    all_manifest_projects = [p["csproj"] for p in manifest.get("projects", [])]
                     add_log(f"Resolved file to project: {project_name}", "info")
                     test_csproj = Path(root) / "tests" / f"{project_name}.Tests" / f"{project_name}.Tests.csproj"
                     if not test_csproj.exists():
-                        test_csproj = scaffold_test_project(root, project_info["csproj"], project_name)
+                        test_csproj = scaffold_test_project(
+                            root,
+                            project_info["csproj"],
+                            project_name,
+                            additional_projects=all_manifest_projects,
+                        )
+                    else:
+                        added = ensure_referenced_projects_linked(
+                            Path(project_info["csproj"]),
+                            test_csproj,
+                            [Path(p) for p in all_manifest_projects],
+                            root=Path(root),
+                        )
+                        if added:
+                            add_log(f"Linked {added} missing project reference(s) into {test_csproj.name}.", "info")
 
                     loop = TestGenLoop(
                         context_builder=builder,

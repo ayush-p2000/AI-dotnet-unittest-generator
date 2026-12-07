@@ -28,7 +28,7 @@ from testgen.critic import CriticAgent, _get_project_lock
 from testgen.logger import get_logger, log_critic_evaluation, log_file_final_summary
 from testgen.memory import FileIterationMemory
 from testgen.model_client import parse_bool_env, parse_int_env
-from testgen.scaffold import get_installed_test_packages
+from testgen.scaffold import add_project_references, get_installed_test_packages
 
 
 class TestGenLoop:
@@ -105,6 +105,42 @@ class TestGenLoop:
             if ns not in base_ns:
                 base_ns.append(ns)
         return ensure_usings_in_test_file(test_code, base_ns)
+
+    def _auto_heal_missing_project_references(self, missing_symbols: Optional[List[str]]) -> bool:
+        """
+        Resolves missing type/namespace identifiers from the scan manifest and adds the
+        owning project as a `<ProjectReference>` to the test project. This fixes
+        CS0234/CS0246 errors caused by a missing project reference without an LLM retry.
+        """
+        if not missing_symbols:
+            return False
+        try:
+            project_names = self.context_builder.resolve_projects_for_identifiers(set(missing_symbols))
+        except Exception as exc:
+            self.logger.warning(f"   [AUTO-HEAL] Could not resolve missing symbols to projects: {exc}")
+            return False
+        if not project_names:
+            return False
+
+        csproj_by_name = {
+            p.get("project_name"): p.get("csproj")
+            for p in self.context_builder.projects
+            if p.get("project_name") and p.get("csproj")
+        }
+        candidates: List[Path] = []
+        for project_name in project_names:
+            csproj = csproj_by_name.get(project_name)
+            if csproj:
+                candidates.append(Path(csproj))
+        if not candidates:
+            return False
+
+        added = add_project_references(self.test_csproj, candidates)
+        if added:
+            names = ", ".join(p.stem for p in added)
+            self.logger.info(f"   [AUTO-HEAL] Added {len(added)} missing project reference(s): {names}")
+            return True
+        return False
 
     def _extract_class_fixture_preamble(self, skeleton_code: str) -> str:
         """Extracts class declaration + Mock fields + CreateSut helper from the test file for Author prompt."""
@@ -475,6 +511,23 @@ class TestGenLoop:
                                         target_file_name,
                                         target_full_path=target_full_path,
                                     )
+
+                        # If the type is still missing, add the owning project reference from the scan manifest.
+                        if eval_result.get("status") == "COMPILE_ERROR":
+                            failure_cls = CriticAgent.classify_failure(eval_result)
+                            if self._auto_heal_missing_project_references(
+                                failure_cls.get("missing_symbols") or [],
+                            ):
+                                candidate_file_code = self._auto_inject_missing_usings(
+                                    candidate_file_code,
+                                    context,
+                                    extra_missing_symbols=failure_cls.get("missing_symbols") or [],
+                                )
+                                test_file_path.write_text(candidate_file_code, encoding="utf-8")
+                                eval_result = self.critic.run_tests_and_evaluate(
+                                    target_file_name,
+                                    target_full_path=target_full_path,
+                                )
 
                         # Never leave an uncompilable candidate on disk for concurrent workers
                         if eval_result.get("status") == "COMPILE_ERROR":
@@ -877,6 +930,23 @@ class TestGenLoop:
                     )
                     if healed != test_code:
                         test_code = healed
+                        test_file_path.write_text(test_code, encoding="utf-8")
+                        eval_result = self.critic.run_tests_and_evaluate(
+                            target_file_name,
+                            target_full_path=target_full_path,
+                        )
+
+                # If the type is still missing, add the owning project reference from the scan manifest.
+                if eval_result.get("status") == "COMPILE_ERROR":
+                    failure_cls = CriticAgent.classify_failure(eval_result)
+                    if self._auto_heal_missing_project_references(
+                        failure_cls.get("missing_symbols") or [],
+                    ):
+                        test_code = self._auto_inject_missing_usings(
+                            test_code,
+                            context,
+                            extra_missing_symbols=failure_cls.get("missing_symbols") or [],
+                        )
                         test_file_path.write_text(test_code, encoding="utf-8")
                         eval_result = self.critic.run_tests_and_evaluate(
                             target_file_name,

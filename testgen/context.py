@@ -299,6 +299,51 @@ class ContextBuilder:
                     namespaces.append(ns)
         return namespaces
 
+    def resolve_projects_for_identifiers(self, identifiers: Set[str]) -> List[str]:
+        """
+        Resolves the projects that declare a set of missing type/namespace identifiers.
+
+        Used to heal CS0246/CS0234 errors by adding the owning `<ProjectReference>`
+        to the test project. Falls back to root-namespace matching so missing
+        namespaces (e.g. `SqlServerTypes`, `RIMS`) can still be traced to projects.
+        """
+        projects: List[str] = []
+        seen_projects: Set[str] = set()
+        unresolved: Set[str] = set()
+
+        for ident in sorted(identifiers):
+            keys: List[str] = list(self.symbol_index.get(ident) or [])
+            if ident in self.symbol_table and ident not in keys:
+                keys.append(ident)
+
+            matched = False
+            for key in keys:
+                entry = self.symbol_table.get(key) or {}
+                project = entry.get("project")
+                if project and project not in seen_projects:
+                    seen_projects.add(project)
+                    projects.append(project)
+                    matched = True
+            if not matched:
+                unresolved.add(ident)
+
+        if unresolved:
+            for project in self.projects:
+                project_name = project.get("project_name")
+                if not project_name or project_name in seen_projects:
+                    continue
+                for file_info in project.get("files", []):
+                    namespace = (file_info.get("namespace") or "").strip()
+                    if not namespace:
+                        continue
+                    ns_root = namespace.split(".", 1)[0]
+                    if namespace in unresolved or ns_root in unresolved:
+                        seen_projects.add(project_name)
+                        projects.append(project_name)
+                        break
+
+        return projects
+
     def _collect_symbol_seed_tokens(self, sym: Dict[str, Any]) -> Set[str]:
         next_tokens: Set[str] = set()
         for base in sym.get("bases", []):
