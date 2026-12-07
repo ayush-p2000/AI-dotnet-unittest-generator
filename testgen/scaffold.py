@@ -29,6 +29,7 @@ from testgen.dotnet import (
 )
 from testgen.logger import get_logger
 from testgen.model_client import parse_float_env
+from testgen.scanner import find_csproj_files, is_test_project
 
 TFM_RE = re.compile(r"<TargetFramework>\s*([^<\s]+)\s*</TargetFramework>", re.IGNORECASE)
 TFMS_RE = re.compile(r"<TargetFrameworks>\s*([^<\s]+)\s*</TargetFrameworks>", re.IGNORECASE)
@@ -598,22 +599,46 @@ def ensure_electronnet_metadata_if_needed(main_csproj: Path, test_csproj: Path) 
             logger.info(f"Added ElectronExecutable AssemblyMetadata to {test_csproj.name}")
 
 
-def ensure_referenced_projects_linked(main_csproj: Path, test_csproj: Path) -> None:
-    """Recursively wires all transitive sibling `<ProjectReference>` dependencies into the test project."""
+def ensure_referenced_projects_linked(
+    main_csproj: Path,
+    test_csproj: Path,
+    additional_projects: Optional[List[Path]] = None,
+) -> None:
+    """Recursively wires all transitive sibling `<ProjectReference>` dependencies into the test project.
+
+    Also accepts `additional_projects` (e.g. all csproj files discovered by the scan manifest)
+    so that every non-test project in the solution is referenced by the test project, even
+    when the main project does not directly `<ProjectReference>` them.
+    """
     logger = get_logger()
     main_resolved = main_csproj.resolve()
     test_resolved = test_csproj.resolve()
+
+    # Collect all project paths to reference
+    all_project_paths: List[Path] = []
+
+    # Add transitive references from main project
     for referenced_path in _collect_transitive_csproj_paths(main_resolved):
         if referenced_path == main_resolved or referenced_path == test_resolved:
             continue
+        all_project_paths.append(referenced_path)
+
+    # Add additional projects (from scan manifest or root scan)
+    if additional_projects:
+        for p in additional_projects:
+            resolved = p.resolve()
+            if resolved not in (main_resolved, test_resolved) and resolved not in all_project_paths:
+                all_project_paths.append(resolved)
+
+    for referenced_path in all_project_paths:
         test_text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
         if referenced_path.name.lower() in test_text.lower():
             continue
         try:
             run(["dotnet", "add", str(test_csproj), "reference", str(referenced_path)])
-            logger.info(f"Added transitive project reference to {referenced_path.name}")
+            logger.info(f"Added project reference to {referenced_path.name}")
         except Exception as e:
-            logger.warning(f"Could not link sibling reference {referenced_path.name}: {e}")
+            logger.warning(f"Could not link project reference {referenced_path.name}: {e}")
 
 
 def find_solution_file(root_path: Path) -> Optional[Path]:
@@ -688,7 +713,14 @@ def scaffold_test_project(
     ensure_test_project_isolation(test_csproj, tests_dir)
     ensure_aspnetcore_reference_if_needed(main_csproj, test_csproj)
     ensure_electronnet_metadata_if_needed(main_csproj, test_csproj)
-    ensure_referenced_projects_linked(main_csproj, test_csproj)
+    # Discover all non-test csproj files under root so the test project references
+    # every project in the solution (not just transitive <ProjectReference> chains).
+    all_csproj_files = find_csproj_files(root_path)
+    non_test_projects: List[Path] = [
+        Path(f) for f in all_csproj_files if not is_test_project(Path(f))
+    ]
+
+    ensure_referenced_projects_linked(main_csproj, test_csproj, non_test_projects)
 
     add_package_if_missing(test_csproj, "Moq")
     add_package_if_missing(test_csproj, "FluentAssertions")
