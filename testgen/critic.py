@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from testgen.dotnet import get_dotnet_cmd
 from testgen.logger import get_logger
+from testgen.model_client import parse_float_env
 
 _PROJECT_LOCKS: Dict[str, threading.Lock] = {}
 _PROJECT_LOCKS_GUARD = threading.Lock()
@@ -35,12 +36,11 @@ def _get_project_lock(test_csproj: Path) -> threading.Lock:
 
 
 def _get_test_timeout() -> float:
-    raw = os.environ.get("DOTNET_TEST_TIMEOUT", "120")
-    try:
-        val = float(raw)
-        return val if val > 0 else 120.0
-    except ValueError:
-        return 120.0
+    return parse_float_env(["DOTNET_TEST_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 300.0)
+
+
+def _get_build_timeout() -> float:
+    return parse_float_env(["DOTNET_BUILD_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
 
 
 class CriticAgent:
@@ -69,7 +69,7 @@ class CriticAgent:
         results_dir.mkdir(parents=True, exist_ok=True)
 
         dotnet_cmd = get_dotnet_cmd()
-        timeout_sec = _get_test_timeout()
+        timeout_sec = max(_get_test_timeout(), _get_build_timeout()) if results_dir is None else _get_test_timeout()
         filter_expr = f"FullyQualifiedName~.{stem}Test|FullyQualifiedName={stem}Test"
         cmd = [
             dotnet_cmd,
@@ -170,6 +170,7 @@ class CriticAgent:
             uncovered_lines = cov_info["uncovered_lines"]
             total_lines = cov_info["total_lines"]
             covered_lines = cov_info["covered_lines"]
+            line_hits = cov_info.get("line_hits", {})
 
             # 3. Runtime Test Failures (TRX first for full stack traces, console fallback)
             test_failures: List[str] = []
@@ -218,6 +219,7 @@ class CriticAgent:
                     "test_counts": test_counts,
                     "test_failures": test_failures,
                     "uncovered_lines": uncovered_lines,
+                    "line_hits": line_hits,
                     "feedback_message": feedback,
                     "raw_output": combined_output,
                     "command": executed_cmd,
@@ -234,6 +236,7 @@ class CriticAgent:
                     "total_lines": total_lines,
                     "covered_lines": covered_lines,
                     "uncovered_lines": uncovered_lines,
+                    "line_hits": line_hits,
                     "target_met": False,
                     "test_counts": test_counts,
                     "test_failures": [],
@@ -276,6 +279,7 @@ class CriticAgent:
                     "target_met": False,
                     "test_counts": test_counts,
                     "uncovered_lines": uncovered_lines,
+                    "line_hits": line_hits,
                     "feedback_message": feedback,
                     "raw_output": combined_output,
                     "command": executed_cmd,
@@ -293,6 +297,7 @@ class CriticAgent:
                 "target_met": True,
                 "test_counts": test_counts,
                 "uncovered_lines": uncovered_lines,
+                "line_hits": line_hits,
                 "feedback_message": f"SUCCESS! All tests passed with {coverage_pct:.1f}% code coverage.",
                 "raw_output": combined_output,
                 "command": executed_cmd,
@@ -601,7 +606,7 @@ class CriticAgent:
             reverse=True,
         )
         if not cobertura_files:
-            return {"coverage_pct": 0.0, "total_lines": 0, "covered_lines": 0, "uncovered_lines": []}
+            return {"coverage_pct": 0.0, "total_lines": 0, "covered_lines": 0, "uncovered_lines": [], "line_hits": {}}
 
         try:
             tree = ET.parse(cobertura_files[0])
@@ -659,10 +664,132 @@ class CriticAgent:
                     "total_lines": total_lines,
                     "covered_lines": covered_lines,
                     "uncovered_lines": uncovered_lines,
+                    "line_hits": line_hits,
                 }
 
-            return {"coverage_pct": 0.0, "total_lines": 0, "covered_lines": 0, "uncovered_lines": []}
+            return {"coverage_pct": 0.0, "total_lines": 0, "covered_lines": 0, "uncovered_lines": [], "line_hits": {}}
 
         except Exception as e:
             self.logger.warning(f"Failed to parse coverage XML: {e}")
-            return {"coverage_pct": 0.0, "total_lines": 0, "covered_lines": 0, "uncovered_lines": []}
+            return {"coverage_pct": 0.0, "total_lines": 0, "covered_lines": 0, "uncovered_lines": [], "line_hits": {}}
+
+    @staticmethod
+    def evaluate_method_coverage(
+        eval_result: Dict[str, Any],
+        method_chunk: Any,
+        target_coverage_pct: float = 90.0,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates coverage strictly within `method_chunk.start_line .. method_chunk.end_line`.
+        """
+        status = eval_result.get("status", "UNKNOWN")
+        passed = bool(eval_result.get("passed", False))
+        if status in ("COMPILE_ERROR", "NO_TESTS") or not passed:
+            return {
+                "method_name": method_chunk.name,
+                "region_key": getattr(method_chunk, "region_key", method_chunk.name),
+                "total_lines": 0,
+                "covered_lines": 0,
+                "uncovered_lines": [],
+                "coverage_pct": 0.0,
+                "covered_enough": False,
+            }
+
+        line_hits: Dict[int, int] = eval_result.get("line_hits") or {}
+        if not line_hits:
+            uncov = [
+                ln for ln in (eval_result.get("uncovered_lines") or [])
+                if method_chunk.start_line <= ln <= method_chunk.end_line
+            ]
+            file_total = int(eval_result.get("total_lines", 0))
+            covered_enough = (file_total > 0 and len(uncov) == 0) or bool(eval_result.get("target_met"))
+            return {
+                "method_name": method_chunk.name,
+                "region_key": getattr(method_chunk, "region_key", method_chunk.name),
+                "total_lines": 0,
+                "covered_lines": 0,
+                "uncovered_lines": uncov,
+                "coverage_pct": 100.0 if (file_total > 0 and not uncov) else float(eval_result.get("coverage_pct", 0.0)),
+                "covered_enough": covered_enough,
+            }
+
+        span_hits = {
+            int(ln): int(hits)
+            for ln, hits in line_hits.items()
+            if method_chunk.start_line <= int(ln) <= method_chunk.end_line
+        }
+        if not span_hits:
+            file_covered_any = int(eval_result.get("covered_lines", 0)) > 0
+            return {
+                "method_name": method_chunk.name,
+                "region_key": getattr(method_chunk, "region_key", method_chunk.name),
+                "total_lines": 0,
+                "covered_lines": 0,
+                "uncovered_lines": [],
+                "coverage_pct": 100.0 if file_covered_any else 0.0,
+                "covered_enough": file_covered_any,
+            }
+
+        total_m = len(span_hits)
+        covered_m = sum(1 for hits in span_hits.values() if hits > 0)
+        uncov_m = sorted(ln for ln, hits in span_hits.items() if hits == 0)
+        pct_m = (covered_m / total_m) * 100.0
+        return {
+            "method_name": method_chunk.name,
+            "region_key": getattr(method_chunk, "region_key", method_chunk.name),
+            "total_lines": total_m,
+            "covered_lines": covered_m,
+            "uncovered_lines": uncov_m,
+            "coverage_pct": pct_m,
+            "covered_enough": pct_m >= target_coverage_pct,
+        }
+
+    @staticmethod
+    def classify_failure(eval_result: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Classifies failure mode from CriticAgent output and extracts missing C# symbol names
+        or failed test names so AuthorAgent can select the exact fallback prompt.
+        """
+        status = eval_result.get("status", "")
+        compile_errors = eval_result.get("compile_errors") or []
+        test_failures = eval_result.get("test_failures") or []
+        raw_out = eval_result.get("raw_output", "")
+
+        if status == "NO_TESTS":
+            return {"category": "NO_TESTS", "missing_symbols": [], "failed_test_names": []}
+
+        if compile_errors or status == "COMPILE_ERROR":
+            joined = "\n".join(compile_errors) + "\n" + raw_out[:4000]
+            missing_symbols = set(
+                re.findall(
+                    r"(?:The type or namespace name|The name)\s+'([A-Za-z_][A-Za-z0-9_]*)'",
+                    joined,
+                )
+            )
+            if any(lib in joined for lib in ("NSubstitute", "AutoFixture", "Bogus", "FakeItEasy", "Shouldly", "NUnit", "MSTest")) or "error NU" in joined:
+                return {"category": "COMPILE_NUGET_PACKAGE", "missing_symbols": sorted(missing_symbols), "failed_test_names": []}
+            if any(code in joined for code in ("CS0246", "CS0103", "CS0104", "CS0234", "CS0400")) or missing_symbols:
+                return {"category": "COMPILE_NAMESPACE_TYPE", "missing_symbols": sorted(missing_symbols), "failed_test_names": []}
+            if any(code in joined for code in ("CS1503", "CS7036", "CS1061", "CS0117", "CS9035", "CS0029", "CS1729", "CS0535", "CS0122")):
+                return {"category": "COMPILE_SIGNATURE_CONTRACT", "missing_symbols": sorted(missing_symbols), "failed_test_names": []}
+            return {"category": "COMPILE_SYNTAX", "missing_symbols": sorted(missing_symbols), "failed_test_names": []}
+
+        failed_test_names = []
+        for tf in test_failures:
+            m = re.search(r"Failed Test:\s*`([^`]+)`", tf)
+            if m:
+                full_name = m.group(1).strip()
+                short_name = full_name.split("(")[0].rsplit(".", 1)[-1]
+                failed_test_names.append(short_name)
+
+        joined_fail = "\n".join(test_failures)
+        if "timed out" in joined_fail.lower():
+            return {"category": "TIMEOUT", "missing_symbols": [], "failed_test_names": failed_test_names}
+        if any(k in joined_fail for k in ("Extension methods", "MockBehavior", "MockException", "VerificationException", "Unsupported expression")):
+            return {"category": "RUNTIME_MOQ_ERROR", "missing_symbols": [], "failed_test_names": failed_test_names}
+        if any(k in joined_fail for k in ("NullReferenceException", "TypeInitializationException", "ArgumentNullException", "Object reference not set")):
+            return {"category": "RUNTIME_NULL_OR_INIT", "missing_symbols": [], "failed_test_names": failed_test_names}
+        if test_failures:
+            return {"category": "RUNTIME_ASSERTION_OR_LOGIC", "missing_symbols": [], "failed_test_names": failed_test_names}
+
+        return {"category": "LOW_COVERAGE", "missing_symbols": [], "failed_test_names": []}

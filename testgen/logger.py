@@ -226,6 +226,13 @@ def log_banner(title: str, subtitle: Optional[str] = None, width: int = 76) -> N
 # Precise Logging: Prompt, Response, Coverage, Failures
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def log_prompt_details(
     target_file: str,
     iteration: int,
@@ -270,16 +277,17 @@ def log_prompt_details(
     logger.info(f"  Audit File:       {prompt_file}")
     logger.info("-" * 76)
 
-    # 2. Detailed Prompt Content Section (Full Raw Inputs)
-    logger.info("┌── [AUTHOR INPUT: FULL RAW SYSTEM PROMPT] " + "─" * 38)
-    for line in system_prompt.splitlines():
-        logger.info(f"│ {line}")
-    logger.info("└── [END RAW SYSTEM PROMPT] " + "─" * 52)
+    # 2. Detailed Prompt Content Section (Full Raw Inputs only when enabled)
+    if _env_flag("TESTGEN_LOG_FULL_PROMPTS", default=False):
+        logger.info("┌── [AUTHOR INPUT: FULL RAW SYSTEM PROMPT] " + "─" * 38)
+        for line in system_prompt.splitlines():
+            logger.info(f"│ {line}")
+        logger.info("└── [END RAW SYSTEM PROMPT] " + "─" * 52)
 
-    logger.info("┌── [AUTHOR INPUT: FULL RAW USER PROMPT] " + "─" * 40)
-    for line in user_prompt.splitlines():
-        logger.info(f"│ {line}")
-    logger.info("└── [END RAW USER PROMPT] " + "─" * 54)
+        logger.info("┌── [AUTHOR INPUT: FULL RAW USER PROMPT] " + "─" * 40)
+        for line in user_prompt.splitlines():
+            logger.info(f"│ {line}")
+        logger.info("└── [END RAW USER PROMPT] " + "─" * 54)
 
     # 3. Write untruncated prompt block to session log file
     file_banner = (
@@ -359,19 +367,19 @@ def log_ai_result_details(
     elif code_line_count > 0:
         logger.warning("  ⚠ [WARNING] 0 unit test methods ([Fact]/[Theory]) detected in AI output!")
 
-    # 3. Log Full Raw Model Output (What We Got From AI)
+    # 3. Log Full Raw Model Output only when enabled (always saved in audit file & session log)
     display_raw = raw_response if raw_response is not None else generated_code
-    logger.info(f"┌── [AUTHOR OUTPUT: FULL RAW MODEL RESPONSE ({len(display_raw.splitlines())} lines)] " + "─" * 15)
-    for line in display_raw.splitlines():
-        logger.info(f"│ {line}")
-    logger.info("└── [END RAW MODEL RESPONSE] " + "─" * 50)
+    if _env_flag("TESTGEN_LOG_FULL_MODEL_OUTPUT", default=False):
+        logger.info(f"┌── [AUTHOR OUTPUT: FULL RAW MODEL RESPONSE ({len(display_raw.splitlines())} lines)] " + "─" * 15)
+        for line in display_raw.splitlines():
+            logger.info(f"│ {line}")
+        logger.info("└── [END RAW MODEL RESPONSE] " + "─" * 50)
 
-    # 4. If extracted code differs from raw response, log cleaned C# test code
-    if generated_code.strip() != display_raw.strip():
-        logger.info(f"┌── [AUTHOR OUTPUT: EXTRACTED C# TEST CODE ({code_line_count} lines)] " + "─" * 18)
-        for idx, line in enumerate(lines, 1):
-            logger.info(f"│ {idx:3d} | {line}")
-        logger.info(f"└── [END EXTRACTED CODE: {target_file} | Iteration {iteration}] " + "─" * 25)
+        if generated_code.strip() != display_raw.strip():
+            logger.info(f"┌── [AUTHOR OUTPUT: EXTRACTED C# TEST CODE ({code_line_count} lines)] " + "─" * 18)
+            for idx, line in enumerate(lines, 1):
+                logger.info(f"│ {idx:3d} | {line}")
+            logger.info(f"└── [END EXTRACTED CODE: {target_file} | Iteration {iteration}] " + "─" * 25)
 
     # 5. Write untruncated code dump to session log file
     file_banner = (
@@ -483,8 +491,8 @@ def log_critic_evaluation(
 
     logger.info("└" + "─" * 74 + "┘")
 
-    # 3. Full Raw Critic Output (stdout & stderr)
-    if raw_output:
+    # 3. Full Raw Critic Output (stdout & stderr) only when enabled
+    if raw_output and _env_flag("TESTGEN_LOG_FULL_CRITIC_OUTPUT", default=False):
         raw_lines = raw_output.splitlines()
         logger.info(f"┌── [CRITIC OUTPUT: FULL RAW EXECUTION OUTPUT ({len(raw_lines)} lines)] " + "─" * 16)
         for line in raw_lines:

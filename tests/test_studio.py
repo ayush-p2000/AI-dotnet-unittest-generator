@@ -17,10 +17,17 @@ from unittest.mock import patch
 from testgen.agent_loop import TestGenLoop
 from testgen.author import AuthorAgent, extract_csharp_code
 from testgen.chunker import (
+    MethodChunk,
     build_optimized_target_code,
+    build_test_class_skeleton,
+    detect_forbidden_libraries,
     extract_method_chunks,
+    get_region_block,
     prioritize_methods,
+    salvage_region_without_failing_tests,
+    select_helper_methods,
     skeletonize_dependency,
+    splice_method_region,
 )
 from testgen.context import ContextBuilder
 from testgen.critic import CriticAgent
@@ -38,6 +45,7 @@ from testgen.model_client import (
     ModelNotConfiguredError,
     ModelRateLimitError,
     ModelResponse,
+    get_token_budget,
 )
 from testgen.scaffold import add_package_if_missing, detect_target_framework, get_efcore_version
 from testgen.scanner import (
@@ -231,6 +239,7 @@ public enum Status { Active = 1, Inactive = 2 }
             "public class Svc {\n"
             "  private readonly AppDbContext _db;\n"
             "  public Svc(AppDbContext db) { _db = db; }\n"
+            "  public async Task<(bool Ok, OrderDto Item)> TryGetAsync(int id) { return (true, new OrderDto()); }\n"
             "  public int Simple(int x) { return x + 1; }\n"
             "  public int Branchy(int x) {\n"
             "    if (x < 0) return -1;\n"
@@ -242,10 +251,10 @@ public enum Status { Active = 1, Inactive = 2 }
             "}\n"
         )
         chunks = extract_method_chunks(src, class_name="Svc")
-        self.assertEqual([c.name for c in chunks], ["Simple", "Branchy"])
+        self.assertEqual([c.name for c in chunks], ["TryGetAsync", "Simple", "Branchy"])
 
         # Iteration 2: Simple has uncovered line -> promoted to CRITICAL (5)
-        ranked = prioritize_methods(chunks, uncovered_lines=[4])
+        ranked = prioritize_methods(chunks, uncovered_lines=[5])
         simple = next(c for c in ranked if c.name == "Simple")
         self.assertEqual(simple.priority_score, 5)
 
@@ -256,7 +265,7 @@ public enum Status { Active = 1, Inactive = 2 }
         self.assertEqual(simple2.priority_label, "TRIVIAL")
 
         # Exact span replacement in focus mode
-        ranked_focus = prioritize_methods(chunks, uncovered_lines=[6])
+        ranked_focus = prioritize_methods(chunks, uncovered_lines=[7])
         opt = build_optimized_target_code(src, ranked_focus, focus_mode=True)
         self.assertIn("if (x < 0) return -1;", opt)
 
@@ -333,7 +342,7 @@ class TestContextAuthorMemoryCritic(unittest.TestCase):
         self.assertIn("[Dependencies trimmed to fit CONTEXT_LIMIT]", prompts["user_prompt"])
 
     def test_custom_model_client_unconfigured_and_http_contract(self):
-        with patch.dict(os.environ, {"CUSTOM_MODEL_BASE_URL": "", "CUSTOM_MODEL_API_KEY": ""}, clear=False):
+        with patch.dict(os.environ, {"CUSTOM_MODEL_BASE_URL": "", "CUSTOM_MODEL_API_KEY": "", "MODEL_PROVIDER": "custom"}, clear=False):
             unconfigured = CustomModelClient()
             self.assertFalse(unconfigured.is_configured())
             with self.assertRaises(ModelNotConfiguredError):
@@ -355,6 +364,7 @@ class TestContextAuthorMemoryCritic(unittest.TestCase):
             api_key="test-jwt-token",
             verify_ssl=False,
             use_proxy=False,
+            provider="custom",
         )
         self.assertTrue(configured.is_configured())
         self.assertFalse(configured.use_proxy)
@@ -376,11 +386,19 @@ class TestContextAuthorMemoryCritic(unittest.TestCase):
             self.assertIn("ATest", res.content)
             self.assertEqual(res.usage["total_tokens"], 15)
 
-        # Fallback to reasoning when content is empty
-        reasoning_body = json.dumps({"choices": [{"message": {"content": "", "reasoning": "fallback-code"}}]})
-        with patch.object(configured, "_post_json", return_value=(200, reasoning_body)):
+        # Retry once when content is empty and reasoning is present; reasoning must NOT be reused
+        reasoning_body = json.dumps({"choices": [{"message": {"content": "", "reasoning": "thinking..."}}]})
+        retry_ok_body = json.dumps({"choices": [{"message": {"content": "```csharp\npublic class RetryTest {}\n```"}, "finish_reason": "stop"}]})
+        with patch.object(configured, "_post_json", side_effect=[(200, reasoning_body), (200, retry_ok_body)]) as mock_retry:
             res2 = configured.generate("sys-p", "user-p")
-            self.assertEqual(res2.content, "fallback-code")
+            self.assertEqual(mock_retry.call_count, 2)
+            self.assertIn("RetryTest", res2.content)
+
+        # Raise RuntimeError when reasoning is returned without content even after retry
+        with patch.object(configured, "_post_json", side_effect=[(200, reasoning_body), (200, reasoning_body)]):
+            with self.assertRaises(RuntimeError) as ctx_err:
+                configured.generate("sys-p", "user-p")
+            self.assertIn("Reasoning cannot be used as generated code", str(ctx_err.exception))
 
         # HTTP 429 raises ModelRateLimitError
         with patch.object(configured, "_post_json", return_value=(429, "rate limited")):
@@ -461,12 +479,13 @@ class TestUIServer(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(set(cfg.keys()), {"project_root"})
 
-        code, prov = self._invoke_handler("GET", "/api/providers/models")
-        self.assertEqual(code, 200)
-        self.assertEqual(prov["default_provider"], "custom")
-        self.assertIn("custom", prov["providers"])
-        self.assertTrue(prov["providers"]["custom"]["available"])
-        self.assertEqual(prov["providers"]["custom"]["default_model"], "Qwen3.5-122B-A10B")
+        with patch.dict(os.environ, {"MODEL_PROVIDER": "custom"}, clear=False):
+            code, prov = self._invoke_handler("GET", "/api/providers/models")
+            self.assertEqual(code, 200)
+            self.assertEqual(prov["default_provider"], "custom")
+            self.assertIn("custom", prov["providers"])
+            self.assertTrue(prov["providers"]["custom"]["available"])
+            self.assertEqual(prov["providers"]["custom"]["default_model"], "Qwen3.5-122B-A10B")
 
         # Cursor-based log streaming
         seq = ui_server.add_log("hello-cursor", "info")
@@ -494,3 +513,345 @@ class TestUIServer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestMethodByMethodArchitecture(unittest.TestCase):
+    def test_multi_project_dependency_and_method_slicing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            contracts_dir = root / "Contracts"
+            domain_dir = root / "Domain"
+            api_dir = root / "Api"
+            unrelated_dir = root / "Legacy"
+            for d in (contracts_dir, domain_dir, api_dir, unrelated_dir):
+                d.mkdir(parents=True)
+
+            (contracts_dir / "Contracts.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            (contracts_dir / "OrderItem.cs").write_text(
+                "namespace Contracts.Dtos;\npublic class OrderItem { public required string Sku { get; init; } }\n"
+                "public class ShippingInfo { public string Carrier { get; set; } = \"\"; }",
+                encoding="utf-8",
+            )
+            (domain_dir / "Domain.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>'
+                '<ItemGroup><ProjectReference Include="../Contracts/Contracts.csproj" /></ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            (domain_dir / "IOrderValidator.cs").write_text(
+                "namespace Domain.Validation;\nusing Contracts.Dtos;\npublic interface IOrderValidator { bool IsValid(OrderItem item); }",
+                encoding="utf-8",
+            )
+            (api_dir / "Api.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>'
+                '<ItemGroup><ProjectReference Include="../Domain/Domain.csproj" /></ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            (unrelated_dir / "Legacy.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            (unrelated_dir / "OrderItem.cs").write_text(
+                "namespace Legacy.Models;\npublic class OrderItem { public int LegacyId { get; set; } }",
+                encoding="utf-8",
+            )
+            (api_dir / "CheckoutService.cs").write_text(
+                "namespace Api.Services;\n"
+                "using Domain.Validation;\n"
+                "using Contracts.Dtos;\n"
+                "public class CheckoutService(IOrderValidator validator)\n"
+                "{\n"
+                "    public bool Submit(OrderItem item, ShippingInfo shipping)\n"
+                "    {\n"
+                "        return CheckInternal(item) && !string.IsNullOrEmpty(shipping.Carrier);\n"
+                "    }\n"
+                "    public int Ping() => 1;\n"
+                "    private bool CheckInternal(OrderItem item) => validator.IsValid(item);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            manifest = scan_project_regex(str(root))
+            self.assertIn("Domain", manifest["project_dependencies"]["Api"])
+            self.assertIn("Contracts", manifest["project_dependencies"]["Api"])
+
+            builder = ContextBuilder(manifest)
+            file_ctx = builder.build_prompt_context("CheckoutService.cs", project_name="Api")
+            self.assertEqual(file_ctx["project_name"], "Api")
+
+            chunks = file_ctx["method_chunks"]
+            submit_chunk = next(c for c in chunks if c.name == "Submit")
+            ping_chunk = next(c for c in chunks if c.name == "Ping")
+
+            helpers = select_helper_methods(submit_chunk, chunks, max_total_methods=7, max_source_chars=10000)
+            self.assertEqual([h.name for h in helpers], ["CheckInternal"])
+
+            submit_ctx = builder.build_method_prompt_context(file_ctx, submit_chunk, helpers)
+            # Must resolve Contracts.Dtos.OrderItem (not Legacy.Models.OrderItem)
+            self.assertEqual(submit_ctx["resolved_dependencies"]["OrderItem"]["namespace"], "Contracts.Dtos")
+            self.assertIn("ShippingInfo", submit_ctx["resolved_dependencies"])
+            self.assertIn("IOrderValidator", submit_ctx["resolved_dependencies"])
+
+            ping_ctx = builder.build_method_prompt_context(file_ctx, ping_chunk, [])
+            self.assertNotIn("ShippingInfo", ping_ctx["resolved_dependencies"])
+
+    def test_deterministic_skeleton_splice_and_salvage(self):
+        ctx = {
+            "file_name": "OrderService.cs",
+            "namespace": "Shop.Services",
+            "test_namespace": "Shop.Tests.Services",
+            "dependency_namespaces": ["Shop.Contracts"],
+            "usings": ["System", "AutoFixture"],
+            "global_usings": ["Shop.Common"],
+            "types": [{
+                "kind": "class",
+                "name": "OrderService",
+                "modifiers": "public",
+                "generics": None,
+                "constructors": [{"modifiers": "public", "params": "IOrderRepo repo, IEnumerable<IOrderHook> hooks", "style": "primary"}],
+            }],
+        }
+        skel = build_test_class_skeleton(ctx, "OrderService")
+        self.assertIn("using Shop.Services;", skel)
+        self.assertIn("using Shop.Contracts;", skel)
+        self.assertNotIn("using AutoFixture;", skel)
+        self.assertIn("namespace Shop.Tests.Services;", skel)
+        self.assertIn("private readonly Mock<IOrderRepo> _repoMock = new();", skel)
+        self.assertIn("private readonly List<IOrderHook> _hooks = new();", skel)
+        self.assertIn("private OrderService CreateSut()", skel)
+
+        m1_code = (
+            "using Shop.Extra;\n"
+            "[Fact]\n"
+            "public void Submit_Valid_ReturnsTrue() { }\n"
+            "[Fact]\n"
+            "public void HelperDup() { }"
+        )
+        step1 = splice_method_region(skel, "Submit", m1_code, test_class_name="OrderServiceTest")
+        self.assertIn("using Shop.Extra;", step1)
+        self.assertIn("#region Submit Tests", step1)
+        self.assertIn("Submit_Valid_ReturnsTrue", step1)
+
+        m2_code = (
+            "[Fact]\n"
+            "public void Cancel_Ok_Runs() { }\n"
+            "[Fact]\n"
+            "public void Cancel_Bad_Fails() { }\n"
+            "[Fact]\n"
+            "public void HelperDup() { }"
+        )
+        step2 = splice_method_region(step1, "Cancel", m2_code, test_class_name="OrderServiceTest")
+        # Method 1 region preserved; colliding helper name deduplicated
+        self.assertIn("#region Submit Tests", step2)
+        self.assertIn("#region Cancel Tests", step2)
+        self.assertIn("HelperDup_Cancel", step2)
+
+        salvaged = salvage_region_without_failing_tests(step2, "Cancel", ["Shop.Tests.Services.OrderServiceTest.Cancel_Bad_Fails"])
+        self.assertIsNotNone(salvaged)
+        self.assertIn("Cancel_Ok_Runs", salvaged)
+        self.assertNotIn("Cancel_Bad_Fails", salvaged)
+        self.assertIn("Submit_Valid_ReturnsTrue", get_region_block(salvaged, "Submit"))
+
+        self.assertEqual(detect_forbidden_libraries("var f = new Fixture(); Substitute.For<IRepo>();"), ["NSubstitute", "AutoFixture"])
+
+    def test_critic_method_coverage_and_failure_classification(self):
+        chunk = MethodChunk(
+            name="Process", return_type="bool", modifiers="public", params="int x",
+            generics=None, start_line=10, end_line=20, start_char=0, end_char=100,
+            body="", full_text="", branch_count=2, has_async=False, has_try_catch=False,
+            has_throw=False, is_public=True, complexity_level="MEDIUM",
+            base_priority_score=3, base_priority_label="NORMAL",
+            priority_score=3, priority_label="NORMAL", region_key="Process",
+        )
+        eval_ok = {
+            "status": "LOW_COVERAGE",
+            "passed": True,
+            "coverage_pct": 50.0,
+            "line_hits": {11: 1, 12: 1, 15: 0, 30: 0},
+        }
+        mc = CriticAgent.evaluate_method_coverage(eval_ok, chunk, target_coverage_pct=80.0)
+        self.assertEqual(mc["total_lines"], 3)
+        self.assertEqual(mc["covered_lines"], 2)
+        self.assertEqual(mc["uncovered_lines"], [15])
+        self.assertFalse(mc["covered_enough"])
+
+        cls_ns = CriticAgent.classify_failure({
+            "status": "COMPILE_ERROR",
+            "compile_errors": ["OrderServiceTest.cs(12,5): error CS0246: The type or namespace name 'OrderDto' could not be found"],
+            "raw_output": "",
+        })
+        self.assertEqual(cls_ns["category"], "COMPILE_NAMESPACE_TYPE")
+        self.assertEqual(cls_ns["missing_symbols"], ["OrderDto"])
+
+        cls_sig = CriticAgent.classify_failure({
+            "status": "COMPILE_ERROR",
+            "compile_errors": ["OrderServiceTest.cs(12,5): error CS9035: Required member 'OrderDto.Id' must be set"],
+            "raw_output": "",
+        })
+        self.assertEqual(cls_sig["category"], "COMPILE_SIGNATURE_CONTRACT")
+
+    def test_model_client_retry_final_content_and_token_budget(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MODEL_CONTEXT_WINDOW": "24000",
+                "MODEL_HARD_MAX_OUTPUT_TOKENS": "9000",
+                "MODEL_CONTEXT_SAFETY_TOKENS": "1000",
+                "PROMPT_OVERFLOW_TOLERANCE_TOKENS": "150",
+            },
+            clear=False,
+        ):
+            budget = get_token_budget(requested_output_tokens=8500)
+            self.assertEqual(budget["max_output_tokens"], 8500)
+            self.assertEqual(budget["max_input_tokens"], 24000 - 8500 - 1000 + 150)
+
+        with patch.dict(
+            os.environ,
+            {
+                "MODEL_PROVIDER": "custom",
+                "CUSTOM_MODEL_BASE_URL": "",
+                "CUSTOM_MODEL_URL": "https://alias-llm.local/v1",
+                "CUSTOM_MODEL_API_KEY": "tok",
+                "CUSTOM_MODEL_RETRY_FINAL_CONTENT": "true",
+            },
+            clear=False,
+        ):
+            client = CustomModelClient(model_name="Qwen3.5-122B-A10B")
+            self.assertEqual(client.endpoint, "https://alias-llm.local/v1/chat/completions")
+
+            r1 = json.dumps({"choices": [{"message": {"content": "", "reasoning": "Let me think first..."}, "finish_reason": "stop"}]})
+            r2 = json.dumps({"choices": [{"message": {"content": "```csharp\n[Fact] public void T() {}\n```"}, "finish_reason": "stop"}]})
+            with patch.object(client, "_post_json", side_effect=[(200, r1), (200, r2)]) as mock_post:
+                out = client.generate("sys", "usr")
+                self.assertEqual(mock_post.call_count, 2)
+                self.assertIn("[Fact]", out.content)
+
+        with patch.dict(os.environ, {"MODEL_PROVIDER": "gemini", "GEMINI_API_KEY": "gem-test-key", "GEMINI_MODEL": "gemini-2.5-flash"}, clear=False):
+            gem = CustomModelClient()
+            self.assertEqual(gem.provider_name, "gemini")
+            self.assertTrue(gem.is_configured())
+            self.assertEqual(gem.endpoint, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
+            gem_resp = json.dumps({
+                "modelVersion": "gemini-2.5-flash",
+                "candidates": [{"content": {"parts": [{"text": "```csharp\n[Fact] public void G() {}\n```"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 8, "totalTokenCount": 20},
+            })
+            with patch.object(gem, "_post_json", return_value=(200, gem_resp)) as mock_gem_post:
+                out_gem = gem.generate("sys", "usr", max_tokens=8500)
+                sent_gem = json.loads(mock_gem_post.call_args[0][0])
+                self.assertEqual(sent_gem["generationConfig"]["maxOutputTokens"], 8500)
+                self.assertEqual(out_gem.usage["total_tokens"], 20)
+                self.assertIn("public void G()", out_gem.content)
+
+    def test_method_by_method_agent_loop_e2e_mocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "DemoApp"
+            tests_dir = root / "tests" / "DemoApp.Tests"
+            app_dir.mkdir(parents=True)
+            tests_dir.mkdir(parents=True)
+
+            (app_dir / "DemoApp.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            test_csproj = tests_dir / "DemoApp.Tests.csproj"
+            test_csproj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+                '<PackageReference Include="xunit" Version="2.9.0" />'
+                '<PackageReference Include="Moq" Version="4.20.72" />'
+                '<PackageReference Include="FluentAssertions" Version="6.12.0" />'
+                '</ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            (app_dir / "Models.cs").write_text(
+                "namespace DemoApp.Models;\npublic class CalcInput { public int Value { get; set; } }",
+                encoding="utf-8",
+            )
+            (app_dir / "CalculatorService.cs").write_text(
+                "namespace DemoApp.Services;\n"
+                "using DemoApp.Models;\n"
+                "public class CalculatorService\n"
+                "{\n"
+                "    public int DoubleIt(CalcInput input)\n"
+                "    {\n"
+                "        if (input == null) return 0;\n"
+                "        return input.Value * 2;\n"
+                "    }\n"
+                "    public int Square(int n)\n"
+                "    {\n"
+                "        return n * n;\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            manifest = scan_project_regex(str(root))
+            builder = ContextBuilder(manifest)
+            mock_author = AuthorAgent(
+                model_client=CustomModelClient(
+                    model_name="Qwen3.5-122B-A10B",
+                    base_url="https://mock.local/v1/chat/completions",
+                    api_key="tok",
+                )
+            )
+            loop = TestGenLoop(
+                context_builder=builder,
+                test_csproj=test_csproj,
+                target_coverage_pct=90.0,
+                max_retries=2,
+                author_agent=mock_author,
+            )
+
+            call_targets: list[str] = []
+
+            def fake_generate_method_tests(**kwargs):
+                entry = kwargs["entry_chunk"]
+                call_targets.append(entry.name)
+                if entry.name == "DoubleIt":
+                    return "[Fact]\npublic void DoubleIt_Valid_ReturnsDouble() { var x = new CalcInput { Value = 2 }; }\n"
+                return "[Fact]\npublic void Square_Valid_ReturnsSquare() { }\n"
+
+            eval_seq = [
+                # After DoubleIt
+                {
+                    "status": "LOW_COVERAGE", "passed": True, "coverage_pct": 55.0,
+                    "total_lines": 4, "covered_lines": 2, "uncovered_lines": [12],
+                    "line_hits": {7: 1, 8: 1, 12: 0}, "target_met": False,
+                    "test_counts": {"total": 1, "passed": 1, "failed": 0, "skipped": 0, "duration_s": 0.1},
+                    "raw_output": "Passed",
+                },
+                # After Square
+                {
+                    "status": "SUCCESS", "passed": True, "coverage_pct": 100.0,
+                    "total_lines": 3, "covered_lines": 3, "uncovered_lines": [],
+                    "line_hits": {7: 1, 8: 1, 12: 1}, "target_met": True,
+                    "test_counts": {"total": 2, "passed": 2, "failed": 0, "skipped": 0, "duration_s": 0.1},
+                    "raw_output": "Passed",
+                },
+                # Final resolve check
+                {
+                    "status": "SUCCESS", "passed": True, "coverage_pct": 100.0,
+                    "total_lines": 3, "covered_lines": 3, "uncovered_lines": [],
+                    "line_hits": {7: 1, 8: 1, 12: 1}, "target_met": True,
+                    "test_counts": {"total": 2, "passed": 2, "failed": 0, "skipped": 0, "duration_s": 0.1},
+                    "raw_output": "Passed",
+                },
+            ]
+
+            with patch.dict(os.environ, {"METHOD_BATCH_ENABLED": "true", "METHOD_BATCH_MIN_METHODS": "1", "METHOD_BATCH_MAX_RETRIES": "3"}):
+                with patch.object(mock_author, "generate_method_tests", side_effect=fake_generate_method_tests):
+                    with patch.object(loop.critic, "run_tests_and_evaluate", side_effect=eval_seq):
+                        res = loop.process_file("CalculatorService.cs")
+
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(res["coverage_pct"], 100.0)
+            self.assertEqual(len(call_targets), 2)
+            self.assertEqual(set(call_targets), {"DoubleIt", "Square"})
+            final_text = Path(res["test_file"]).read_text(encoding="utf-8")
+            self.assertIn("#region DoubleIt Tests", final_text)
+            self.assertIn("#region Square Tests", final_text)
+            self.assertIn("using DemoApp.Models;", final_text)
+

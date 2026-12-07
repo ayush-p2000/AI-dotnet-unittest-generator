@@ -1,26 +1,33 @@
 """
-Author Agent (Unit Test Generator)
-==================================
-Assembles priority-ordered C# unit test prompts and delegates completion
-to the configured `CustomModelClient`. Includes syntax-aware C# code extraction.
+Author Agent (Source-Grounded, Method-by-Method Unit Test Generator)
+====================================================================
+Builds generic, deterministic, token-budgeted C# xUnit prompts for both
+single-method generation and whole-file fallback/resolve passes, with targeted
+fallback prompts for compiler, namespace/type, NuGet, and runtime errors.
 """
 
-import os
 import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from testgen.chunker import (
+    MethodChunk,
     build_optimized_target_code,
     build_priority_blueprint,
+    detect_forbidden_libraries,
     extract_method_chunks,
     prioritize_methods,
 )
+from testgen.critic import CriticAgent
 from testgen.csharp_lexer import count_braces
 from testgen.logger import get_logger, log_ai_result_details, log_prompt_details
 from testgen.model_client import (
     CustomModelClient,
     ModelNotConfiguredError,
     ModelRateLimitError,
+    get_token_budget,
+    parse_bool_env,
+    parse_int_env,
 )
 
 
@@ -34,7 +41,6 @@ def extract_csharp_code(text: str) -> str:
     if not text or not text.strip():
         return ""
 
-    # 1. Prefer closed ```csharp / ```cs / ``` blocks; pick the largest block if multiple exist
     closed_blocks = re.findall(
         r"```(?:csharp|cs)?[ \t]*\r?\n([\s\S]*?)\r?\n```(?=[ \t]*(?:\r?\n|$))",
         text,
@@ -43,24 +49,20 @@ def extract_csharp_code(text: str) -> str:
     if closed_blocks:
         extracted = max(closed_blocks, key=lambda b: len(b.strip())).strip()
     else:
-        # Handle unclosed fence (e.g. response truncated at max_tokens) or single-line fence
         open_fence = re.search(r"```(?:csharp|cs)?[ \t]*\r?\n?([\s\S]*?)(?:```|$)", text, re.IGNORECASE)
         extracted = open_fence.group(1).strip() if open_fence else text.strip()
 
-    # 2. Strip any accidental leading/trailing fence remnants
     extracted = re.sub(r"^```(?:csharp|cs)?[ \t]*\r?\n?", "", extracted, flags=re.IGNORECASE)
     extracted = re.sub(r"\r?\n?```\s*$", "", extracted).strip()
 
-    # 3. Strip leading conversational text before the first C# token
     first_code = re.search(
-        r"^(?=\s*(?:using\s+[A-Za-z0-9_.]+|global\s+using\s+|namespace\s+[A-Za-z0-9_.]+|\[\s*(?:Fact|Theory|assembly|TestFixture|Collection)|#region|//|/\*))",
+        r"^(?=\s*(?:using\s+[A-Za-z0-9_.]+|global\s+using\s+|namespace\s+[A-Za-z0-9_.]+|\[\s*(?:Fact|Theory|InlineData|MemberData|Trait|assembly)|public\s+|private\s+|internal\s+|#region|//|/\*))",
         extracted,
         re.MULTILINE,
     )
     if first_code:
         extracted = extracted[first_code.start() :].strip()
 
-    # 4. Strip trailing non-C# commentary after the last closing brace
     last_brace = extracted.rfind("}")
     if last_brace != -1:
         after_brace = extracted[last_brace + 1 :].strip()
@@ -69,7 +71,6 @@ def extract_csharp_code(text: str) -> str:
         ):
             extracted = extracted[: last_brace + 1].strip()
 
-    # 5. Repair truncated output ONLY if code braces (excluding strings/comments) are unbalanced
     open_braces, close_braces = count_braces(extracted)
     if open_braces > close_braces:
         lines = extracted.splitlines()
@@ -90,56 +91,155 @@ def extract_csharp_code(text: str) -> str:
     return extracted.strip()
 
 
-def _parse_int_env(keys: List[str], default: int) -> int:
-    for k in keys:
-        raw = os.environ.get(k)
-        if raw:
-            try:
-                val = int(raw)
-                if val > 0:
-                    return val
-            except ValueError:
-                pass
-    return default
+def _truncate_block(text: str, max_chars: int, label: str = "trimmed") -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    trimmed = text[:max_chars]
+    if trimmed.count("```") % 2 == 1:
+        trimmed += "\n```"
+    return trimmed + f"\n// ... [{label}]"
+
+
+def _format_bounded_failures(critic_feedback: Dict[str, Any], is_method_mode: bool = False) -> str:
+    """Extracts and bounds compile errors or runtime test failures for refinement prompts."""
+    compile_errors = critic_feedback.get("compile_errors") or []
+    test_failures = critic_feedback.get("test_failures") or []
+
+    if is_method_mode:
+        max_failures = parse_int_env(["METHOD_REFINEMENT_MAX_FAILURES", "MAX_RUNTIME_FAILURES_IN_PROMPT"], 3)
+        max_trace_chars = parse_int_env(["METHOD_REFINEMENT_STACKTRACE_MAX_CHARS", "RUNTIME_FAILURE_MAX_CHARS"], 1200)
+    else:
+        max_failures = parse_int_env(["MAX_RUNTIME_FAILURES_IN_PROMPT", "METHOD_REFINEMENT_MAX_FAILURES"], 3)
+        max_trace_chars = parse_int_env(["RUNTIME_FAILURE_MAX_CHARS", "METHOD_REFINEMENT_STACKTRACE_MAX_CHARS"], 1200)
+
+    if compile_errors:
+        lines = [f"- {err[:max_trace_chars]}" for err in compile_errors[:15]]
+        return "Compiler Errors:\n" + "\n".join(lines)
+
+    if test_failures:
+        blocks = []
+        for idx, tf in enumerate(test_failures[:max_failures], 1):
+            clipped = tf[:max_trace_chars] + ("\n... [stack trace trimmed]" if len(tf) > max_trace_chars else "")
+            blocks.append(f"--- [Failure #{idx}] ---\n{clipped}")
+        return "\n\n".join(blocks)
+
+    return _truncate_block(
+        str(critic_feedback.get("feedback_message") or "Review failures and missing coverage."),
+        max_trace_chars * max(1, max_failures),
+        label="feedback trimmed",
+    )
+
+
+def _build_fallback_guidance(
+    failure_info: Dict[str, Any],
+    installed_packages: List[str],
+    allow_delete: bool,
+) -> str:
+    """Produces a targeted fallback prompt block based on the exact Critic failure category."""
+    category = failure_info.get("category", "")
+    missing_syms = failure_info.get("missing_symbols") or []
+    pkg_list = ", ".join(installed_packages) if installed_packages else "xunit, Moq, FluentAssertions"
+
+    if category == "COMPILE_NUGET_PACKAGE":
+        return (
+            "### FALLBACK RECOVERY — INSTALLED PACKAGES ONLY (CRITICAL):\n"
+            f"- Installed packages in `.Tests.csproj` / target project: `{pkg_list}`.\n"
+            "- Remove ALL references to uninstalled packages (NSubstitute, FakeItEasy, AutoFixture, Bogus, Shouldly, NUnit, MSTest).\n"
+            "- Rewrite mocks using ONLY `Moq` (`new Mock<IInterface>()`) and assertions using ONLY `FluentAssertions` or `Xunit.Assert`."
+        )
+
+    if category == "COMPILE_NAMESPACE_TYPE":
+        sym_hint = f" Missing symbol(s) reported: `{', '.join(missing_syms)}`." if missing_syms else ""
+        return (
+            "### FALLBACK RECOVERY — NAMESPACE & TYPE RESOLUTION (CRITICAL):\n"
+            f"- Compiler reported missing/ambiguous types (`CS0246`/`CS0103`/`CS0104`).{sym_hint}\n"
+            "- ONLY reference types present in the Verified Namespace Map, `System.*`, or the dependency contracts below.\n"
+            "- If a type name exists in multiple namespaces or is missing a `using`, use its exact fully qualified name (`Namespace.TypeName`) or include the exact `using Namespace;` at the top.\n"
+            "- NEVER invent helper classes, DTOs, or extension methods that do not exist in the scanned metadata."
+        )
+
+    if category == "COMPILE_SIGNATURE_CONTRACT":
+        return (
+            "### FALLBACK RECOVERY — CONSTRUCTOR, SIGNATURE & REQUIRED MEMBERS (CRITICAL):\n"
+            "- Compiler reported argument mismatch, missing member, or uninitialized `required` property (`CS1503`/`CS7036`/`CS1061`/`CS9035`).\n"
+            "- Re-read every constructor parameter list, `required` property, and method overload in the scanned contracts character-for-character.\n"
+            "- Pass the EXACT parameter types, counts, generics, and `CancellationToken` defaults.\n"
+            "- Initialize ALL `required` / `init` members on DTOs and entities inside object initializers."
+        )
+
+    if category == "COMPILE_SYNTAX":
+        return (
+            "### FALLBACK RECOVERY — SYNTAX & UNIQUE MEMBER NAMES:\n"
+            "- Ensure every `[Fact]` / `[Theory]` method has balanced `{}` braces, valid C# syntax, and a unique method name prefixed with the target method name."
+        )
+
+    if category == "RUNTIME_MOQ_ERROR":
+        return (
+            "### FALLBACK RECOVERY — MOQ SETUP & OVERLOAD ALIGNMENT:\n"
+            "- A Moq `.Setup(...)` failed at runtime.\n"
+            "- Never mock static extension methods, sealed types, DTOs, or non-virtual methods; mock the declared interface method called in source.\n"
+            "- Ensure `.ReturnsAsync(...)` matches `Task<T>`/`ValueTask<T>`, and `.Returns(Task.CompletedTask)` matches `Task`.\n"
+            "- Use Loose mocks (`new Mock<T>()`) unless strict verification is explicitly needed."
+        )
+
+    if category == "RUNTIME_NULL_OR_INIT":
+        return (
+            "### FALLBACK RECOVERY — NULL REFERENCE & FIXTURE INITIALIZATION:\n"
+            "- A runtime `NullReferenceException` / `TypeInitializationException` / `ArgumentNullException` occurred.\n"
+            "- Initialize all non-nullable properties, nested objects, collections, and mock return values BEFORE calling the method under test.\n"
+            "- For `DbContext`, always use a unique `Guid.NewGuid().ToString()` InMemory database name per test."
+        )
+
+    if category == "RUNTIME_ASSERTION_OR_LOGIC":
+        delete_rule = (
+            "- If an existing failing test asserts behavior NOT supported by the actual production source code (speculative validation/exception), DELETE or rewrite it to match the real code."
+            if allow_delete
+            else "- Rewrite failing assertions so they match the actual behavior implemented in the source code."
+        )
+        return (
+            "### FALLBACK RECOVERY — SOURCE-GROUNDED BEHAVIOR ALIGNMENT:\n"
+            "- Your test expectation disagreed with the production method's actual behavior.\n"
+            "- Trace the production method body line-by-line (conditions, return values, thrown exceptions).\n"
+            f"{delete_rule}"
+        )
+
+    if category == "NO_TESTS":
+        return (
+            "### FALLBACK RECOVERY — XUNIT TEST DISCOVERY:\n"
+            "- Zero tests were discovered. Ensure every test method is `public`, annotated with `[Fact]` or `[Theory]`, and lives directly inside the test class."
+        )
+
+    if category == "TIMEOUT":
+        return (
+            "### FALLBACK RECOVERY — TIMEOUT / DEADLOCK PREVENTION:\n"
+            "- Never block synchronously with `.Result` or `.Wait()`; always `await` async calls and keep loops/tokens bounded."
+        )
+
+    return ""
 
 
 class AuthorAgent:
     """
     Unit Test Author Agent.
-    Builds rich C# context prompts and delegates generation to `CustomModelClient`.
+    Builds generic, source-grounded C# prompts (method-by-method or whole-file fallback)
+    within strict token budgets and delegates generation to `CustomModelClient`.
     """
 
     SYSTEM_PROMPT = (
-        "You are an expert modern .NET (.NET 8 and .NET 10+) / C# (C# 12 / C# 14) Unit Test Engineer specializing in xUnit, Moq, and FluentAssertions.\n"
-        "Your task is to write comprehensive, production-grade unit tests for the provided C# file to achieve >= 90% code coverage.\n\n"
-        "Guidelines:\n"
-        "1. Frameworks & Naming: Use xUnit ([Fact], [Theory], [InlineData]), Moq (Mock<T>, It.IsAny<T>(), Setup, Verify), and FluentAssertions (.Should().Be(), .Should().ThrowAsync<T>(), .Should().NotBeNull()). Name the test class `public class <TargetFileNameWithoutExtension>Test`.\n"
-        "2. Modern C# (.NET 8 & .NET 10+ / C# 12 - C# 14):\n"
-        "   - PRIMARY CONSTRUCTORS: Target classes may use C# 12+ primary constructors. Instantiate them directly in test setups.\n"
-        "   - REQUIRED MEMBERS: If a class or DTO defines `required` properties or `init`-only setters, set ALL required members in object initializers to avoid CS9035.\n"
-        "   - COLLECTION EXPRESSIONS: Prefer modern C# collection expressions (`[]`, `[item1, item2]`) or standard collections when initializing lists/arrays.\n"
-        "   - TIMEPROVIDER: If the class injects `System.TimeProvider`, mock `new Mock<TimeProvider>()` with `.Setup(t => t.GetUtcNow()).Returns(...)`, or use `TimeProvider.System`.\n"
-        "   - FILE-SCOPED NAMESPACES & RAW STRING LITERALS: Supported cleanly.\n"
-        "3. NAMESPACE (CRITICAL): Use the exact test namespace provided in the prompt ('Test Namespace'). "
-        "Do NOT derive the test namespace from the source namespace or append '.Tests' manually.\n"
-        "4. Dependency Injection & Mocking:\n"
-        "   - Only mock interfaces or virtual/abstract methods. Never mock non-virtual methods, sealed classes, records, or DTOs.\n"
-        "   - STATIC EXTENSION METHODS (CRITICAL): Static C# extension methods cannot be mocked with Moq (NotSupportedException). Mock the underlying declared interface method instead.\n"
-        "   - METHOD OVERLOADS (CRITICAL): Match the exact parameter count and types called in the source code.\n"
-        "   - Async methods: use `.ReturnsAsync(...)` for Task<T>/ValueTask<T>, and `.Returns(Task.CompletedTask)` for Task. Use `It.IsAny<CancellationToken>()` for CancellationToken parameters.\n"
+        "You are a senior .NET 8 / .NET 10+ (C# 12 - C# 14) Unit Test Engineer using ONLY xUnit, Moq, and FluentAssertions.\n"
+        "Your goal is zero compile errors and high source-grounded branch/line coverage.\n\n"
+        "Non-Negotiable Rules:\n"
+        "1. STRICTLY ALLOWED PACKAGES: Use ONLY `Xunit` ([Fact], [Theory], [InlineData]), `Moq` (Mock<T>, It.IsAny<T>(), Setup, Verify), `FluentAssertions` (.Should()...), and types explicitly shown in the prompt or `System.*`. NEVER use NSubstitute, FakeItEasy, AutoFixture, Bogus, Shouldly, NUnit, or MSTest.\n"
+        "2. EXACT NAMESPACES & CONTRACTS: Never invent types, properties, constructors, or method overloads. Follow the Verified Namespace Map and dependency contracts character-for-character.\n"
+        "3. SOURCE-GROUNDED SCENARIOS ONLY: Write tests ONLY for execution paths, conditionals, null checks, and exceptions that actually exist in the provided source code. NEVER invent undocumented validation rules or exceptions.\n"
+        "4. MODERN C# SUPPORT: Handle primary constructors, `required` / `init` members (initialize all `required` properties), collection expressions (`[]`), `TimeProvider` mocks, and `global::System...` disambiguation if a local type shadows a BCL type.\n"
+        "5. MOCKING & EF CORE SAFETY:\n"
+        "   - Mock ONLY interfaces or virtual/abstract methods (never static extension methods, sealed classes, DTOs, or records).\n"
+        "   - Match exact overloads and async return types (`ReturnsAsync` for Task<T>, `Returns(Task.CompletedTask)` for Task, `It.IsAny<CancellationToken>()`).\n"
         "   - For `ILogger<T>`, use `Mock.Of<ILogger<T>>()` or `new Mock<ILogger<T>>()`.\n"
-        "   - For `HttpClient` / `IHttpClientFactory`, mock `HttpMessageHandler.Protected().Setup<Task<HttpResponseMessage>>(\"SendAsync\", ...)`.\n"
-        "5. DbContext & EF Core Entities (if applicable):\n"
-        "   - Use `DbContextOptionsBuilder<TContext>().UseInMemoryDatabase(Guid.NewGuid().ToString())` per test.\n"
-        "   - Initialize ALL `required` and non-nullable properties and navigation collections.\n"
-        "6. ASP.NET Core & Web APIs (if applicable):\n"
-        "   - For MVC `Controller` classes returning `View()`, `RedirectToAction()`, or using `TempData`/`ModelState`, configure `ControllerContext` with `DefaultHttpContext` and `TempDataDictionary`.\n"
-        "7. Factory Methods & Private Constructors: Use static factory methods when constructors are private.\n"
-        "8. High Coverage & Edge Cases: Cover happy paths, null/invalid arguments, empty collections, exception flows, and every conditional branch.\n"
-        "9. Type Name Disambiguation: If a local type shadows a BCL type (e.g. `Process`, `Timer`, `Task`), use `global::System...`.\n"
-        "10. Large Files & Refinement: Organize large test suites with `#region <FunctionName> Tests` blocks. During refinement, PRESERVE all existing passing tests.\n"
-        "11. Output Format: Return ONLY valid, complete C# code within a single ```csharp ... ``` code block with balanced braces.\n"
-        "12. IDisposable & Finalizers Safety: Never throw inside `Dispose(bool disposing)` when `disposing == false`; call `GC.SuppressFinalize(this)` in mock/subclass constructors."
+        "   - For `DbContext`, use `DbContextOptionsBuilder<TContext>().UseInMemoryDatabase(Guid.NewGuid().ToString())` per test.\n"
+        "   - Never throw from finalizers / `Dispose(false)`.\n"
+        "6. OUTPUT FORMAT: Return ONLY valid C# code inside ONE ```csharp ... ``` code block with balanced braces and zero commentary."
     )
 
     def __init__(
@@ -149,9 +249,229 @@ class AuthorAgent:
         model_client: Optional[CustomModelClient] = None,
     ):
         self.logger = get_logger()
-        self.provider = provider or "custom"
-        self.model_client = model_client or CustomModelClient(model_name=model_name)
+        self.model_client = model_client or CustomModelClient(model_name=model_name, provider=provider)
+        self.provider = provider or self.model_client.provider_name
         self.model_name = model_name or self.model_client.model_name
+
+    def _fit_prompt_to_token_budget(
+        self,
+        system_prompt: str,
+        build_user_prompt_fn: Any,
+        section_values: Dict[str, str],
+        max_output_tokens: int,
+    ) -> Dict[str, Any]:
+        """
+        Progressively trims lower-priority sections (`memory`, `dependencies`, `existing_test`, `failures`)
+        so `system_prompt + user_prompt` fits cleanly within the `.env` token budget.
+        """
+        budget = get_token_budget(requested_output_tokens=max_output_tokens)
+        max_input_tokens = budget["max_input_tokens"]
+
+        user_prompt = build_user_prompt_fn(section_values)
+        est_tokens = int((len(system_prompt) + len(user_prompt)) / 3.5)
+
+        trim_order = [
+            ("memory", 800, "Iteration memory trimmed for token budget"),
+            ("dependencies", 2500, "Dependencies trimmed to fit CONTEXT_LIMIT"),
+            ("existing_test", 4000, "Existing test trimmed for token budget"),
+            ("dependencies", 1000, "Dependencies heavily trimmed for token budget"),
+            ("failures", 1200, "Failure details trimmed for token budget"),
+        ]
+
+        for key, min_keep, note in trim_order:
+            if est_tokens <= max_input_tokens:
+                break
+            cur_val = section_values.get(key, "")
+            if not cur_val or len(cur_val) <= min_keep:
+                continue
+            excess_chars = int((est_tokens - max_input_tokens) * 3.5) + 400
+            new_len = max(min_keep, len(cur_val) - excess_chars)
+            if new_len < len(cur_val):
+                section_values[key] = _truncate_block(cur_val, new_len, label=note)
+                user_prompt = build_user_prompt_fn(section_values)
+                est_tokens = int((len(system_prompt) + len(user_prompt)) / 3.5)
+                self.logger.info(
+                    f"   [CONTEXT LIMIT] Trimmed `{key}` section to fit budget ({est_tokens}/{max_input_tokens} input tokens)."
+                )
+
+        # Compatibility fallback for unit tests checking `[Dependencies trimmed to fit CONTEXT_LIMIT]`
+        if est_tokens > max_input_tokens and section_values.get("dependencies"):
+            excess_chars = int((est_tokens - max_input_tokens) * 3.5) + 400
+            avail = max(1000, len(section_values["dependencies"]) - excess_chars)
+            section_values["dependencies"] = _truncate_block(
+                section_values["dependencies"],
+                avail,
+                label="Dependencies trimmed to fit CONTEXT_LIMIT",
+            )
+            user_prompt = build_user_prompt_fn(section_values)
+            est_tokens = int((len(system_prompt) + len(user_prompt)) / 3.5)
+
+        return {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "est_tokens": est_tokens,
+            "context_limit": budget["context_window"],
+            "max_tokens": budget["max_output_tokens"],
+        }
+
+    def build_method_prompts(
+        self,
+        file_context: Dict[str, Any],
+        entry_chunk: MethodChunk,
+        helper_chunks: List[MethodChunk],
+        method_dep_context: Dict[str, Any],
+        fixture_preamble: str,
+        current_region_code: str = "",
+        critic_feedback: Optional[Dict[str, Any]] = None,
+        memory_prompt: Optional[str] = None,
+        installed_packages: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Constructs a tightly scoped prompt targeting ONE entry method (`entry_chunk`),
+        its required local helpers, and ONLY its relevant dependency/namespace contracts.
+        """
+        file_name = file_context["file_name"]
+        source_ns = file_context.get("namespace") or "Global"
+        test_ns = file_context.get("test_namespace") or f"{source_ns}.Tests"
+        stem = Path(file_name).stem
+        class_summary = file_context.get("class_structure_summary", "")
+
+        is_refinement = bool(critic_feedback and current_region_code.strip())
+        dep_max_chars = (
+            parse_int_env(["METHOD_REFINEMENT_DEPENDENCY_MAX_CHARS", "MAX_CONTEXT_CHARS"], 6000)
+            if is_refinement
+            else parse_int_env(["MAX_CONTEXT_CHARS"], 13500)
+        )
+        source_max_chars = (
+            parse_int_env(["REFINEMENT_TARGET_SOURCE_MAX_CHARS", "METHOD_BATCH_MAX_SOURCE_CHARS"], 11000)
+            if is_refinement
+            else parse_int_env(["METHOD_BATCH_MAX_SOURCE_CHARS", "TARGET_SOURCE_MAX_CHARS"], 10000)
+        )
+        fixture_max_chars = parse_int_env(["METHOD_REFINEMENT_FIXTURE_MAX_CHARS", "EXISTING_TEST_MAX_CHARS"], 8000)
+        existing_max_chars = parse_int_env(["EXISTING_TEST_MAX_CHARS"], 16000)
+
+        max_tests = (
+            parse_int_env(["METHOD_MAX_TESTS_REFINEMENT"], 6)
+            if is_refinement
+            else parse_int_env(["METHOD_MAX_TESTS_INITIAL"], 6)
+        )
+        pref_min = parse_int_env(["METHOD_PREFERRED_TESTS_MIN"], 3)
+        pref_max = parse_int_env(["METHOD_PREFERRED_TESTS_MAX"], 5)
+        grounded_only = parse_bool_env("METHOD_REQUIRE_SOURCE_GROUNDED_SCENARIOS", True)
+        allow_delete = parse_bool_env("METHOD_REFINEMENT_ALLOW_DELETE", True)
+
+        method_out_tokens = parse_int_env(["METHOD_BATCH_MAX_OUTPUT_TOKENS", "MAX_OUTPUT_TOKENS"], 8500)
+
+        # Method source + transitive local helpers
+        source_parts = [
+            f"// === TARGET ENTRY METHOD (Lines {entry_chunk.start_line}-{entry_chunk.end_line}) ===",
+            entry_chunk.full_text.strip(),
+        ]
+        if helper_chunks:
+            source_parts.append("\n// === TRANSITIVELY CALLED LOCAL HELPER METHODS IN SAME CLASS ===")
+            for h in helper_chunks:
+                source_parts.append(f"// Helper Lines {h.start_line}-{h.end_line}\n{h.full_text.strip()}")
+        method_source_block = _truncate_block("\n\n".join(source_parts), source_max_chars, label="method source trimmed")
+
+        # Namespace map + dependencies
+        ns_map = method_dep_context.get("namespace_map") or "No external project types required."
+        deps_raw = method_dep_context.get("formatted_dependencies_context") or "No internal dependencies needed."
+        deps_block = _truncate_block(deps_raw, dep_max_chars, label="Dependencies trimmed")
+
+        pkg_list = installed_packages or ["xunit", "Moq", "FluentAssertions"]
+        fixture_block = _truncate_block(fixture_preamble.strip(), fixture_max_chars, label="fixture trimmed")
+
+        failures_block = ""
+        fallback_block = ""
+        uncovered_note = ""
+        if critic_feedback:
+            failures_block = _format_bounded_failures(critic_feedback, is_method_mode=True)
+            failure_info = CriticAgent.classify_failure(critic_feedback)
+            fallback_block = _build_fallback_guidance(failure_info, pkg_list, allow_delete=allow_delete)
+            m_uncov = critic_feedback.get("method_uncovered_lines") or critic_feedback.get("uncovered_lines") or []
+            if m_uncov:
+                method_span_uncov = [ln for ln in m_uncov if entry_chunk.start_line <= ln <= entry_chunk.end_line]
+                if method_span_uncov:
+                    uncovered_note = f"Uncovered line numbers inside `{entry_chunk.name}`: {', '.join(map(str, method_span_uncov[:20]))}"
+
+        gen_part = entry_chunk.generics or ""
+        entry_sig = f"{entry_chunk.modifiers} {entry_chunk.return_type} {entry_chunk.name}{gen_part}({entry_chunk.params})".strip()
+
+        planning_rules = [
+            f"- Target ONLY the single entry method: `{entry_sig}`.",
+            f"- Aim for {pref_min}-{pref_max} focused tests when branches are simple (hard maximum: {max_tests} tests for this method).",
+            f"- Name every test `{entry_chunk.name}_<Scenario>_<ExpectedOutcome>` so names never collide across methods.",
+            "- Output ONLY the `[Fact]` / `[Theory]` test methods (plus any extra `using ...;` lines at the top if genuinely missing) — Python will automatically insert them into `#region` inside `" + f"{stem}Test`.",
+            f"- Use ONLY installed packages: `{', '.join(pkg_list)}`.",
+        ]
+        if grounded_only:
+            planning_rules.append(
+                "- SOURCE-GROUNDED REQUIREMENT: Test ONLY branches, null checks, and `throw` statements actually visible in the method code below. Do NOT invent unimplemented ArgumentNullException/validation checks."
+            )
+
+        static_header = "\n".join([
+            f"## Single-Method Test Task: `{file_name}` -> `{entry_chunk.name}`",
+            f"Source Namespace: `{source_ns}` | Test Namespace: `{test_ns}` | Test Class: `public class {stem}Test`",
+            f"Method Complexity: {entry_chunk.branch_count} branch(es) | Async: {entry_chunk.has_async} | Try/Catch: {entry_chunk.has_try_catch} | Throws: {entry_chunk.has_throw}",
+            "",
+            "### Target Class Structure (Constructors, Fields & Properties from Scan):",
+            class_summary or f"- Class: `{stem}`",
+            "",
+            "### Verified Namespace Map (Exact `using` Directives for Referenced Types):",
+            ns_map,
+            "",
+            "### Existing Test Class Preamble (Already Defined — Reuse Existing Mock Fields / `CreateSut()` If Present):",
+            f"```csharp\n{fixture_block}\n```",
+            "",
+            "### Production Method & Local Helpers Under Test:",
+            f"```csharp\n{method_source_block}\n```",
+            "",
+            "### Source-Grounded Test Planning Rules:",
+            "\n".join(planning_rules),
+        ])
+
+        existing_region_clipped = _truncate_block(current_region_code.strip(), existing_max_chars, label="existing tests trimmed") if current_region_code.strip() else ""
+
+        sections = {
+            "dependencies": deps_block,
+            "memory": (memory_prompt or "").strip(),
+            "failures": failures_block,
+            "existing_test": existing_region_clipped,
+        }
+
+        def assemble(vals: Dict[str, str]) -> str:
+            parts = [
+                static_header,
+                "\n### Method-Specific Dependency Contracts (Interfaces, DTOs, Models, Enums):\n" + vals["dependencies"],
+            ]
+            if vals["memory"]:
+                parts.append("\n---\n" + vals["memory"])
+            if critic_feedback:
+                parts.append("\n---\n## CRITIC FEEDBACK FOR THIS METHOD:")
+                parts.append(f"Status: {critic_feedback.get('status')} | Overall File Coverage: {critic_feedback.get('coverage_pct', 0.0):.1f}%")
+                if uncovered_note:
+                    parts.append(uncovered_note)
+                if vals["failures"]:
+                    parts.append(vals["failures"])
+                if fallback_block:
+                    parts.append("\n" + fallback_block)
+                if vals["existing_test"]:
+                    parts.append("\n### Current `#region` Tests to Repair/Extend:\n```csharp\n" + vals["existing_test"] + "\n```")
+                parts.append(
+                    f"\nReturn the COMPLETE updated `[Fact]`/`[Theory]` test methods for `{entry_chunk.name}` (maximum {max_tests} tests) inside ONE ```csharp ... ``` block."
+                )
+            else:
+                parts.append(
+                    f"\nGenerate the complete, compilable xUnit test methods for `{entry_chunk.name}` now inside ONE ```csharp ... ``` block."
+                )
+            return "\n".join(parts)
+
+        return self._fit_prompt_to_token_budget(
+            system_prompt=self.SYSTEM_PROMPT,
+            build_user_prompt_fn=assemble,
+            section_values=sections,
+            max_output_tokens=method_out_tokens,
+        )
 
     def build_prompts(
         self,
@@ -159,13 +479,16 @@ class AuthorAgent:
         critic_feedback: Optional[Dict[str, Any]] = None,
         previous_code: Optional[str] = None,
         memory_prompt: Optional[str] = None,
+        installed_packages: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Constructs the system and user prompts with token-budgeted dependencies."""
+        """Constructs the whole-file prompt (used for fallback full-class repair, final resolve pass, and direct compatibility)."""
         file_name = context["file_name"]
         source_code = context["source_code"]
         source_namespace = context.get("namespace") or "Tests"
         test_namespace = context.get("test_namespace", f"{source_namespace}.Tests")
         dependencies_context = context.get("formatted_dependencies_context", "No additional dependencies.")
+        namespace_map = context.get("namespace_map") or ""
+        class_summary = context.get("class_structure_summary") or ""
 
         main_type_name = context["types"][0]["name"] if context.get("types") else None
         method_chunks = context.get("method_chunks") or extract_method_chunks(source_code, class_name=main_type_name)
@@ -180,103 +503,101 @@ class AuthorAgent:
         priority_blueprint = build_priority_blueprint(prioritized_chunks)
 
         is_refinement = bool(critic_feedback and previous_code)
+        target_source_cap = (
+            parse_int_env(["REFINEMENT_TARGET_SOURCE_MAX_CHARS", "TARGET_SOURCE_MAX_CHARS"], 11000)
+            if is_refinement
+            else parse_int_env(["TARGET_SOURCE_MAX_CHARS"], 19000)
+        )
         optimized_source_code = build_optimized_target_code(
             source_code,
             prioritized_chunks,
             focus_mode=is_refinement,
+            max_chars=target_source_cap,
         )
 
-        critical_targets = [c.name for c in prioritized_chunks if c.priority_score >= 4]
-        if critical_targets:
-            self.logger.info(f"   [CHUNKER] Priority method targets for {file_name}: {', '.join(critical_targets)}")
+        dep_cap = (
+            parse_int_env(["METHOD_REFINEMENT_DEPENDENCY_MAX_CHARS", "MAX_CONTEXT_CHARS"], 6000)
+            if is_refinement
+            else parse_int_env(["MAX_CONTEXT_CHARS"], 13500)
+        )
+        existing_cap = parse_int_env(["EXISTING_TEST_MAX_CHARS"], 16000)
+        out_tokens = parse_int_env(["MAX_OUTPUT_TOKENS", "MAX_TOKENS"], 9000)
+        pkg_list = installed_packages or ["xunit", "Moq", "FluentAssertions"]
+        allow_delete = parse_bool_env("METHOD_REFINEMENT_ALLOW_DELETE", True)
 
-        is_large_file = len(prioritized_chunks) > 4 or len(source_code) > 6000
-
-        header_section = "\n".join([
+        header_lines = [
             f"## Target File to Test: `{file_name}`",
             f"Source Namespace: `{source_namespace}`",
-            f"Test Namespace (USE THIS EXACTLY): `{test_namespace}`\n",
-            "### Priority Coverage Plan (Target Functions to Cover):\n" + (priority_blueprint or "Cover all public methods.") + "\n",
-        ])
+            f"Test Namespace (USE THIS EXACTLY): `{test_namespace}`",
+            f"Allowed Installed Packages: `{', '.join(pkg_list)}`",
+            "",
+            "### Priority Coverage Plan (Target Functions to Cover):\n" + (priority_blueprint or "Cover all public methods."),
+        ]
+        if class_summary:
+            header_lines.append("\n### Target Class Structure:\n" + class_summary)
+        if namespace_map:
+            header_lines.append("\n### Verified Namespace Map:\n" + namespace_map)
+
+        header_section = "\n".join(header_lines) + "\n"
         target_code_section = f"### Target File Source Code:\n```csharp\n{optimized_source_code}\n```\n"
-        deps_section = f"### Context & Resolved Dependencies (DTOs, Interfaces to Mock, Enums, DbContext):\n{dependencies_context}\n"
 
-        extra_sections: List[str] = []
-        if is_large_file:
-            extra_sections.append(
-                "### LARGE FILE NOTICE - SPLIT FUNCTION-BY-FUNCTION:\n"
-                "This target class has multiple functions. Structure your unit tests function-by-function using `#region <FunctionName> Tests` blocks.\n"
-                "Prioritize writing test methods for the highest-priority functions listed above. Keep all tests modular and self-contained.\n"
-            )
+        failures_block = _format_bounded_failures(critic_feedback, is_method_mode=False) if critic_feedback else ""
+        fallback_block = (
+            _build_fallback_guidance(CriticAgent.classify_failure(critic_feedback), pkg_list, allow_delete=allow_delete)
+            if critic_feedback
+            else ""
+        )
+        clean_prev = _truncate_block(extract_csharp_code(previous_code), existing_cap, label="Existing test trimmed") if previous_code else ""
 
-        if memory_prompt:
-            extra_sections.extend(["---", memory_prompt])
-
-        if is_refinement:
-            clean_previous_code = extract_csharp_code(previous_code) if previous_code else ""
-            extra_sections.extend([
-                "---",
-                "## CRITIC FEEDBACK & EXISTING TEST CODE TO REFINE:",
-                f"Status: {critic_feedback.get('status')}",
-                f"Coverage achieved so far: {critic_feedback.get('coverage_pct', 0.0):.1f}%\n",
-                f"Issues / Failure Details / Missing Lines:\n{critic_feedback.get('feedback_message', 'Please review and fix errors.')}\n",
-                "### Existing Test Code:\n```csharp\n" + clean_previous_code + "\n```\n",
-                "Please fix the compiler errors / failing tests and add missing test methods for uncovered branches. Preserve all existing working tests and output the COMPLETE updated C# test file.",
-            ])
-        else:
-            extra_sections.append(
-                "Generate the complete C# xUnit test file for this class now. Cover the high-priority methods first."
-            )
-
-        context_limit = _parse_int_env(["CONTEXT_LIMIT", "MAX_CONTEXT_TOKENS"], 32768)
-        max_tokens_val = _parse_int_env(["MAX_OUTPUT_TOKENS", "MAX_TOKENS"], 16384)
-
-        def assemble(dep_sec: str) -> str:
-            return "\n".join([header_section, target_code_section, dep_sec, *extra_sections])
-
-        user_prompt = assemble(deps_section)
-        est_tokens = int((len(self.SYSTEM_PROMPT) + len(user_prompt)) / 3.5)
-
-        if est_tokens > context_limit and dependencies_context:
-            excess_chars = int((est_tokens - context_limit) * 3.5)
-            available_dep_chars = max(1000, len(dependencies_context) - excess_chars)
-            if len(dependencies_context) > available_dep_chars:
-                trimmed_deps = dependencies_context[:available_dep_chars]
-                if trimmed_deps.count("```") % 2 == 1:
-                    trimmed_deps += "\n```"
-                trimmed_deps += "\n\n// ... [Dependencies trimmed to fit CONTEXT_LIMIT]"
-                deps_section = f"### Context & Resolved Dependencies (DTOs, Interfaces to Mock, Enums, DbContext):\n{trimmed_deps}\n"
-                user_prompt = assemble(deps_section)
-                est_tokens = int((len(self.SYSTEM_PROMPT) + len(user_prompt)) / 3.5)
-                self.logger.info(f"   [CONTEXT LIMIT] Trimmed prompt dependencies to fit CONTEXT_LIMIT={context_limit} tokens.")
-
-        return {
-            "system_prompt": self.SYSTEM_PROMPT,
-            "user_prompt": user_prompt,
-            "est_tokens": est_tokens,
-            "context_limit": context_limit,
-            "max_tokens": max_tokens_val,
+        sections = {
+            "dependencies": _truncate_block(dependencies_context, dep_cap, label="Dependencies trimmed to MAX_CONTEXT_CHARS"),
+            "memory": (memory_prompt or "").strip(),
+            "failures": failures_block,
+            "existing_test": clean_prev,
         }
 
-    def generate_tests(
-        self,
-        context: Dict[str, Any],
-        critic_feedback: Optional[Dict[str, Any]] = None,
-        previous_code: Optional[str] = None,
-        iteration: int = 1,
-        memory_prompt: Optional[str] = None,
-    ) -> str:
-        """
-        Generates or refines unit test code for the target C# file using `CustomModelClient`.
-        """
-        file_name = context["file_name"]
-        prompt_bundle = self.build_prompts(
-            context=context,
-            critic_feedback=critic_feedback,
-            previous_code=previous_code,
-            memory_prompt=memory_prompt,
+        def assemble(vals: Dict[str, str]) -> str:
+            parts = [
+                header_section,
+                target_code_section,
+                "### Context & Resolved Dependencies (DTOs, Interfaces to Mock, Enums, DbContext):\n" + vals["dependencies"] + "\n",
+            ]
+            if vals["memory"]:
+                parts.extend(["---", vals["memory"]])
+            if is_refinement and critic_feedback:
+                parts.extend([
+                    "---",
+                    "## CRITIC FEEDBACK & EXISTING TEST CODE TO REFINE:",
+                    f"Status: {critic_feedback.get('status')}",
+                    f"Coverage achieved so far: {critic_feedback.get('coverage_pct', 0.0):.1f}%",
+                ])
+                if vals["failures"]:
+                    parts.append("\n" + vals["failures"])
+                if fallback_block:
+                    parts.append("\n" + fallback_block)
+                if vals["existing_test"]:
+                    parts.append("\n### Existing Test Code:\n```csharp\n" + vals["existing_test"] + "\n```\n")
+                parts.append(
+                    "Fix the compiler/runtime failures and cover missing uncovered lines. Preserve passing tests (deleting only speculative/broken tests if unsupported by source) and output the COMPLETE updated C# test file."
+                )
+            else:
+                parts.append("Generate the complete C# xUnit test file for this class now. Cover the high-priority methods first.")
+            return "\n".join(parts)
+
+        return self._fit_prompt_to_token_budget(
+            system_prompt=self.SYSTEM_PROMPT,
+            build_user_prompt_fn=assemble,
+            section_values=sections,
+            max_output_tokens=out_tokens,
         )
 
+    def _call_model_and_extract(
+        self,
+        log_label: str,
+        iteration: int,
+        prompt_bundle: Dict[str, Any],
+        response_contract: str = "complete_file",
+    ) -> str:
         system_prompt = prompt_bundle["system_prompt"]
         user_prompt = prompt_bundle["user_prompt"]
         est_tokens = prompt_bundle["est_tokens"]
@@ -289,7 +610,7 @@ class AuthorAgent:
         )
 
         log_prompt_details(
-            target_file=file_name,
+            target_file=log_label,
             iteration=iteration,
             model_name=self.model_name,
             provider=self.provider,
@@ -298,14 +619,25 @@ class AuthorAgent:
             est_tokens=est_tokens,
         )
 
-        response = self.model_client.generate(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model=self.model_name,
-            temperature=0.1,
-            max_tokens=max_tokens_val,
-            timeout=self.model_client.default_timeout,
-        )
+        try:
+            response = self.model_client.generate(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                model=self.model_name,
+                temperature=0.1,
+                max_tokens=max_tokens_val,
+                timeout=self.model_client.default_timeout,
+                response_contract=response_contract,
+            )
+        except TypeError:
+            response = self.model_client.generate(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                model=self.model_name,
+                temperature=0.1,
+                max_tokens=max_tokens_val,
+                timeout=self.model_client.default_timeout,
+            )
 
         if response.finish_reason == "length":
             self.logger.warning(
@@ -316,8 +648,12 @@ class AuthorAgent:
         raw_content = response.content or ""
         extracted_code = extract_csharp_code(raw_content)
 
+        bad_libs = detect_forbidden_libraries(extracted_code)
+        if bad_libs:
+            self.logger.warning(f"   [GUARDRAIL] Detected disallowed library usage in AI output: {', '.join(bad_libs)}")
+
         log_ai_result_details(
-            target_file=file_name,
+            target_file=log_label,
             iteration=iteration,
             model_name=response.model or self.model_name,
             provider=self.provider,
@@ -328,6 +664,63 @@ class AuthorAgent:
         )
 
         return extracted_code
+
+    def generate_method_tests(
+        self,
+        file_context: Dict[str, Any],
+        entry_chunk: MethodChunk,
+        helper_chunks: List[MethodChunk],
+        method_dep_context: Dict[str, Any],
+        fixture_preamble: str,
+        current_region_code: str = "",
+        critic_feedback: Optional[Dict[str, Any]] = None,
+        iteration: int = 1,
+        memory_prompt: Optional[str] = None,
+        installed_packages: Optional[List[str]] = None,
+    ) -> str:
+        """Generates or repairs `[Fact]`/`[Theory]` unit tests for a single entry method."""
+        prompt_bundle = self.build_method_prompts(
+            file_context=file_context,
+            entry_chunk=entry_chunk,
+            helper_chunks=helper_chunks,
+            method_dep_context=method_dep_context,
+            fixture_preamble=fixture_preamble,
+            current_region_code=current_region_code,
+            critic_feedback=critic_feedback,
+            memory_prompt=memory_prompt,
+            installed_packages=installed_packages,
+        )
+        log_label = f"{Path(file_context['file_name']).stem}_{entry_chunk.region_key}.cs"
+        return self._call_model_and_extract(
+            log_label,
+            iteration,
+            prompt_bundle,
+            response_contract="method_tests",
+        )
+
+    def generate_tests(
+        self,
+        context: Dict[str, Any],
+        critic_feedback: Optional[Dict[str, Any]] = None,
+        previous_code: Optional[str] = None,
+        iteration: int = 1,
+        memory_prompt: Optional[str] = None,
+        installed_packages: Optional[List[str]] = None,
+    ) -> str:
+        """Generates or refines unit test code for the whole target C# file."""
+        prompt_bundle = self.build_prompts(
+            context=context,
+            critic_feedback=critic_feedback,
+            previous_code=previous_code,
+            memory_prompt=memory_prompt,
+            installed_packages=installed_packages,
+        )
+        return self._call_model_and_extract(
+            context["file_name"],
+            iteration,
+            prompt_bundle,
+            response_contract="complete_file",
+        )
 
 
 __all__ = [

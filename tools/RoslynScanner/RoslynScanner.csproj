@@ -1,15 +1,24 @@
 <Project Sdk="Microsoft.NET.Sdk">
-
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <RollForward>Major</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <RoslynBinariesPath>$(MSBuildSDKsPath)\..\Roslyn\bincore</RoslynBinariesPath>
   </PropertyGroup>
-
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
+    <Reference Include="Microsoft.CodeAnalysis">
+      <HintPath>$(RoslynBinariesPath)\Microsoft.CodeAnalysis.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Microsoft.CodeAnalysis.CSharp">
+      <HintPath>$(RoslynBinariesPath)\Microsoft.CodeAnalysis.CSharp.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
   </ItemGroup>
-
+  <Target Name="ValidateRoslynAssemblies" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(RoslynBinariesPath)\Microsoft.CodeAnalysis.dll')" Text="Microsoft.CodeAnalysis.dll was not found at $(RoslynBinariesPath)." />
+    <Error Condition="!Exists('$(RoslynBinariesPath)\Microsoft.CodeAnalysis.CSharp.dll')" Text="Microsoft.CodeAnalysis.CSharp.dll was not found at $(RoslynBinariesPath)." />
+  </Target>
 </Project>

@@ -366,8 +366,8 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
 
             try:
                 req_project_name = str(body.get("project_name") or "")
-                provider = str(body.get("provider") or "custom")
-                model_name = str(body.get("model") or os.environ.get("CUSTOM_MODEL_NAME", "custom-model"))
+                provider = str(body.get("provider") or os.environ.get("MODEL_PROVIDER", "custom"))
+                model_name = body.get("model") or None
                 target_cov = float(body.get("coverage", 90.0))
                 max_retries = int(body.get("retries", 4))
             except (TypeError, ValueError) as e:
@@ -447,8 +447,8 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                 force = bool(body.get("force", False))
                 coverage = float(body.get("coverage", 90.0))
                 retries = int(body.get("retries", 4))
-                provider = str(body.get("provider") or "custom")
-                model_name = str(body.get("model") or os.environ.get("CUSTOM_MODEL_NAME", "custom-model"))
+                provider = str(body.get("provider") or os.environ.get("MODEL_PROVIDER", "custom"))
+                model_name = str(body.get("model") or "")
             except (TypeError, ValueError) as e:
                 self._send_error(f"Invalid batch parameter: {e}", 400)
                 return
@@ -462,11 +462,12 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                 "-u",
                 "batch_generate.py",
                 "--provider", provider,
-                "--model", model_name,
                 "--concurrency", str(concurrency),
                 "--coverage", str(coverage),
                 "--retries", str(retries),
             ]
+            if model_name:
+                cmd.extend(["--model", model_name])
             if proj_name != "ALL":
                 cmd.extend(["--project", proj_name])
             else:

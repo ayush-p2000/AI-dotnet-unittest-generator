@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Set
 
 from testgen.dotnet import (
     get_base_tfm,
@@ -22,16 +22,18 @@ from testgen.dotnet import (
     select_supported_tfm,
 )
 from testgen.logger import get_logger
+from testgen.model_client import parse_float_env
 
 TFM_RE = re.compile(r"<TargetFramework>\s*([^<\s]+)\s*</TargetFramework>", re.IGNORECASE)
 TFMS_RE = re.compile(r"<TargetFrameworks>\s*([^<\s]+)\s*</TargetFrameworks>", re.IGNORECASE)
 
 
-def run(cmd: List[str], cwd: Optional[Path] = None, timeout: float = 180.0) -> subprocess.CompletedProcess:
+def run(cmd: List[str], cwd: Optional[Path] = None, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
     logger = get_logger()
     cmd = list(cmd)
     if cmd and cmd[0] == "dotnet":
         cmd[0] = get_dotnet_cmd()
+    effective_timeout = timeout if timeout is not None else parse_float_env(["DOTNET_COMMAND_TIMEOUT"], 300.0)
     logger.info(f"$ {' '.join(cmd)}")
     result = subprocess.run(
         cmd,
@@ -40,7 +42,7 @@ def run(cmd: List[str], cwd: Optional[Path] = None, timeout: float = 180.0) -> s
         text=True,
         encoding="utf-8",
         errors="ignore",
-        timeout=timeout,
+        timeout=effective_timeout,
     )
     if result.stdout.strip():
         logger.info(result.stdout.strip())
@@ -237,30 +239,85 @@ def add_package_if_missing(test_csproj: Path, package_name: str, version: Option
         logger.info(f"Package {package_name} already referenced in {test_csproj.name}")
         return
 
+    restore_timeout = parse_float_env(["DOTNET_RESTORE_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
     cmd = ["dotnet", "add", str(test_csproj), "package", package_name]
     if version:
         cmd.extend(["--version", version])
     try:
-        run(cmd)
+        run(cmd, timeout=restore_timeout)
     except RuntimeError as e:
         logger.warning(f"Warning: Failed to add package {package_name}: {e}")
+        # Offline/restricted Artifactory fallback: try `--no-restore` if package isn't already listed
+        try:
+            cmd_offline = list(cmd) + ["--no-restore"]
+            run(cmd_offline, timeout=restore_timeout)
+            logger.info(f"Added {package_name} with --no-restore fallback; restore will resolve from local cache/NuGet.config.")
+        except RuntimeError:
+            pass
+
+
+def get_installed_test_packages(test_csproj: Path, main_csproj: Optional[Path] = None) -> List[str]:
+    """Reads actual installed PackageReference and FrameworkReference names for prompt grounding."""
+    packages: List[str] = []
+    seen: Set[str] = set()
+    for p in [test_csproj, main_csproj]:
+        if not p or not p.exists():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="ignore")
+            for inc in re.findall(r'<(?:PackageReference|FrameworkReference)\s+[^>]*Include="([^"]+)"', text, re.IGNORECASE):
+                key = inc.strip()
+                if key and key.lower() not in seen:
+                    seen.add(key.lower())
+                    packages.append(key)
+        except Exception:
+            pass
+    return packages
+
+
+def _collect_transitive_csproj_paths(main_csproj: Path) -> List[Path]:
+    """BFS over all `<ProjectReference>` chains starting from `main_csproj`."""
+    visited: Set[Path] = set()
+    ordered: List[Path] = []
+    queue: List[Path] = [main_csproj.resolve()]
+
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited or not cur.exists():
+            continue
+        visited.add(cur)
+        ordered.append(cur)
+        try:
+            text = cur.read_text(encoding="utf-8-sig", errors="ignore")
+            for rel in re.findall(r'<ProjectReference\s+[^>]*Include="([^"]+)"', text, re.IGNORECASE):
+                nxt = (cur.parent / rel).resolve()
+                if nxt.exists() and nxt not in visited:
+                    queue.append(nxt)
+        except Exception:
+            pass
+    return ordered
 
 
 def get_efcore_version(main_csproj: Path, tfm: str) -> Optional[str]:
-    text = main_csproj.read_text(encoding="utf-8-sig", errors="ignore")
-    if "Microsoft.EntityFrameworkCore" not in text and "Npgsql.EntityFrameworkCore" not in text:
-        return None
+    for csproj in _collect_transitive_csproj_paths(main_csproj):
+        try:
+            text = csproj.read_text(encoding="utf-8-sig", errors="ignore")
+        except Exception:
+            continue
+        if "Microsoft.EntityFrameworkCore" not in text and "Npgsql.EntityFrameworkCore" not in text:
+            continue
 
-    m = re.search(r'Include="Microsoft\.EntityFrameworkCore(?:\.[\w]+)?"\s+Version="([^"]+)"', text)
-    if m:
-        ver_major = m.group(1).split(".")[0]
-        if ver_major.isdigit() and (int(ver_major) == 8 or int(ver_major) >= 10):
-            return f"{ver_major}.*"
+        m = re.search(r'Include="Microsoft\.EntityFrameworkCore(?:\.[\w]+)?"\s+Version="([^"]+)"', text)
+        if m:
+            ver_major = m.group(1).split(".")[0]
+            if ver_major.isdigit() and (int(ver_major) == 8 or int(ver_major) >= 10):
+                return f"{ver_major}.*"
 
-    major = parse_tfm_major(tfm)
-    if major is not None and (major == 8 or major >= 10):
-        return f"{major}.*"
-    return "8.*"
+        major = parse_tfm_major(tfm)
+        if major is not None and (major == 8 or major >= 10):
+            return f"{major}.*"
+        return "8.*"
+    return None
 
 
 def clean_obj_bin(folder: Path) -> None:
@@ -298,6 +355,7 @@ def ensure_test_project_isolation(test_csproj: Path, tests_dir: Path) -> None:
         isolation_xml = (
             "\n  <PropertyGroup>\n"
             "    <RollForward>Major</RollForward>\n"
+            "    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>\n"
             "    <RunAnalyzersDuringBuild>false</RunAnalyzersDuringBuild>\n"
             "    <EnableNETAnalyzers>false</EnableNETAnalyzers>\n"
             "    <AnalysisMode>None</AnalysisMode>\n"
@@ -315,17 +373,27 @@ def ensure_test_project_isolation(test_csproj: Path, tests_dir: Path) -> None:
 
 
 def ensure_aspnetcore_reference_if_needed(main_csproj: Path, test_csproj: Path) -> None:
-    """Ensures test project has Microsoft.AspNetCore.App framework reference when testing web apps or APIs."""
+    """Ensures test project has Microsoft.AspNetCore.App framework reference when testing web apps or APIs (including referenced projects)."""
     logger = get_logger()
-    main_text = main_csproj.read_text(encoding="utf-8-sig", errors="ignore")
     test_text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
+    if "Microsoft.AspNetCore.App" in test_text:
+        return
 
-    is_web = (
-        'sdk="microsoft.net.sdk.web"' in main_text.lower()
-        or "Microsoft.AspNetCore.App" in main_text
-        or "Microsoft.AspNetCore" in main_text
-    )
-    if is_web and "Microsoft.AspNetCore.App" not in test_text:
+    is_web = False
+    for csproj in _collect_transitive_csproj_paths(main_csproj):
+        try:
+            main_text = csproj.read_text(encoding="utf-8-sig", errors="ignore")
+            if (
+                'sdk="microsoft.net.sdk.web"' in main_text.lower()
+                or "Microsoft.AspNetCore.App" in main_text
+                or "Microsoft.AspNetCore" in main_text
+            ):
+                is_web = True
+                break
+        except Exception:
+            pass
+
+    if is_web:
         framework_ref = (
             "\n  <ItemGroup>\n"
             "    <FrameworkReference Include=\"Microsoft.AspNetCore.App\" />\n"
@@ -359,21 +427,21 @@ def ensure_electronnet_metadata_if_needed(main_csproj: Path, test_csproj: Path) 
 
 
 def ensure_referenced_projects_linked(main_csproj: Path, test_csproj: Path) -> None:
-    """Wires sibling ProjectReferences from main project into the test project for multi-project solutions."""
+    """Recursively wires all transitive sibling `<ProjectReference>` dependencies into the test project."""
     logger = get_logger()
-    main_text = main_csproj.read_text(encoding="utf-8-sig", errors="ignore")
-    ref_matches = re.findall(r'<ProjectReference\s+Include="([^"]+)"', main_text, re.IGNORECASE)
-    for ref_rel in ref_matches:
-        referenced_path = (main_csproj.parent / ref_rel).resolve()
-        if referenced_path.exists() and referenced_path != test_csproj:
-            test_text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
-            if referenced_path.name.lower() in test_text.lower():
-                continue
-            try:
-                run(["dotnet", "add", str(test_csproj), "reference", str(referenced_path)])
-                logger.info(f"Added sibling project reference to {referenced_path.name}")
-            except Exception as e:
-                logger.warning(f"Could not link sibling reference {referenced_path.name}: {e}")
+    main_resolved = main_csproj.resolve()
+    test_resolved = test_csproj.resolve()
+    for referenced_path in _collect_transitive_csproj_paths(main_resolved):
+        if referenced_path == main_resolved or referenced_path == test_resolved:
+            continue
+        test_text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
+        if referenced_path.name.lower() in test_text.lower():
+            continue
+        try:
+            run(["dotnet", "add", str(test_csproj), "reference", str(referenced_path)])
+            logger.info(f"Added transitive project reference to {referenced_path.name}")
+        except Exception as e:
+            logger.warning(f"Could not link sibling reference {referenced_path.name}: {e}")
 
 
 def find_solution_file(root_path: Path) -> Optional[Path]:
@@ -474,17 +542,29 @@ def scaffold_test_project(
         if excluded_added:
             clean_obj_bin(main_csproj.parent)
 
-        logger.info("\n--- Verifying test project build ---")
+        restore_timeout = parse_float_env(["DOTNET_RESTORE_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
+        build_timeout = parse_float_env(["DOTNET_BUILD_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
+
+        logger.info("\n--- Restoring & verifying test project build ---")
         try:
-            run(["dotnet", "build", str(test_csproj)])
+            run(["dotnet", "restore", str(test_csproj)], timeout=restore_timeout)
+        except RuntimeError as rest_err:
+            logger.warning(f"Restore warning (attempting build with existing cache): {rest_err}")
+
+        try:
+            run(["dotnet", "build", str(test_csproj), "--no-restore"], timeout=build_timeout)
             logger.info("Test project built successfully!\n")
-        except RuntimeError as e:
-            existing_tests = [f for f in tests_dir.glob("**/*.cs") if f.name != "UnitTest1.cs"]
-            if existing_tests:
-                logger.warning(f"Build verification warning on existing test files: {e}")
-                logger.info("Test project scaffolded; existing test files will be addressed during generation loop.\n")
-            else:
-                raise
+        except RuntimeError:
+            try:
+                run(["dotnet", "build", str(test_csproj)], timeout=build_timeout)
+                logger.info("Test project built successfully!\n")
+            except RuntimeError as e:
+                existing_tests = [f for f in tests_dir.glob("**/*.cs") if f.name != "UnitTest1.cs"]
+                if existing_tests:
+                    logger.warning(f"Build verification warning on existing test files: {e}")
+                    logger.info("Test project scaffolded; existing test files will be addressed during generation loop.\n")
+                else:
+                    raise
 
     return test_csproj
 

@@ -31,6 +31,7 @@ try:
 
     client = CustomModelClient()
     if client.is_configured():
+        print(f"    [READY] Provider:   {client.provider_name}")
         print(f"    [READY] Endpoint:   {client.endpoint}")
         print(f"    [READY] Model:      {client.model_name}")
         print(f"    [READY] SSL Verify: {client.verify_ssl}")
@@ -45,8 +46,11 @@ try:
             )
             print(f"    [OK] Live response: {res.content.strip()[:100]}")
     else:
-        print("    [PENDING] Custom model is not configured yet.")
-        print("    [INFO] Set CUSTOM_MODEL_BASE_URL, CUSTOM_MODEL_API_KEY, and CUSTOM_MODEL_NAME in .env.")
+        print(f"    [PENDING] Provider '{client.provider_name}' is not configured yet.")
+        if client.provider_name == "gemini":
+            print("    [INFO] Paste your GEMINI_API_KEY in .env (or set MODEL_PROVIDER=custom for the UOB Qwen endpoint).")
+        else:
+            print("    [INFO] Set CUSTOM_MODEL_BASE_URL, CUSTOM_MODEL_API_KEY, and CUSTOM_MODEL_NAME in .env.")
 except Exception as e:
     print(f"    [FAIL] Model client check error: {e}")
 

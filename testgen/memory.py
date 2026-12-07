@@ -1,12 +1,14 @@
 """
 testgen.memory
-File Iteration Memory Cache for Unit Test Generation & Refinement.
-Tracks generation history, detects regressions, provides accurate memory context
+File & Method Iteration Memory Cache for Unit Test Generation & Refinement.
+Tracks generation history, detects regressions, provides bounded memory context
 to AuthorAgent, and rolls back poisoned code to the best-known baseline.
 """
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+from testgen.model_client import parse_int_env
 
 
 @dataclass
@@ -25,7 +27,7 @@ class IterationRecord:
 
 class FileIterationMemory:
     """
-    In-memory cache of iteration results for a single target file during test generation.
+    In-memory cache of iteration results for a target file or single method scope.
     """
 
     def __init__(self, target_file: str):
@@ -100,19 +102,25 @@ class FileIterationMemory:
 
     def format_memory_prompt(self) -> str:
         """
-        Builds a concise summary of previous attempts for the Author prompt.
+        Builds a concise summary of recent attempts for the Author prompt,
+        bounded by `ITERATION_MEMORY_MAX_RECORDS` and `ITERATION_MEMORY_MAX_CHARS`.
         Only emits a rollback notice when `get_base_code_for_next_iteration` actually rolled back.
         """
         if not self.records:
             return ""
 
+        max_records = parse_int_env(["ITERATION_MEMORY_MAX_RECORDS"], 2)
+        max_chars = parse_int_env(["ITERATION_MEMORY_MAX_CHARS"], 1800)
+
         best = self.get_best_record()
+        recent_records = self.records[-max_records:] if max_records > 0 else self.records
+
         lines = [
             "### ITERATION MEMORY CACHE (Lessons Learned from Previous Attempts):",
             "Review what was previously attempted to avoid repeating past errors:",
         ]
 
-        for r in self.records:
+        for r in recent_records:
             is_best = " [BEST VERSION]" if best and r.iteration == best.iteration else ""
             summary = (
                 f"- Iteration {r.iteration}: Status={r.status}, Coverage={r.coverage_pct:.1f}%, "
@@ -120,10 +128,10 @@ class FileIterationMemory:
             )
             if r.failures:
                 first_fail = r.failures[0].splitlines()[0] if r.failures[0] else ""
-                summary += f" | Issue: {first_fail[:100]}"
+                summary += f" | Issue: {first_fail[:120]}"
             elif r.compile_errors:
                 first_err = r.compile_errors[0] if r.compile_errors else ""
-                summary += f" | Compiler: {first_err[:100]}"
+                summary += f" | Compiler: {first_err[:120]}"
             lines.append(summary)
 
         if self.last_rollback_from is not None and self.last_rollback_to is not None and best:
@@ -134,10 +142,13 @@ class FileIterationMemory:
                 f"and avoid repeating the changes that broke Iteration {self.last_rollback_from}."
             )
 
-        return "\n".join(lines)
+        out = "\n".join(lines)
+        if max_chars > 0 and len(out) > max_chars:
+            out = out[:max_chars] + "\n// ... [Memory trimmed]"
+        return out
 
     def clear(self) -> None:
-        """Clears the iteration cache once file generation completes."""
+        """Clears the iteration cache once generation completes."""
         self.records.clear()
         self.last_rollback_from = None
         self.last_rollback_to = None

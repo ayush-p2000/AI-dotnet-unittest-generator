@@ -54,17 +54,24 @@ TYPE_DECL_HEADER_RE = re.compile(
 )
 
 MEMBER_MODS = r"(?:public|protected|internal|private|static|virtual|override|abstract|async|extern|new|sealed|readonly|partial|unsafe|required|volatile|const)"
+RETURN_TYPE_EXPR = (
+    r"(?:"
+    r"\([^)]+\)"
+    r"|"
+    r"[\w:\.\[\]\?]+(?:<(?:[^<>()]|\([^)]+\)|<[^<>()]*>)+>)?(?:\[\]|\?)*"
+    r")"
+)
 
 METHOD_HEADER_RE = re.compile(
     rf"(?P<mods>(?:{MEMBER_MODS}\s+)+)"
-    rf"(?P<return>(?:\([^)]+\)|[\w<>\[\],\.\?\s]+?))\s+"
+    rf"(?P<return>{RETURN_TYPE_EXPR})\s+"
     rf"(?P<name>\w+)"
     rf"(?P<generics><[^>{{}};()]+>)?\s*\(",
     re.MULTILINE,
 )
 
 INTERFACE_METHOD_HEADER_RE = re.compile(
-    r"^[ \t]*(?P<return>(?:\([^)]+\)|[\w<>\[\],\.\?\s]+?))\s+"
+    rf"^[ \t]*(?P<return>{RETURN_TYPE_EXPR})\s+"
     r"(?P<name>\w+)"
     r"(?P<generics><[^>\{;()]+>)?\s*\(",
     re.MULTILINE,
@@ -703,15 +710,33 @@ def build_symbol_table(projects: List[Dict[str, Any]]) -> Dict[str, Any]:
                     "bases": list(t.get("bases", [])),
                     "constructors": list(t.get("constructors", [])),
                     "properties": [
-                        {"name": p["name"], "type": p["type"], "modifiers": p["modifiers"]}
+                        {
+                            "name": p["name"],
+                            "type": p["type"],
+                            "modifiers": p["modifiers"],
+                            "has_getter": p.get("has_getter", True),
+                            "has_setter": p.get("has_setter", True),
+                            "is_required": "required" in (p.get("modifiers") or "").split(),
+                        }
                         for p in t.get("properties", [])
                     ],
                     "fields": [
-                        {"name": fld["name"], "type": fld["type"], "modifiers": fld["modifiers"], "value": fld.get("value")}
+                        {
+                            "name": fld["name"],
+                            "type": fld["type"],
+                            "modifiers": fld["modifiers"],
+                            "value": fld.get("value"),
+                        }
                         for fld in t.get("fields", [])
                     ],
                     "methods": [
-                        {"name": m["name"], "return_type": m["return_type"], "params": m["params"], "modifiers": m["modifiers"]}
+                        {
+                            "name": m["name"],
+                            "return_type": m["return_type"],
+                            "generics": m.get("generics"),
+                            "params": m["params"],
+                            "modifiers": m["modifiers"],
+                        }
                         for m in t.get("methods", [])
                     ],
                     "enum_members": list(t.get("enum_members", [])),
@@ -730,6 +755,77 @@ def build_symbol_table(projects: List[Dict[str, Any]]) -> Dict[str, Any]:
                     _merge_symbol_entry(symbols[t_name], entry)
 
     return symbols
+
+
+def build_symbol_index(symbol_table: Dict[str, Any]) -> Dict[str, List[str]]:
+    """
+    Maps each short type name (e.g. `OrderDto`) to all matching qualified keys
+    in `symbol_table` (`["ProjA.Models.OrderDto", "ProjB.Contracts.OrderDto"]`).
+    """
+    index: Dict[str, List[str]] = {}
+    for key in symbol_table:
+        short = key.rsplit(".", 1)[-1]
+        bucket = index.setdefault(short, [])
+        if key not in bucket:
+            bucket.append(key)
+    return index
+
+
+def build_project_dependency_graph(projects: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """
+    Resolves `<ProjectReference>` entries to target `project_name`s (and transitive closure)
+    so cross-project dependencies can be traced accurately across multi-project solutions.
+    """
+    by_csproj_path: Dict[str, str] = {}
+    by_stem: Dict[str, str] = {}
+    direct_edges: Dict[str, List[str]] = {}
+
+    for p in projects:
+        p_name = p["project_name"]
+        csproj_raw = p.get("csproj") or ""
+        if csproj_raw:
+            try:
+                by_csproj_path[str(Path(csproj_raw).resolve()).lower()] = p_name
+                by_stem[Path(csproj_raw).stem.lower()] = p_name
+            except Exception:
+                pass
+        by_stem[p_name.lower()] = p_name
+
+    for p in projects:
+        p_name = p["project_name"]
+        csproj_raw = p.get("csproj") or ""
+        proj_dir = Path(csproj_raw).parent if csproj_raw else None
+        refs: List[str] = []
+        for raw_ref in p.get("project_references", []):
+            resolved_name: Optional[str] = None
+            if proj_dir is not None:
+                try:
+                    ref_full = str((proj_dir / raw_ref).resolve()).lower()
+                    resolved_name = by_csproj_path.get(ref_full)
+                except Exception:
+                    resolved_name = None
+            if not resolved_name:
+                ref_stem = Path(raw_ref.replace("\\", "/")).stem.lower()
+                resolved_name = by_stem.get(ref_stem)
+            if resolved_name and resolved_name != p_name and resolved_name not in refs:
+                refs.append(resolved_name)
+        direct_edges[p_name] = refs
+
+    # Expand transitive closure (BFS per project)
+    closure: Dict[str, List[str]] = {}
+    for p_name in direct_edges:
+        visited: List[str] = []
+        queue = list(direct_edges.get(p_name, []))
+        while queue:
+            nxt = queue.pop(0)
+            if nxt == p_name or nxt in visited:
+                continue
+            visited.append(nxt)
+            for child in direct_edges.get(nxt, []):
+                if child != p_name and child not in visited:
+                    queue.append(child)
+        closure[p_name] = visited
+    return closure
 
 
 def _annotate_project_compatibility(proj: Dict[str, Any]) -> None:
@@ -754,6 +850,8 @@ def scan_project_regex(root: str) -> Dict[str, Any]:
         "scanner_engine": "regex",
         "projects": [],
         "symbol_table": {},
+        "symbol_index": {},
+        "project_dependencies": {},
     }
 
     for csproj in csproj_files:
@@ -764,13 +862,22 @@ def scan_project_regex(root: str) -> Dict[str, Any]:
         meta = parse_csproj_metadata(csproj)
         cs_files = find_cs_files_for_project(csproj)
 
+        global_usings: List[str] = []
+        parsed_files = [extract_file_info(p, project_dir=csproj.parent) for p in cs_files]
+        for pf in parsed_files:
+            if pf["file_name"].lower() == "globalusings.cs":
+                for u in pf.get("usings", []):
+                    if u not in global_usings:
+                        global_usings.append(u)
+
         proj_entry: Dict[str, Any] = {
             "csproj": str(csproj),
             "project_name": csproj.stem,
             "target_framework": meta["target_framework"],
             "packages": meta["packages"],
             "project_references": meta["project_references"],
-            "files": [extract_file_info(p, project_dir=csproj.parent) for p in cs_files],
+            "global_usings": global_usings,
+            "files": parsed_files,
         }
         _annotate_project_compatibility(proj_entry)
         if not proj_entry["dotnet_supported"]:
@@ -780,7 +887,27 @@ def scan_project_regex(root: str) -> Dict[str, Any]:
         manifest["projects"].append(proj_entry)
 
     manifest["symbol_table"] = build_symbol_table(manifest["projects"])
+    manifest["symbol_index"] = build_symbol_index(manifest["symbol_table"])
+    manifest["project_dependencies"] = build_project_dependency_graph(manifest["projects"])
     return manifest
+
+
+def _find_roslyn_dll(roslyn_dir: Path) -> Optional[Path]:
+    """Finds the compiled RoslynScanner.dll across supported Release target folders."""
+    release_dir = roslyn_dir / "bin" / "Release"
+    preferred = [
+        release_dir / "net10.0" / "RoslynScanner.dll",
+        release_dir / "net11.0" / "RoslynScanner.dll",
+        release_dir / "net8.0" / "RoslynScanner.dll",
+    ]
+    for cand in preferred:
+        if cand.exists():
+            return cand
+    if release_dir.is_dir():
+        found = sorted(release_dir.glob("*/RoslynScanner.dll"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if found:
+            return found[0]
+    return None
 
 
 def get_roslyn_status() -> Dict[str, Any]:
@@ -788,13 +915,13 @@ def get_roslyn_status() -> Dict[str, Any]:
     dotnet_bin = find_dotnet()
     roslyn_dir = Path(__file__).resolve().parent.parent / "tools" / "RoslynScanner"
     csproj_path = roslyn_dir / "RoslynScanner.csproj"
-    dll_path = roslyn_dir / "bin" / "Release" / "net8.0" / "RoslynScanner.dll"
+    dll_path = _find_roslyn_dll(roslyn_dir)
 
     setup_cmd = "dotnet build tools/RoslynScanner/RoslynScanner.csproj -c Release"
 
     has_dotnet = bool(dotnet_bin)
     has_csproj = csproj_path.exists()
-    is_compiled = dll_path.exists()
+    is_compiled = bool(dll_path and dll_path.exists())
     is_available = has_dotnet and (is_compiled or has_csproj)
 
     if not has_dotnet:
@@ -830,13 +957,13 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
         )
 
     roslyn_dir = Path(__file__).resolve().parent.parent / "tools" / "RoslynScanner"
-    dll_path = roslyn_dir / "bin" / "Release" / "net8.0" / "RoslynScanner.dll"
+    dll_path = _find_roslyn_dll(roslyn_dir)
     csproj_path = roslyn_dir / "RoslynScanner.csproj"
 
     if not csproj_path.exists():
         raise FileNotFoundError(f"RoslynScanner project not found at: {csproj_path}")
 
-    if not dll_path.exists():
+    if not dll_path or not dll_path.exists():
         logger.info(f"Roslyn binary not found. Building: dotnet build {csproj_path} -c Release")
         build_res = subprocess.run(
             [dotnet_bin, "build", str(csproj_path), "-c", "Release"],
@@ -853,6 +980,9 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
                 "RoslynScanner build failed. Try running in terminal:\n"
                 f"  dotnet build tools/RoslynScanner/RoslynScanner.csproj -c Release\n\nError: {err}"
             )
+        dll_path = _find_roslyn_dll(roslyn_dir)
+        if not dll_path:
+            raise RuntimeError("RoslynScanner build succeeded, but RoslynScanner.dll was not found under bin/Release.")
 
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
         tmp_output = Path(tmp.name)
@@ -901,6 +1031,14 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
         for proj in manifest.get("projects", []):
             if is_test_project(Path(proj["csproj"])):
                 continue
+            if "global_usings" not in proj:
+                g_usings: List[str] = []
+                for pf in proj.get("files", []):
+                    if (pf.get("file_name") or "").lower() == "globalusings.cs":
+                        for u in pf.get("usings", []):
+                            if u not in g_usings:
+                                g_usings.append(u)
+                proj["global_usings"] = g_usings
             _annotate_project_compatibility(proj)
 
         manifest["projects"] = [
@@ -908,6 +1046,8 @@ def scan_project_roslyn(root: str) -> Dict[str, Any]:
             if not is_test_project(Path(p["csproj"]))
         ]
         manifest["symbol_table"] = build_symbol_table(manifest.get("projects", []))
+        manifest["symbol_index"] = build_symbol_index(manifest["symbol_table"])
+        manifest["project_dependencies"] = build_project_dependency_graph(manifest.get("projects", []))
         return manifest
     finally:
         if tmp_output.exists():
