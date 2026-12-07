@@ -249,6 +249,18 @@ _NU1102_NEAREST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Matches "error NU1102: Unable to find package <name>" (with or without nearest version)
+_NU1102_PACKAGE_RE = re.compile(
+    r"error\s+NU1102:\s*Unable\s+to\s+find\s+package\s+([^\s]+)",
+    re.IGNORECASE,
+)
+
+# Matches NU1603 range warnings: "<pkg> (>= x.y.z) but ... was not found"
+_NU1603_RANGE_RE = re.compile(
+    r"depends\s+on\s+([^\s]+)\s+\((?:>=|>|<|<=)?\s*([^\s,)]+)",
+    re.IGNORECASE,
+)
+
 
 def _update_csproj_package_version(test_csproj: Path, package_name: str, version: str) -> bool:
     """Updates `<PackageReference Include="..." Version="..." />` if present, returning True if modified."""
@@ -427,6 +439,82 @@ def add_package_if_missing(test_csproj: Path, package_name: str, version: Option
             logger.info(f"Added {package_name} with --no-restore fallback; restore will resolve from local cache/NuGet.config.")
         except RuntimeError:
             pass
+
+
+def auto_resolve_nuget_restore(
+    test_csproj: Path,
+    source_args: List[str],
+    max_attempts: int = 3,
+) -> bool:
+    """
+    Automatically resolve NuGet restore failures by querying Artifactory
+    for available versions of missing packages.
+
+    Runs `dotnet restore`, parses NU1102/NU1603 errors for missing package names,
+    adds those packages without a version pin (letting Artifactory resolve the
+    latest available version), and retries restore. Repeats up to `max_attempts`
+    times.
+
+    Returns True if restore eventually succeeds, False otherwise.
+    """
+    logger = get_logger()
+    restore_timeout = parse_float_env(["DOTNET_RESTORE_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            run(["dotnet", "restore", str(test_csproj)] + source_args, timeout=restore_timeout)
+            logger.info(f"[NUGET] Restore succeeded on attempt {attempt}.")
+            return True
+        except RuntimeError as e:
+            error_text = str(e)
+            logger.warning(f"[NUGET] Restore attempt {attempt} failed: {error_text[:300]}")
+
+            # Parse missing packages from NU1102 errors
+            missing_packages: Set[str] = set()
+            for m in _NU1102_PACKAGE_RE.finditer(error_text):
+                pkg = m.group(1).strip()
+                if pkg:
+                    missing_packages.add(pkg)
+
+            # Parse packages from NU1603 range warnings
+            for m in _NU1603_RANGE_RE.finditer(error_text):
+                pkg = m.group(1).strip()
+                if pkg:
+                    missing_packages.add(pkg)
+
+            if not missing_packages:
+                logger.warning("[NUGET] No parseable missing packages in restore error; cannot auto-heal.")
+                return False
+
+            logger.info(
+                f"[NUGET] Attempting to auto-resolve {len(missing_packages)} missing package(s): "
+                f"{', '.join(sorted(missing_packages))}"
+            )
+
+            healed_any = False
+            for pkg in sorted(missing_packages):
+                # Skip if already referenced in csproj
+                try:
+                    text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
+                except Exception:
+                    continue
+                if f'include="{pkg.lower()}"' in text.lower():
+                    continue
+                try:
+                    run(
+                        ["dotnet", "add", str(test_csproj), "package", pkg] + source_args,
+                        timeout=restore_timeout,
+                    )
+                    logger.info(f"[NUGET] Auto-added package '{pkg}' (latest available from Artifactory).")
+                    healed_any = True
+                except RuntimeError as heal_err:
+                    logger.warning(f"[NUGET] Could not auto-add '{pkg}': {heal_err}")
+
+            if not healed_any:
+                logger.warning("[NUGET] No packages could be auto-added; restore cannot proceed.")
+                return False
+
+    return False
 
 
 def get_installed_test_packages(test_csproj: Path, main_csproj: Optional[Path] = None) -> List[str]:
@@ -768,6 +856,9 @@ def scaffold_test_project(
                 if repair_pass < 2 and repair_nuget_nu1102(test_csproj, str(rest_err)):
                     logger.info("Retrying `dotnet restore` after NuGet NU1102 version alignment...")
                     continue
+                # Auto-resolve missing packages from Artifactory (transitive deps, etc.)
+                if auto_resolve_nuget_restore(test_csproj, source_args):
+                    break
                 logger.warning(f"Restore warning (attempting build with existing cache): {rest_err}")
                 break
 
