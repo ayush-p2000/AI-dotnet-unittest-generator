@@ -448,12 +448,15 @@ def auto_resolve_nuget_restore(
 ) -> bool:
     """
     Automatically resolve NuGet restore failures by querying Artifactory
-    for available versions of missing packages.
+    for available versions of missing or mis-versioned packages.
 
     Runs `dotnet restore`, parses NU1102/NU1603 errors for missing package names,
-    adds those packages without a version pin (letting Artifactory resolve the
-    latest available version), and retries restore. Repeats up to `max_attempts`
-    times.
+    and either:
+      - Adds packages not yet referenced (without version pin, letting Artifactory
+        resolve the latest available version), or
+      - Updates packages already referenced but with a wrong version to the nearest
+        available version reported by Artifactory.
+    Retries restore up to `max_attempts` times.
 
     Returns True if restore eventually succeeds, False otherwise.
     """
@@ -469,49 +472,65 @@ def auto_resolve_nuget_restore(
             error_text = str(e)
             logger.warning(f"[NUGET] Restore attempt {attempt} failed: {error_text[:300]}")
 
-            # Parse missing packages from NU1102 errors
-            missing_packages: Set[str] = set()
-            for m in _NU1102_PACKAGE_RE.finditer(error_text):
+            # Collect (package_name, nearest_version) pairs from NU1102 errors
+            pkg_version_map: Dict[str, Optional[str]] = {}
+            for m in _NU1102_NEAREST_RE.finditer(error_text):
                 pkg = m.group(1).strip()
+                nearest = m.group(2).strip().rstrip(",;)")
                 if pkg:
-                    missing_packages.add(pkg)
+                    pkg_version_map[pkg] = nearest or None
 
-            # Parse packages from NU1603 range warnings
+            # Also collect packages from NU1603 range warnings (no nearest version)
             for m in _NU1603_RANGE_RE.finditer(error_text):
                 pkg = m.group(1).strip()
-                if pkg:
-                    missing_packages.add(pkg)
+                if pkg and pkg not in pkg_version_map:
+                    pkg_version_map[pkg] = None
 
-            if not missing_packages:
+            if not pkg_version_map:
                 logger.warning("[NUGET] No parseable missing packages in restore error; cannot auto-heal.")
                 return False
 
             logger.info(
-                f"[NUGET] Attempting to auto-resolve {len(missing_packages)} missing package(s): "
-                f"{', '.join(sorted(missing_packages))}"
+                f"[NUGET] Attempting to auto-resolve {len(pkg_version_map)} package(s): "
+                f"{', '.join(f'{k} (nearest: {v})' for k, v in sorted(pkg_version_map.items()))}"
             )
 
             healed_any = False
-            for pkg in sorted(missing_packages):
-                # Skip if already referenced in csproj
-                try:
-                    text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
-                except Exception:
-                    continue
-                if f'include="{pkg.lower()}"' in text.lower():
-                    continue
-                try:
-                    run(
-                        ["dotnet", "add", str(test_csproj), "package", pkg] + source_args,
-                        timeout=restore_timeout,
-                    )
-                    logger.info(f"[NUGET] Auto-added package '{pkg}' (latest available from Artifactory).")
-                    healed_any = True
-                except RuntimeError as heal_err:
-                    logger.warning(f"[NUGET] Could not auto-add '{pkg}': {heal_err}")
+            try:
+                csproj_text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
+            except Exception:
+                csproj_text = ""
+
+            for pkg in sorted(pkg_version_map):
+                nearest_ver = pkg_version_map[pkg]
+                is_referenced = f'include="{pkg.lower()}"' in csproj_text.lower()
+
+                if is_referenced and nearest_ver:
+                    # Package is referenced but with wrong version → update to nearest available
+                    try:
+                        if _update_csproj_package_version(test_csproj, pkg, nearest_ver):
+                            logger.info(
+                                f"[NUGET] Auto-updated '{pkg}' to {nearest_ver} "
+                                f"(nearest available on Artifactory)."
+                            )
+                            healed_any = True
+                    except Exception as upd_err:
+                        logger.warning(f"[NUGET] Could not update '{pkg}': {upd_err}")
+                elif not is_referenced:
+                    # Package not referenced → add without version pin
+                    try:
+                        run(
+                            ["dotnet", "add", str(test_csproj), "package", pkg] + source_args,
+                            timeout=restore_timeout,
+                        )
+                        logger.info(f"[NUGET] Auto-added package '{pkg}' (latest from Artifactory).")
+                        healed_any = True
+                    except RuntimeError as heal_err:
+                        logger.warning(f"[NUGET] Could not auto-add '{pkg}': {heal_err}")
+                # If referenced but no nearest version known, skip (can't determine correct version)
 
             if not healed_any:
-                logger.warning("[NUGET] No packages could be auto-added; restore cannot proceed.")
+                logger.warning("[NUGET] No packages could be auto-resolved; restore cannot proceed.")
                 return False
 
     return False
