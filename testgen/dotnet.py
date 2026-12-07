@@ -9,9 +9,11 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
@@ -330,6 +332,35 @@ def get_nuget_source_cli_args(search_from: Optional[Path] = None) -> List[str]:
     return ["--source", url] if url else []
 
 
+def write_text_resilient(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """
+    Writes text to `path` while clearing any read-only flag and retrying transient
+    Windows `PermissionError` locks (e.g. antivirus/Defender/MSBuild scans right after
+    `dotnet new` or `dotnet add` creates or modifies a `.csproj` file).
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    delays = (0.1, 0.25, 0.5, 0.8, 1.2, 1.5)
+    last_err: Optional[PermissionError] = None
+    for idx in range(len(delays) + 1):
+        try:
+            if path.exists():
+                try:
+                    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+            path.write_text(content, encoding=encoding)
+            return
+        except PermissionError as err:
+            last_err = err
+            if idx < len(delays):
+                time.sleep(delays[idx])
+    if last_err is not None:
+        raise PermissionError(
+            f"{last_err} (If Visual Studio, VS Code, or an antivirus scanner has '{path.name}' locked or read-only, close/unlock it and retry.)"
+        ) from last_err
+
+
 def ensure_test_nuget_config(target_dir: Path) -> Optional[Path]:
     """
     Creates or updates `<target_dir>/NuGet.config` pointing exclusively to `NUGET_SOURCE_URL`
@@ -362,7 +393,7 @@ def ensure_test_nuget_config(target_dir: Path) -> Optional[Path]:
             try:
                 src_text = discovered.read_text(encoding="utf-8-sig", errors="ignore")
                 if not config_path.exists() or config_path.read_text(encoding="utf-8-sig", errors="ignore") != src_text:
-                    config_path.write_text(src_text, encoding="utf-8")
+                    write_text_resilient(config_path, src_text, encoding="utf-8")
                 return config_path
             except Exception:
                 return discovered
@@ -423,7 +454,7 @@ def ensure_test_nuget_config(target_dir: Path) -> Optional[Path]:
     content = "\n".join(lines) + "\n"
 
     if not config_path.exists() or config_path.read_text(encoding="utf-8-sig", errors="ignore") != content:
-        config_path.write_text(content, encoding="utf-8")
+        write_text_resilient(config_path, content, encoding="utf-8")
     return config_path
 
 

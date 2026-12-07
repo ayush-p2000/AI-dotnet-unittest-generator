@@ -9,6 +9,7 @@ critic parsing, author extraction, custom model blank stub, and Web UI server en
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,7 @@ from testgen.dotnet import (
     parse_tfm_major,
     run_subprocess_safe,
     select_supported_tfm,
+    write_text_resilient,
 )
 from testgen.memory import FileIterationMemory
 from testgen.model_client import (
@@ -206,6 +208,28 @@ class TestDotnetCompatibility(unittest.TestCase):
                 [sys.executable, "-c", "import time; time.sleep(10)"],
                 timeout=0.3,
             )
+
+    def test_write_text_resilient_clears_readonly_and_retries_locks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "Locked.csproj"
+            target.write_text("old", encoding="utf-8")
+            os.chmod(target, stat.S_IREAD)
+            write_text_resilient(target, "new-unlocked", encoding="utf-8")
+            self.assertEqual(target.read_text(encoding="utf-8"), "new-unlocked")
+
+            attempts = {"n": 0}
+            orig_write_text = Path.write_text
+
+            def flaky_write(self_path, data, encoding="utf-8", *args, **kwargs):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError("Simulated AV/Defender lock")
+                return orig_write_text(self_path, data, encoding=encoding, *args, **kwargs)
+
+            with patch.object(Path, "write_text", flaky_write):
+                write_text_resilient(target, "after-retry", encoding="utf-8")
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(target.read_text(encoding="utf-8"), "after-retry")
 
 
 class TestCSharpLexer(unittest.TestCase):

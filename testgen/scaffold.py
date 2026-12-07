@@ -25,6 +25,7 @@ from testgen.dotnet import (
     parse_tfm_major,
     run_subprocess_safe,
     select_supported_tfm,
+    write_text_resilient,
 )
 from testgen.logger import get_logger
 from testgen.model_client import parse_float_env
@@ -189,7 +190,7 @@ def set_target_framework(csproj_path: Path, tfm: str) -> None:
         new_text = TFMS_RE.sub(f"<TargetFramework>{tfm}</TargetFramework>", text, count=1)
     else:
         new_text = text
-    csproj_path.write_text(new_text, encoding=encoding)
+    write_text_resilient(csproj_path, new_text, encoding=encoding)
 
 
 def ensure_internals_visible_to(main_csproj: Path, test_project_name: str) -> None:
@@ -210,7 +211,7 @@ def ensure_internals_visible_to(main_csproj: Path, test_project_name: str) -> No
     )
     if "</Project>" in text:
         new_text = text.replace("</Project>", f"{internals_xml}</Project>")
-        main_csproj.write_text(new_text, encoding=encoding)
+        write_text_resilient(main_csproj, new_text, encoding=encoding)
         logger.info(f"Granted InternalsVisibleTo to {test_project_name} in {main_csproj.name}")
 
 
@@ -235,7 +236,7 @@ def ensure_main_project_excludes_tests(main_csproj: Path) -> bool:
     )
     if "</Project>" in text:
         new_text = text.replace("</Project>", f"{exclude_xml}</Project>")
-        main_csproj.write_text(new_text, encoding=encoding)
+        write_text_resilient(main_csproj, new_text, encoding=encoding)
         logger.info(f"Added tests folder exclusion to {main_csproj.name}")
         return True
     return False
@@ -261,7 +262,7 @@ def _update_csproj_package_version(test_csproj: Path, package_name: str, version
     )
     new_text, count = pat_attr.subn(rf"\g<1>{version}\g<3>", text)
     if count > 0 and new_text != text:
-        test_csproj.write_text(new_text, encoding=encoding)
+        write_text_resilient(test_csproj, new_text, encoding=encoding)
         return True
     return False
 
@@ -273,24 +274,6 @@ def _apply_env_package_versions(test_csproj: Path) -> None:
         ver = get_nuget_package_version_override(pkg)
         if ver and _update_csproj_package_version(test_csproj, pkg, ver):
             logger.info(f"Pinned {pkg} to version {ver} from .env in {test_csproj.name}")
-
-
-def _remove_csproj_package_reference(test_csproj: Path, package_name: str) -> bool:
-    """Removes `<PackageReference Include="package_name" ... />` from `test_csproj` if present."""
-    raw_bytes = test_csproj.read_bytes()
-    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-    encoding = "utf-8-sig" if has_bom else "utf-8"
-    text = raw_bytes.decode(encoding, errors="ignore")
-
-    pat = re.compile(
-        rf'^[ \t]*<PackageReference\s+[^>]*Include="{re.escape(package_name)}"[^>]*/>\s*\r?\n?',
-        re.IGNORECASE | re.MULTILINE,
-    )
-    new_text, count = pat.subn("", text)
-    if count > 0 and new_text != text:
-        test_csproj.write_text(new_text, encoding=encoding)
-        return True
-    return False
 
 
 def _sync_template_packages_to_available_versions(test_csproj: Path) -> None:
@@ -319,16 +302,24 @@ def _sync_template_packages_to_available_versions(test_csproj: Path) -> None:
         return
 
     restore_timeout = parse_float_env(["DOTNET_RESTORE_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
-    # Strip stale template versions first so a sibling broken version cannot block `dotnet add`.
+    # Strip all stale template versions in ONE single write so sibling broken versions
+    # cannot block `dotnet add`, and avoid multiple rapid file rewrites on Windows.
+    stripped_text = orig_text
     for pkg in to_refresh:
-        _remove_csproj_package_reference(test_csproj, pkg)
+        pat = re.compile(
+            rf'^[ \t]*<PackageReference\s+[^>]*Include="{re.escape(pkg)}"[^>]*/>\s*\r?\n?',
+            re.IGNORECASE | re.MULTILINE,
+        )
+        stripped_text = pat.sub("", stripped_text)
+    if stripped_text != orig_text:
+        write_text_resilient(test_csproj, stripped_text, encoding=orig_encoding)
 
     for pkg in to_refresh:
         try:
             run(["dotnet", "add", str(test_csproj), "package", pkg] + source_args, timeout=restore_timeout)
         except RuntimeError as e:
             logger.warning(f"Could not resolve latest available `{pkg}` from feed ({e}); restoring original reference.")
-            test_csproj.write_text(orig_text, encoding=orig_encoding)
+            write_text_resilient(test_csproj, orig_text, encoding=orig_encoding)
             return
     logger.info(f"Synced template test packages in {test_csproj.name} to latest available feed versions.")
 
@@ -377,7 +368,7 @@ def repair_nuget_nu1102(test_csproj: Path, error_output: str) -> bool:
         text = raw_bytes.decode(encoding, errors="ignore")
         if f'include="{pkg_lower}"' not in text.lower() and "</Project>" in text:
             pkg_xml = f'\n  <ItemGroup>\n    <PackageReference Include="{pkg_clean}" Version="{ver_clean}" />\n  </ItemGroup>\n'
-            test_csproj.write_text(text.replace("</Project>", f"{pkg_xml}</Project>"), encoding=encoding)
+            write_text_resilient(test_csproj, text.replace("</Project>", f"{pkg_xml}</Project>"), encoding=encoding)
             logger.warning(f"NuGet NU1102 auto-heal: added `{pkg_clean}` version `{ver_clean}` in {test_csproj.name}")
             modified = True
 
@@ -528,7 +519,7 @@ def ensure_test_project_isolation(test_csproj: Path, tests_dir: Path) -> None:
             "dotnet_diagnostic.SA1200.severity = none\n"
             "dotnet_diagnostic.SA1101.severity = none\n"
         )
-        editorconfig_path.write_text(editorconfig_content, encoding="utf-8")
+        write_text_resilient(editorconfig_path, editorconfig_content, encoding="utf-8")
         logger.info(f"Created isolated .editorconfig at {editorconfig_path}")
 
     text = test_csproj.read_text(encoding="utf-8-sig", errors="ignore")
@@ -549,7 +540,7 @@ def ensure_test_project_isolation(test_csproj: Path, tests_dir: Path) -> None:
             if "<NoWarn>$(NoWarn);NU1605</NoWarn>" in text:
                 text = re.sub(r"\s*<PropertyGroup>\s*<NoWarn>\$\(NoWarn\);NU1605</NoWarn>\s*</PropertyGroup>", "", text)
             new_text = text.replace("</Project>", f"{isolation_xml}</Project>")
-            test_csproj.write_text(new_text, encoding="utf-8")
+            write_text_resilient(test_csproj, new_text, encoding="utf-8")
             logger.info(f"Added build isolation properties to {test_csproj.name}")
 
 
@@ -582,7 +573,7 @@ def ensure_aspnetcore_reference_if_needed(main_csproj: Path, test_csproj: Path) 
         )
         if "</Project>" in test_text:
             new_text = test_text.replace("</Project>", f"{framework_ref}</Project>")
-            test_csproj.write_text(new_text, encoding="utf-8")
+            write_text_resilient(test_csproj, new_text, encoding="utf-8")
             logger.info(f"Added Microsoft.AspNetCore.App framework reference to {test_csproj.name}")
 
 
@@ -603,7 +594,7 @@ def ensure_electronnet_metadata_if_needed(main_csproj: Path, test_csproj: Path) 
         )
         if "</Project>" in test_text:
             new_text = test_text.replace("</Project>", f"{electron_metadata}</Project>")
-            test_csproj.write_text(new_text, encoding="utf-8")
+            write_text_resilient(test_csproj, new_text, encoding="utf-8")
             logger.info(f"Added ElectronExecutable AssemblyMetadata to {test_csproj.name}")
 
 
