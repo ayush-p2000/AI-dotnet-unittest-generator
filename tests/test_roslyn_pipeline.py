@@ -840,6 +840,51 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("Assert.Equal(4, _seed + 2);", final_text)
             self.assertIn("Assert.Equal(9, _seed - 1);", final_text)  # Rolled back intact!
 
+    def test_agent_auto_fix_slips_and_diagnostic_repair_hints(self):
+        from testgen.roslyn_pipeline.agents import (
+            _auto_fix_common_syntax_slips,
+            _build_diagnostic_symbol_hints,
+            _resolve_missing_usings_from_code,
+            _summarize_cs_errors,
+        )
+
+        m = {"name": "T1", "full_text": "[Fact]\npublic void T1() { var x = _sut().Run(); Assert.NotNull(x); }"}
+        fixed = _auto_fix_common_syntax_slips(m)
+        self.assertIn("_sut.Run()", fixed["full_text"])
+        self.assertNotIn("_sut()", fixed["full_text"])
+
+        sym_table = {
+            "global::Demo.Models.OrderRequest": {
+                "name": "OrderRequest",
+                "namespace": "Demo.Models",
+                "kind": "class",
+                "properties": ["string Code { get; set; }"],
+            },
+            "global::Demo.BL.Order": {"name": "Order", "namespace": "Demo.BL", "kind": "class"},
+            "global::Demo.VM.Order": {"name": "Order", "namespace": "Demo.VM", "kind": "class"},
+        }
+        collisions = {"Order": ["global::Demo.BL.Order", "global::Demo.VM.Order"]}
+
+        usings = _resolve_missing_usings_from_code(
+            methods=[{"full_text": "var r = new OrderRequest(); var o = new Order();"}],
+            base_ref_types=[],
+            symbol_table=sym_table,
+            collisions=collisions,
+        )
+        self.assertIn("Demo.Models", usings)
+        self.assertNotIn("Demo.BL", usings)
+        self.assertNotIn("Demo.VM", usings)
+
+        errs = [
+            "Foo_AutoGenTests.cs(10,5): error CS0246: The type or namespace name 'OrderRequest' could not be found",
+            "Foo_AutoGenTests.cs(11,5): error CS0104: 'Order' is an ambiguous reference between 'Demo.BL.Order' and 'Demo.VM.Order'",
+        ]
+        hints = _build_diagnostic_symbol_hints(errs, sym_table, collisions)
+        self.assertIn("OrderRequest", hints)
+        self.assertIn("string Code { get; set; }", hints)
+        self.assertIn("COLLISION `Order`", hints)
+        self.assertEqual(_summarize_cs_errors(errs), "CS0246('OrderRequest'), CS0104('Order')")
+
 
 if __name__ == "__main__":
     unittest.main()

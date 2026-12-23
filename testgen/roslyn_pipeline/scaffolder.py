@@ -76,11 +76,15 @@ def scaffold_target_test_file(
 
     header_lines = [
         f"Test Class: `{test_class_name}` (Namespace: `{test_ns}`)",
-        f"Target Under Test: `{target_global}`" + (" (static class)" if is_static else " (`_sut` initialized in constructor)"),
+        f"Target Under Test: `{target_global}`" + (
+            " (static class — call methods on the type directly)"
+            if is_static
+            else f" (FIELD `_sut` initialized in constructor — call `_sut.Method(...)`, NEVER `_sut()`!)"
+        ),
         f"Active Usings: {', '.join(active_usings)}",
     ]
     if not is_static:
-        header_lines.append(f"Helper: `CreateSut({', '.join(override_params)})`")
+        header_lines.append(f"Helper Method: `CreateSut({', '.join(override_params)})` — returns a fresh `{target_global}`")
         for fd in field_lines:
             header_lines.append(f"Field: `{fd}`")
         if target_class.get("is_controller"):

@@ -45,20 +45,129 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "STRICTLY FORBIDDEN:\n"
     "- NEVER emit `namespace`, `using`, `class` declarations, fields, constructors, or `IDisposable`.\n"
     "- NEVER use `FluentAssertions` or `.Should()`.\n"
+    "- NEVER call `_sut()` — `_sut` is a FIELD! Use `_sut.MethodName(...)` (or `CreateSut().MethodName(...)`).\n"
+    "- NEVER invent property, method, constructor, or type names not shown in `<DependencySignatures>` or `<TargetMethod>`.\n"
     "- NEVER mock `DbContext`, `DbSet<T>`, extension methods (`ILogger.Log*`, `IMemoryCache.GetOrCreate*`), or non-virtual concrete methods.\n"
     "\n"
     "MANDATORY RULES:\n"
-    "1. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY:\n"
-    "   - `Assert.Equal`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`\n"
-    "   - `Assert.Equivalent(expected, actual)` for deep DTO/ViewModel value comparisons\n"
-    "   - `Assert.IsType<OkObjectResult>(result)` / `Assert.IsType<BadRequestObjectResult>(result)` for API controllers\n"
-    "   - `await Assert.ThrowsAsync<T>(...)` / `Assert.Throws<T>(...)`\n"
-    "2. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
-    "3. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
-    "4. NULLABLE & ANALYZERS: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests) and `xunit.analyzers`.\n"
-    "5. >90% BRANCH COMPLETENESS: Write distinct test methods covering EVERY marked uncovered line (`hits=0`) and partial branch in `<BranchChecklist>` (happy path, invalid ModelState/null guards, not-found/empty results, and caught/thrown exceptions).\n"
-    "6. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
+    "1. CONCISE HIGH-ACCURACY BATCH: Emit 2–4 focused test methods per call covering the marked uncovered lines (`hits=0`) and branches in `<BranchChecklist>`.\n"
+    "2. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent(expected, actual)`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<OkObjectResult>(...)`, `await Assert.ThrowsAsync<T>(...)`).\n"
+    "3. DATES & TIMES: NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or compare `.Date` / `Assert.InRange(...)`.\n"
+    "4. COLLISIONS: Always use `global::Full.Namespace.TypeName` for every type marked `[COLLISION: use global::]`.\n"
+    "5. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
+    "6. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
+    "7. NULLABLE: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests).\n"
+    "8. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
 )
+
+
+def _auto_fix_common_syntax_slips(method: Dict[str, Any]) -> Dict[str, Any]:
+    """Deterministically repairs trivial weak-model slips (`_sut().` -> `_sut.`) before compiling."""
+    txt = method.get("full_text") or ""
+    if not txt:
+        return method
+    fixed = re.sub(r"(?<!\w)_sut\s*\(\s*\)\s*\.", "_sut.", txt)
+    if fixed != txt:
+        updated = dict(method)
+        updated["full_text"] = fixed
+        return updated
+    return method
+
+
+def _resolve_missing_usings_from_code(
+    methods: List[Dict[str, Any]],
+    base_ref_types: List[str],
+    symbol_table: Dict[str, Dict[str, Any]],
+    collisions: Dict[str, List[str]],
+) -> List[str]:
+    """Resolves unique, non-colliding namespaces from target refs AND generated test code."""
+    extra_usings: List[str] = []
+    seen = set()
+
+    def _add_ns(ns: str) -> None:
+        if ns and ns not in seen:
+            seen.add(ns)
+            extra_usings.append(ns)
+
+    for rt in base_ref_types or []:
+        sym_info = symbol_table.get(rt)
+        if sym_info and sym_info.get("namespace") and sym_info.get("name") not in collisions:
+            _add_ns(sym_info["namespace"])
+
+    # Also scan identifiers appearing inside generated test methods for unique symbol matches
+    short_to_ns: Dict[str, str] = {}
+    for sym_info in symbol_table.values():
+        nm = sym_info.get("name") or ""
+        ns = sym_info.get("namespace") or ""
+        if nm and ns and nm not in collisions and nm not in short_to_ns:
+            short_to_ns[nm] = ns
+
+    code_blob = "\n".join(m.get("full_text") or "" for m in methods)
+    if code_blob:
+        for ident in set(re.findall(r"\b[A-Z][A-Za-z0-9_]{2,}\b", code_blob)):
+            ns = short_to_ns.get(ident)
+            if ns:
+                _add_ns(ns)
+    return extra_usings
+
+
+def _build_diagnostic_symbol_hints(
+    cs_errors: List[str],
+    symbol_table: Dict[str, Dict[str, Any]],
+    collisions: Dict[str, List[str]],
+) -> str:
+    """Extracts exact Roslyn signatures for types/members mentioned in CS0246/CS0104/CS0117/CS1061/CS1503."""
+    wanted_names: Set[str] = set()
+    for err in cs_errors:
+        for m in re.finditer(r"'([A-Za-z_][A-Za-z0-9_.]*)'", err):
+            token = m.group(1).rsplit(".", 1)[-1]
+            if len(token) >= 2:
+                wanted_names.add(token)
+        # Disambiguate CS0104 explicitly: "'X' is an ambiguous reference between 'A' and 'B'"
+    hints: List[str] = []
+    for name in sorted(wanted_names):
+        if name in collisions:
+            hints.append(
+                f"COLLISION `{name}` — must use full `global::` name: "
+                + " OR ".join(collisions[name][:4])
+            )
+            continue
+        for gn, info in symbol_table.items():
+            if info.get("name") == name:
+                parts = [f"{info.get('kind', 'type')} {gn}"]
+                if info.get("enum_members"):
+                    parts.append("  values: " + ", ".join(info["enum_members"][:15]))
+                if info.get("constructors"):
+                    parts.append("  ctors: " + " | ".join(info["constructors"][:3]))
+                if info.get("properties"):
+                    parts.append("  props: " + "; ".join(info["properties"][:20]))
+                if info.get("methods"):
+                    parts.append("  methods: " + "; ".join(info["methods"][:12]))
+                hints.append("\n".join(parts))
+                break
+        if len(hints) >= 8:
+            break
+    return "\n".join(hints)
+
+
+def _summarize_cs_errors(cs_errors: List[str]) -> str:
+    """Returns a compact 1-line error summary like `CS0246x3 ('Foo'), CS1061x2`."""
+    counts: Dict[str, int] = {}
+    samples: List[str] = []
+    for ln in cs_errors:
+        m = re.search(r"error\s+(CS\d+|MSB\d+|NU\d+):\s*(.*)", ln)
+        if not m:
+            continue
+        code, msg = m.group(1), m.group(2).strip()
+        counts[code] = counts.get(code, 0) + 1
+        if len(samples) < 3:
+            tok = re.search(r"'([^']+)'", msg)
+            label = f"{code}('{tok.group(1)}')" if tok else code
+            if label not in samples:
+                samples.append(label)
+    if not samples:
+        return "compile error"
+    return ", ".join(samples)
 
 
 def _annotate_source_with_coverage(
@@ -102,7 +211,12 @@ def _format_dependency_signatures(
 
     if ref_types:
         parts.append("\nTouched Types (stripped signatures):")
-        for gn in sorted(ref_types)[:16]:
+        # Prioritize collision types and method-referenced types before alphabetical tail
+        prioritized = sorted(
+            ref_types,
+            key=lambda gn: (0 if (symbol_table.get(gn) or {}).get("name") in collisions else 1, gn),
+        )
+        for gn in prioritized[:24]:
             info = symbol_table.get(gn)
             if not info:
                 continue
@@ -110,13 +224,14 @@ def _format_dependency_signatures(
             header = f"// {info.get('kind', 'type')} {gn}{collision_note}"
             lines = [header]
             if info.get("enum_members"):
-                lines.append("  values: " + ", ".join(info["enum_members"][:20]))
+                parts_m = ", ".join(info["enum_members"][:20])
+                lines.append("  values: " + parts_m)
             if info.get("constructors"):
                 lines.append("  ctors: " + " | ".join(info["constructors"][:3]))
             if info.get("properties"):
-                lines.append("  props: " + "; ".join(info["properties"][:15]))
+                lines.append("  props: " + "; ".join(info["properties"][:25]))
             if info.get("methods"):
-                lines.append("  methods: " + "; ".join(info["methods"][:10]))
+                lines.append("  methods: " + "; ".join(info["methods"][:12]))
             parts.append("\n".join(lines))
 
     return "\n".join(parts) if parts else "None required."
@@ -274,7 +389,7 @@ class TestGeneratorAgent:
             if m.get("uses_dbcontext_mock"):
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden DbContext/DbSet Moq setup).")
                 continue
-            valid_methods.append(m)
+            valid_methods.append(_auto_fix_common_syntax_slips(m))
         return valid_methods
 
 
@@ -465,13 +580,13 @@ class BuildAndCoverageAgent:
                 repair_feedback = "No valid pure-xUnit `[Fact]`/`[Theory]` methods were returned. Return ONLY valid methods without FluentAssertions or DbContext mocks."
                 continue
 
-            # Resolve exact non-colliding namespaces for any DTO/model/enum touched by this method
-            extra_usings: List[str] = []
-            for rt in method_info.get("referenced_types") or []:
-                sym_info = symbol_table.get(rt)
-                if sym_info and sym_info.get("namespace") and sym_info.get("name") not in collisions:
-                    if sym_info["namespace"] not in extra_usings:
-                        extra_usings.append(sym_info["namespace"])
+            # Resolve exact non-colliding namespaces from method refs AND generated test code
+            extra_usings = _resolve_missing_usings_from_code(
+                methods=generated_methods,
+                base_ref_types=method_info.get("referenced_types") or [],
+                symbol_table=symbol_table,
+                collisions=collisions,
+            )
 
             # Snapshot exact pre-inject file bytes for atomic rollback if Roslyn removal cannot recover syntax
             pre_inject_bytes = test_file.read_bytes() if test_file.is_file() else b""
@@ -480,6 +595,7 @@ class BuildAndCoverageAgent:
             pre_inject_text = pre_inject_bytes.decode(pre_inject_enc, errors="ignore")
 
             injected_names = inject_methods_at_anchor(test_file, generated_methods, extra_usings=extra_usings)
+            injected_src_by_name = {m["name"]: (m.get("full_text") or "") for m in generated_methods}
 
             # Step A: Fast Compile Check (`dotnet build --no-restore`)
             build_ok, build_out = self._fast_build_no_restore()
@@ -498,12 +614,33 @@ class BuildAndCoverageAgent:
 
                 result.removed_failed.extend(sorted(offending))
                 kept = [n for n in injected_names if n not in offending]
+                err_brief = _summarize_cs_errors(cs_errors)
                 if kept:
-                    self.logger.info(f"[SALVAGE] Kept {len(kept)} error-free method(s), repairing {len(offending)} broken.")
-                repair_feedback = (
-                    f"Compile errors in {', '.join(sorted(offending))}:\n"
-                    + "\n".join(cs_errors[:12])
-                )
+                    self.logger.info(
+                        f"[SALVAGE] Kept {len(kept)} error-free method(s), repairing {len(offending)} broken ({err_brief})."
+                    )
+                else:
+                    self.logger.info(
+                        f"[REPAIR] Repairing {len(offending)} broken method(s) ({err_brief})."
+                    )
+
+                # Feed back exact CS errors + exact Roslyn symbol hints + broken method source
+                # so the model FIXES the offending methods instead of guessing blindly from scratch!
+                symbol_hints = _build_diagnostic_symbol_hints(cs_errors, symbol_table, collisions)
+                broken_snippets = [
+                    injected_src_by_name[n] for n in sorted(offending)[:3] if injected_src_by_name.get(n)
+                ]
+                fb_parts = [
+                    f"Compile errors in {', '.join(sorted(offending))}:\n" + "\n".join(cs_errors[:12])
+                ]
+                if symbol_hints:
+                    fb_parts.append("EXACT Roslyn Signatures for Error Types:\n" + symbol_hints)
+                if broken_snippets:
+                    fb_parts.append(
+                        "BROKEN Method Code to FIX directly (keep exact logic/scenario, fix ONLY the errors above):\n"
+                        + "\n\n".join(broken_snippets)[:2800]
+                    )
+                repair_feedback = "\n\n".join(fb_parts)
                 delta_lines = None
                 continue
 
