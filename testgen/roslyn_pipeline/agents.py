@@ -33,7 +33,7 @@ from testgen.roslyn_pipeline.coverage import (
 from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn, remove_test_methods_roslyn
 from testgen.roslyn_pipeline.scaffolder import inject_methods_at_anchor
 
-MAX_HELPER_LINES = 80
+MAX_HELPER_LINES = 180
 MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (well under 24K env budget & 262K Qwen hard limit)
 MAX_DEP_TYPES = 48
 MAX_METHOD_ITERATIONS = 3
@@ -53,13 +53,110 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "MANDATORY RULES:\n"
     "1. CONCISE HIGH-ACCURACY BATCH: Emit 2–4 focused test methods per call covering the marked uncovered lines (`hits=0`) and branches in `<BranchChecklist>`.\n"
     "2. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent(expected, actual)`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<OkObjectResult>(...)`, `await Assert.ThrowsAsync<T>(...)`).\n"
-    "3. DATES & TIMES: NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or compare `.Date` / `Assert.InRange(...)`.\n"
-    "4. COLLISIONS: Always use `global::Full.Namespace.TypeName` for every type marked `[COLLISION: use global::]`.\n"
-    "5. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
-    "6. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
-    "7. NULLABLE: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests).\n"
-    "8. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
+    "3. INITIALIZE NESTED OBJECTS & LISTS: Populate nested request/header/detail DTO properties and collections (never leave them `null` unless specifically testing a null-guard branch) to avoid `NullReferenceException`.\n"
+    "4. MATCH STRING FORMATS & DELIMITERS: When code uses `IndexOf`, `Substring`, `Split`, or `DateTime.Parse`, match the exact format/delimiter shown in `<TargetMethod>`, helpers, or `<ExistingTestExample>` so `Substring` never gets `-1`.\n"
+    "5. MOCK NON-NULL RETURNS: When the method dereferences a mocked dependency's return value (`res.Foo`), configure `.Returns(...)`/`.ReturnsAsync(...)` with an initialized object — never rely on Moq's default `null`.\n"
+    "6. DATES & TIMES: NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or compare `.Date` / `Assert.InRange(...)`.\n"
+    "7. COLLISIONS: Always use `global::Full.Namespace.TypeName` for every type marked `[COLLISION: use global::]`.\n"
+    "8. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
+    "9. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
+    "10. NULLABLE: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests).\n"
+    "11. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
 )
+
+
+_STACK_FRAME_FILE_RE = re.compile(r"\bin\s+([A-Za-z]:\\[^:\r\n]+\.cs):line\s+(\d+)")
+
+
+def _extract_throwing_source_snippets(
+    fail_msgs: Dict[str, str],
+    test_file: Path,
+    radius: int = 10,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Reads `±radius` lines around each throwing production `*.cs:line N` frame so Qwen sees the
+    EXACT null dereference or `Substring(..., -1)` line directly instead of guessing.
+    Returns `(combined_snippet_block, {method_name: short_loc_label})`.
+    """
+    test_name_l = test_file.name.lower()
+    seen_frames: Set[Tuple[str, int]] = set()
+    snippet_blocks: List[str] = []
+    loc_by_method: Dict[str, str] = {}
+
+    for fn, msg in fail_msgs.items():
+        picked_prod: Optional[Tuple[Path, int]] = None
+        for m in _STACK_FRAME_FILE_RE.finditer(msg or ""):
+            fpath = Path(m.group(1))
+            lno = int(m.group(2))
+            if fpath.name.lower() == test_name_l or "autogentests" in fpath.name.lower():
+                continue
+            if fpath.is_file():
+                picked_prod = (fpath, lno)
+                break
+        if picked_prod is None:
+            continue
+        fp, ln = picked_prod
+        loc_by_method[fn] = f"{fp.name}:{ln}"
+        key = (str(fp).lower(), ln)
+        if key in seen_frames or len(seen_frames) >= 2:
+            continue
+        seen_frames.add(key)
+        try:
+            lines = fp.read_text(encoding="utf-8-sig", errors="ignore").splitlines()
+        except OSError:
+            continue
+        start = max(0, ln - radius - 1)
+        end = min(len(lines), ln + radius)
+        window = []
+        for idx in range(start, end):
+            marker = "  // <--- EXCEPTION THROWN HERE" if (idx + 1) == ln else ""
+            prefix = ">>> " if (idx + 1) == ln else "    "
+            window.append(f"{prefix}{idx + 1}: {lines[idx]}{marker}")
+        snippet_blocks.append(f"// {fp.name} around line {ln}\n" + "\n".join(window))
+
+    return "\n\n".join(snippet_blocks)[:2400], loc_by_method
+
+
+def _extract_one_shot_existing_test(target_cls: Dict[str, Any], method_name: str, max_chars: int = 1400) -> str:
+    """Picks 1 real passing `[Fact]`/`[Theory]` example from matched existing tests for grounding."""
+    matches = target_cls.get("existing_test_matches") or []
+    if not matches:
+        return ""
+    m_low = (method_name or "").lower()
+    # Prefer a test file that already tests this exact method name
+    ordered_files: List[Tuple[int, Path, List[str]]] = []
+    for em in matches:
+        fp_raw = em.get("file_path") or ""
+        if not fp_raw:
+            continue
+        fp = Path(fp_raw)
+        if not fp.is_file():
+            continue
+        tmethods = list(em.get("test_methods") or [])
+        priority = 0 if any(m_low and m_low in tm.lower() for tm in tmethods) else 1
+        ordered_files.append((priority, fp, tmethods))
+
+    ordered_files.sort(key=lambda x: x[0])
+    for _prio, fp, tmethods in ordered_files[:2]:
+        try:
+            text = fp.read_text(encoding="utf-8-sig", errors="ignore")
+        except OSError:
+            continue
+        parsed = parse_test_methods_roslyn(text)
+        candidates = [m for m in (parsed.get("methods") or []) if m.get("has_test_attr")]
+        # Prefer one matching method_name, compact (<= 35 lines), pure xUnit
+        candidates.sort(
+            key=lambda m: (
+                0 if (m_low and m_low in (m.get("name") or "").lower()) else 1,
+                len((m.get("full_text") or "").splitlines()),
+            )
+        )
+        for c in candidates:
+            body = (c.get("full_text") or "").strip()
+            line_cnt = len(body.splitlines())
+            if body and 3 <= line_cnt <= 38 and len(body) <= max_chars and ".Should(" not in body:
+                return f"// Example from existing repo test `{fp.name}`:\n{body}"
+    return ""
 
 
 def _auto_fix_common_syntax_slips(method: Dict[str, Any]) -> Dict[str, Any]:
@@ -308,7 +405,7 @@ def build_method_prompt(
         h_src = h.get("source_code", "")
         h_lines = h_src.splitlines()
         if len(h_lines) > remaining_helper_budget:
-            h_src = "\n".join(h_lines[:remaining_helper_budget]) + "\n// ... [helper truncated at 80-line cap]"
+            h_src = "\n".join(h_lines[:remaining_helper_budget]) + f"\n// ... [helper truncated at {MAX_HELPER_LINES}-line cap]"
         remaining_helper_budget -= min(len(h_lines), remaining_helper_budget)
         helper_blocks.append(
             _annotate_source_with_coverage(
@@ -353,6 +450,13 @@ def build_method_prompt(
         f"<DependencySignatures>\n{dep_sigs}\n</DependencySignatures>",
         f"<ExistingTestsSummary>\n{existing_str}\n</ExistingTestsSummary>",
     ]
+
+    one_shot = _extract_one_shot_existing_test(target_cls, method.get("name", ""))
+    if one_shot:
+        sections.append(
+            f"<ExistingTestExample>\nMatch the real repo string formats, DTO setup, and mock style shown below:\n"
+            f"```csharp\n{one_shot}\n```\n</ExistingTestExample>"
+        )
 
     if repair_feedback:
         sections.append(
@@ -742,11 +846,14 @@ class BuildAndCoverageAgent:
                 return result
 
             if failed_now:
-                # Minimal 1-line console summary per failure so users see exact reason without log noise
+                throwing_snippets, loc_by_method = _extract_throwing_source_snippets(fail_msgs, test_file)
+
+                # Minimal 1-line console summary per failure including exact `File.cs:line` when available
                 for fn in sorted(failed_now)[:3]:
                     raw_msg = fail_msgs.get(fn, "assertion failure")
-                    one_line = " | ".join(ln.strip() for ln in raw_msg.splitlines() if ln.strip())[:140]
-                    self.logger.warning(f"[FAIL ] `{fn}`: {one_line}")
+                    one_line = " | ".join(ln.strip() for ln in raw_msg.splitlines() if ln.strip())[:120]
+                    loc_tag = f" @ {loc_by_method[fn]}" if fn in loc_by_method else ""
+                    self.logger.warning(f"[FAIL ] `{fn}`{loc_tag}: {one_line}")
                 if len(failed_now) > 3:
                     self.logger.warning(f"[FAIL ] ... and {len(failed_now) - 3} more failing test(s).")
                 self.logger.info(f"[LOCK ] Kept {len(passed_now)} passing, repairing {len(failed_now)} failing.")
@@ -758,6 +865,11 @@ class BuildAndCoverageAgent:
                 repair_feedback = (
                     f"Locked {len(passed_now)} passing test(s). Fix ONLY the failing test(s):\n{detail}"
                 )
+                if throwing_snippets:
+                    repair_feedback += (
+                        "\n\nEXACT Production Code Where Exception Was Thrown:\n"
+                        f"```csharp\n{throwing_snippets}\n```"
+                    )
                 if fail_snippets:
                     repair_feedback += (
                         "\n\nFAILING Method Code to FIX directly:\n"
@@ -768,6 +880,11 @@ class BuildAndCoverageAgent:
                 # Coverage Delta Path (all tests passed, method line-rate <= 0.90)
                 repair_feedback = None
                 delta_lines = m_uncov if m_uncov else None
+                if delta_lines:
+                    self.logger.info(
+                        f"[DELTA] All {len(passed_now)} new test(s) passed & locked "
+                        f"(method cov={m_rate*100:.1f}%, {len(delta_lines)} unhit line(s) left)."
+                    )
                 if not delta_lines:
                     result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
                     return result

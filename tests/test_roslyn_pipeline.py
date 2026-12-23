@@ -933,6 +933,48 @@ class TestRoslynPipeline(unittest.TestCase):
         self.assertIn("string RequestAt { get; set; }", cs0029_hints)
         self.assertIn('const string AssetClassUt = "UT"', cs0029_hints)
 
+    def test_extract_throwing_source_snippet_and_one_shot_example(self):
+        from testgen.roslyn_pipeline.agents import (
+            _extract_one_shot_existing_test,
+            _extract_throwing_source_snippets,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prod = root / "CommonService.cs"
+            prod.write_text(
+                "\n".join(f"var line{i} = {i};" for i in range(1, 20)),
+                encoding="utf-8",
+            )
+            test_file = root / "CommonService_AutoGenTests.cs"
+            test_file.write_text("// test", encoding="utf-8")
+
+            fail_msgs = {
+                "MyTest": f"NullReferenceException\n  at Svc.Helper() in {prod}:line 10\n  at T.MyTest() in {test_file}:line 25"
+            }
+            snip, locs = _extract_throwing_source_snippets(fail_msgs, test_file, radius=2)
+            self.assertEqual(locs.get("MyTest"), "CommonService.cs:10")
+            self.assertIn(">>> 10: var line10 = 10;  // <--- EXCEPTION THROWN HERE", snip)
+
+            existing = root / "CommonServiceTests.cs"
+            existing.write_text(
+                "using Xunit;\n"
+                "public class CommonServiceTests {\n"
+                "    [Fact]\n"
+                "    public void CheckRedeem_ValidInput_ReturnsOk() {\n"
+                '        var req = "SG|ENT-1|20250101";\n'
+                "        Assert.NotNull(req);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            one_shot = _extract_one_shot_existing_test(
+                {"existing_test_matches": [{"file_path": str(existing), "test_methods": ["CheckRedeem_ValidInput_ReturnsOk"]}]},
+                "CheckRedeem",
+            )
+            self.assertIn("SG|ENT-1|20250101", one_shot)
+            self.assertIn("CommonServiceTests.cs", one_shot)
+
 
 if __name__ == "__main__":
     unittest.main()
