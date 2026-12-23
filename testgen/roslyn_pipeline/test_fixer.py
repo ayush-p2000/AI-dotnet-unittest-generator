@@ -52,6 +52,9 @@ _ENV_BLOCKER_PATTERNS = (
 
 _STACK_FILE_LINE_RE = re.compile(r"\bin\s+([A-Za-z]:\\[^:\r\n]+\.cs):line\s+(\d+)")
 _CONSOLE_FAIL_RE = re.compile(r"^\s*([A-Za-z_][\w.]+)\.([A-Za-z_][\w`]+)(?:\([^)]*\))?\s+\[FAIL\]\s*$")
+_TESTERROR_RE = re.compile(
+    r"error\s+TESTERROR:\s*([A-Za-z_][\w.]+)\.([A-Za-z_][\w`]+)(?:\([^)]*\))?\s*(?:\([^)]*\))?:\s*(.*)"
+)
 
 
 @dataclass
@@ -196,6 +199,12 @@ def _parse_console_failures(combined_output: str, test_project_dir: Path) -> Lis
     lines = (combined_output or "").splitlines()
     for i, ln in enumerate(lines):
         m = _CONSOLE_FAIL_RE.match(ln)
+        msg_override = ""
+        if not m:
+            te = _TESTERROR_RE.search(ln)
+            if te:
+                m = te
+                msg_override = te.group(3).strip()
         if not m:
             continue
         cls_fqn, m_name = m.group(1), m.group(2)
@@ -204,7 +213,7 @@ def _parse_console_failures(combined_output: str, test_project_dir: Path) -> Lis
             continue
         seen.add(base_name)
         tail = "\n".join(lines[i + 1 : i + 12])
-        msg_line = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        msg_line = msg_override or (lines[i + 1].strip() if i + 1 < len(lines) else "")
         t_file, t_line, p_file, p_line = _extract_locations(tail, test_project_dir)
         if t_file is None:
             t_file = _find_test_file_fallback(test_project_dir, cls_fqn, m_name)

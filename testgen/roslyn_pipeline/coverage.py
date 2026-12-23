@@ -45,6 +45,7 @@ class CoverageSnapshot:
     branches_covered: int
     classes: Dict[str, ClassCoverage] = field(default_factory=dict)
     xml_path: Optional[Path] = None
+    trx_path: Optional[Path] = None
     command: str = ""
     returncode: int = 0
     raw_output: str = ""
@@ -249,6 +250,7 @@ def _build_coverlet_cmd(
     exclude_attrs: str,
     test_filter: Optional[str],
     threshold_line: Optional[int],
+    trx_file: Optional[Path] = None,
 ) -> List[str]:
     cmd = [
         get_dotnet_cmd(),
@@ -261,6 +263,9 @@ def _build_coverlet_cmd(
         cmd.extend(["--filter", test_filter])
 
     if use_msbuild:
+        if trx_file is not None:
+            trx_file.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--logger", f"trx;LogFileName={trx_file.name}", "--results-directory", str(trx_file.parent)])
         cmd.extend([
             "/p:CollectCoverage=true",
             "/p:CoverletOutputFormat=cobertura",
@@ -283,6 +288,8 @@ def _build_coverlet_cmd(
         if collector_dir.exists():
             shutil.rmtree(collector_dir, ignore_errors=True)
         collector_dir.mkdir(parents=True, exist_ok=True)
+        if trx_file is not None:
+            cmd.extend(["--logger", f"trx;LogFileName={trx_file.name}"])
         cmd.extend([
             "--collect:XPlat Code Coverage",
             "--results-directory",
@@ -322,6 +329,12 @@ def _run_coverlet_test(
     collector_dir = output_xml.parent / f"_collector_{output_xml.stem}"
 
     def _invoke(msbuild_mode: bool) -> Tuple[CoverageSnapshot, bool]:
+        run_trx = (output_xml.parent if msbuild_mode else collector_dir) / f"{output_xml.stem}.trx"
+        if run_trx.exists():
+            try:
+                run_trx.unlink(missing_ok=True)
+            except OSError:
+                pass
         cmd = _build_coverlet_cmd(
             test_csproj=test_csproj,
             output_xml=output_xml,
@@ -332,6 +345,7 @@ def _run_coverlet_test(
             exclude_attrs=exclude_attrs,
             test_filter=test_filter,
             threshold_line=threshold_line,
+            trx_file=run_trx if test_filter else None,
         )
         cmd_str = " ".join(cmd)
         logger.info(f"[COVERAGE] $ {cmd_str}")
@@ -344,6 +358,7 @@ def _run_coverlet_test(
                 xml_to_parse = found[0]
         xml_exists = xml_to_parse.is_file()
         snap = parse_cobertura_xml(xml_to_parse, allowed_assemblies=allowed_assemblies)
+        snap.trx_path = run_trx if (test_filter and run_trx.is_file()) else None
         snap.command = cmd_str
         snap.returncode = proc.returncode
         snap.raw_output = combined

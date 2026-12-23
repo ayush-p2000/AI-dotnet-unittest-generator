@@ -109,10 +109,24 @@ namespace RoslynScanner
             string SutArg,
             string? DisposeStmt);
 
+        private static string SafeIdent(string name)
+        {
+            string clean = new string((name ?? "arg").Where(c => char.IsLetterOrDigit(c) || c == '_').ToArray());
+            if (string.IsNullOrEmpty(clean) || char.IsDigit(clean[0])) clean = "arg" + clean;
+            return SyntaxFacts.GetKeywordKind(clean) != SyntaxKind.None ? "@" + clean : clean;
+        }
+
+        private static string RawIdent(string name)
+        {
+            string clean = new string((name ?? "arg").Where(c => char.IsLetterOrDigit(c) || c == '_').ToArray());
+            return string.IsNullOrEmpty(clean) ? "arg" : clean;
+        }
+
         private static WiringSpec BuildWiring(IndexedCtorParam p)
         {
-            string pName = p.Name;
-            string fieldBase = "_" + CamelCase(pName);
+            string rawName = RawIdent(p.Name);
+            string pName = SafeIdent(p.Name);
+            string fieldBase = "_" + CamelCase(p.Name);
             string pType = p.TypeGlobal;
             string inner = string.IsNullOrWhiteSpace(p.InnerTypeGlobal) ? "object" : p.InnerTypeGlobal;
 
@@ -122,8 +136,8 @@ namespace RoslynScanner
                     FieldDecls: new List<string> { $"private readonly {pType} {fieldBase};" },
                     CtorInits: new List<string>
                     {
-                        $"var {pName}Options = new DbContextOptionsBuilder<{pType}>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;",
-                        $"{fieldBase} = new {pType}({pName}Options);"
+                        $"var {rawName}Options = new DbContextOptionsBuilder<{pType}>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;",
+                        $"{fieldBase} = new {pType}({rawName}Options);"
                     },
                     OverrideParam: $"{pType}? {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}",
@@ -291,6 +305,10 @@ namespace RoslynScanner
             if (ctorParams.Any(p => p.DiKind == "configuration"))
             {
                 usingSet.Add("Microsoft.Extensions.Configuration");
+            }
+            if (isController)
+            {
+                usingSet.Add("Microsoft.AspNetCore.Mvc");
             }
             if (!string.IsNullOrWhiteSpace(tc.Namespace)) usingSet.Add(tc.Namespace);
             foreach (var u in tc.RequiredUsings ?? new List<string>())

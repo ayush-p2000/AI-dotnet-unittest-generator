@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from testgen.author import extract_csharp_code
-from testgen.dotnet import get_dotnet_cmd, run_subprocess_safe
+from testgen.dotnet import get_dotnet_cmd, run_subprocess_safe, write_text_resilient
 from testgen.logger import get_logger
-from testgen.model_client import CustomModelClient, ModelNotConfiguredError, ModelRateLimitError
+from testgen.model_client import CustomModelClient, ModelNotConfiguredError, ModelRateLimitError, parse_float_env
 from testgen.roslyn_pipeline.coverage import (
     CoverageSnapshot,
     MethodWorkItem,
@@ -309,23 +309,25 @@ def _map_lines_to_injected_methods(test_file: Path, injected_names: List[str], e
     return offending
 
 
-def _parse_trx_pass_fail(test_output: str, results_dir: Path, injected_names: List[str]) -> Tuple[Set[str], Set[str], Dict[str, str]]:
-    """Returns `(passed_method_names, failed_method_names, failure_messages)` from TRX/console."""
+def _parse_trx_pass_fail(
+    test_output: str,
+    trx_file: Optional[Path],
+    injected_names: List[str],
+) -> Tuple[Set[str], Set[str], Dict[str, str]]:
+    """Returns `(passed_method_names, failed_method_names, failure_messages)` from exact TRX or console."""
     passed: Set[str] = set()
     failed: Set[str] = set()
     messages: Dict[str, str] = {}
     injected_set = set(injected_names)
 
-    trx_files = sorted(results_dir.glob("**/*.trx"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if trx_files:
+    if trx_file is not None and trx_file.is_file():
         try:
-            root = ET.parse(trx_files[0]).getroot()
+            root = ET.parse(trx_file).getroot()
             for elem in root.iter():
                 if not elem.tag.endswith("UnitTestResult"):
                     continue
                 tname = elem.attrib.get("testName", "")
                 outcome = elem.attrib.get("outcome", "")
-                # Match short method name (ignoring params on [Theory])
                 short = tname.split("(")[0].rsplit(".", 1)[-1]
                 if short not in injected_set:
                     continue
@@ -347,10 +349,18 @@ def _parse_trx_pass_fail(test_output: str, results_dir: Path, injected_names: Li
 
     if not passed and not failed and test_output:
         for name in injected_names:
-            if re.search(rf"\bFailed\b.*?\b{re.escape(name)}\b", test_output):
+            esc = re.escape(name)
+            if (
+                re.search(rf"\bFailed\b.*?\b{esc}\b", test_output)
+                or re.search(rf"\b{esc}(?:\([^)]*\))?\s+\[FAIL\]", test_output)
+                or re.search(rf"error\s+TESTERROR:.*?\b{esc}\b", test_output)
+            ):
                 failed.add(name)
                 messages[name] = test_output[-800:]
-            elif re.search(rf"\bPassed\b.*?\b{re.escape(name)}\b", test_output):
+            elif (
+                re.search(rf"\bPassed\b.*?\b{esc}\b", test_output)
+                or re.search(rf"\b{esc}(?:\([^)]*\))?\s+\[PASS\]", test_output)
+            ):
                 passed.add(name)
     return passed, failed, messages
 
@@ -463,6 +473,12 @@ class BuildAndCoverageAgent:
                     if sym_info["namespace"] not in extra_usings:
                         extra_usings.append(sym_info["namespace"])
 
+            # Snapshot exact pre-inject file bytes for atomic rollback if Roslyn removal cannot recover syntax
+            pre_inject_bytes = test_file.read_bytes() if test_file.is_file() else b""
+            pre_inject_bom = pre_inject_bytes.startswith(b"\xef\xbb\xbf")
+            pre_inject_enc = "utf-8-sig" if pre_inject_bom else "utf-8"
+            pre_inject_text = pre_inject_bytes.decode(pre_inject_enc, errors="ignore")
+
             injected_names = inject_methods_at_anchor(test_file, generated_methods, extra_usings=extra_usings)
 
             # Step A: Fast Compile Check (`dotnet build --no-restore`)
@@ -471,10 +487,15 @@ class BuildAndCoverageAgent:
                 cs_errors, err_lines = _parse_cs_errors_with_lines(build_out, test_file)
                 offending = _map_lines_to_injected_methods(test_file, injected_names, err_lines)
                 if not offending:
-                    # Unknown compile error — strip all newly injected methods from this iteration
+                    # Unknown or structural compile error — restore exact pre-inject snapshot atomically
+                    write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                     offending = set(injected_names)
+                else:
+                    removed_cnt = remove_test_methods_roslyn(test_file, offending)
+                    if removed_cnt == 0:
+                        write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                        offending = set(injected_names)
 
-                remove_test_methods_roslyn(test_file, offending)
                 result.removed_failed.extend(sorted(offending))
                 kept = [n for n in injected_names if n not in offending]
                 if kept:
@@ -486,7 +507,8 @@ class BuildAndCoverageAgent:
                 delta_lines = None
                 continue
 
-            # Step B: Cumulative Scoped Test & Coverage Run (45s deadlock timeout)
+            # Step B: Cumulative Scoped Test & Coverage Run (configurable deadlock timeout, default 60s)
+            scoped_timeout = parse_float_env(["DOTNET_SCOPED_TEST_TIMEOUT"], 60.0)
             iter_xml = self.test_csproj.parent / "TestResults" / "iter.cobertura.xml"
             snap: CoverageSnapshot = run_scoped_coverage(
                 test_csproj=self.test_csproj,
@@ -494,14 +516,14 @@ class BuildAndCoverageAgent:
                 target_full_class_name=target_cls["full_name"],
                 existing_test_fqns=existing_fqns,
                 autogen_test_fqn=test_fqn,
-                timeout_sec=45.0,
+                timeout_sec=scoped_timeout,
                 output_xml=iter_xml,
             )
 
-            # Step C: Per-`[Fact]` Pass Locking
+            # Step C: Per-`[Fact]` Pass Locking (uses exact per-run TRX, never stale TRX)
             passed_now, failed_now, fail_msgs = _parse_trx_pass_fail(
                 snap.raw_output,
-                self.test_csproj.parent / "TestResults",
+                snap.trx_path,
                 injected_names,
             )
             if snap.timed_out:
@@ -611,16 +633,17 @@ class BuildAndCoverageAgent:
             cls_res.new_tests_added += len(m_res.locked_passed)
 
         # Task 5.5: Class-level >90% verification & top-up pass
+        scoped_timeout = parse_float_env(["DOTNET_SCOPED_TEST_TIMEOUT"], 60.0)
         cls_snap = run_scoped_coverage(
             test_csproj=self.test_csproj,
             target_assembly=target_class["assembly"],
             target_full_class_name=target_class["full_name"],
             existing_test_fqns=existing_fqns,
             autogen_test_fqn=test_fqn,
-            timeout_sec=45.0,
+            timeout_sec=scoped_timeout,
         )
         cc = get_class_coverage(cls_snap, target_class["full_name"])
-        if cc is not None:
+        if cc is not None and cc.lines_valid > 0:
             cls_res.final_line_rate = cc.line_rate
             cls_res.final_branch_rate = cls_snap.overall_branch_rate
             cls_res.uncovered_lines = cc.uncovered_lines
@@ -654,10 +677,10 @@ class BuildAndCoverageAgent:
                 target_full_class_name=target_class["full_name"],
                 existing_test_fqns=existing_fqns,
                 autogen_test_fqn=test_fqn,
-                timeout_sec=45.0,
+                timeout_sec=scoped_timeout,
             )
             cc2 = get_class_coverage(cls_snap2, target_class["full_name"])
-            if cc2 is not None:
+            if cc2 is not None and cc2.lines_valid > 0:
                 cls_res.final_line_rate = cc2.line_rate
                 cls_res.final_branch_rate = cls_snap2.overall_branch_rate
                 cls_res.uncovered_lines = cc2.uncovered_lines

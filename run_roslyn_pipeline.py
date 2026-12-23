@@ -410,6 +410,9 @@ def main() -> None:
         )
         logger.info(f"[REPORT] md={paths['markdown']} json={paths['json']}")
 
+    except KeyboardInterrupt:
+        logger.warning("[CANCELLED] Interrupted by user.")
+        sys.exit(130)
     except PreflightError as e:
         logger.error(f"[PREFLIGHT HALT] {e}")
         sys.exit(2)
