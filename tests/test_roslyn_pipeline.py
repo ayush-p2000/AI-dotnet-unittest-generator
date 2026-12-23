@@ -849,6 +849,8 @@ class TestRoslynPipeline(unittest.TestCase):
             final_text = test_file.read_text(encoding="utf-8")
             self.assertIn("Assert.Equal(4, _seed + 2);", final_text)
             self.assertIn("Assert.Equal(9, _seed - 1);", final_text)  # Rolled back intact!
+            self.assertNotIn("\r\r", test_file.read_bytes().decode("latin1"))
+            self.assertLessEqual(len(final_text.splitlines()), len(original_cs.splitlines()))
 
     def test_agent_auto_fix_slips_and_diagnostic_repair_hints(self):
         from testgen.roslyn_pipeline.agents import (

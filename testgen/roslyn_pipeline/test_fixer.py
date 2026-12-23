@@ -346,21 +346,21 @@ def _validate_fixed_method(original_name: str, candidate: Dict) -> Optional[str]
 
 
 def _replace_method_lines(file_text: str, start_line: int, end_line: int, new_method_text: str) -> str:
-    """Replaces lines `[start_line, end_line]` (1-indexed inclusive) preserving surrounding file exactly."""
-    eol = "\r\n" if "\r\n" in file_text else "\n"
-    lines = file_text.splitlines(keepends=False)
+    """Replaces lines `[start_line, end_line]` (1-indexed inclusive) preserving surrounding file line endings exactly."""
+    normalized = file_text.replace("\r\r\n", "\r\n")
+    eol = "\r\n" if "\r\n" in normalized else "\n"
+    lines = normalized.splitlines(keepends=False)
     indent_match = re.match(r"^(\s*)", lines[start_line - 1]) if 0 < start_line <= len(lines) else None
     indent = indent_match.group(1) if indent_match else "        "
 
-    raw_new = new_method_text.strip("\r\n").splitlines()
-    # Normalize indentation only if the returned snippet isn't already indented
+    raw_new = new_method_text.replace("\r\r\n", "\r\n").strip("\r\n").splitlines()
     if raw_new and not raw_new[0].startswith((" ", "\t")):
         indented_new = [indent + ln if ln.strip() else "" for ln in raw_new]
     else:
         indented_new = raw_new
 
     updated = lines[: start_line - 1] + indented_new + lines[end_line:]
-    trailing = eol if file_text.endswith(("\n", "\r\n")) else ""
+    trailing = eol if normalized.endswith(("\n", "\r\n")) else ""
     return eol.join(updated) + trailing
 
 

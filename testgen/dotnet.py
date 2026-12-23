@@ -349,7 +349,8 @@ def write_text_resilient(path: Path, content: str, encoding: str = "utf-8") -> N
                     os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
                 except OSError:
                     pass
-            path.write_text(content, encoding=encoding)
+            # `newline=""` preserves exact line endings on Windows (prevents `\r\n` -> `\r\r\n` doubling on repeated writes)
+            path.write_text(content, encoding=encoding, newline="")
             return
         except PermissionError as err:
             last_err = err
