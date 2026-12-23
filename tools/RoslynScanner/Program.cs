@@ -223,8 +223,13 @@ namespace RoslynScanner
         {
             if (args.Length == 0)
             {
-                Console.Error.WriteLine("Usage: RoslynScanner <path-to-target> [--output <path>]");
+                Console.Error.WriteLine("Usage: RoslynScanner [index|parse-methods|remove-methods] <path-to-target> [--output <path>]");
                 return 1;
+            }
+
+            if (args[0] is "index" or "parse-methods" or "remove-methods" or "scaffold" or "inject-methods" or "list-methods")
+            {
+                return SemanticIndexer.HandleSubcommand(args);
             }
 
             string targetPath = Path.GetFullPath(args[0]);

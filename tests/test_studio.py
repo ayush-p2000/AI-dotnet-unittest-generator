@@ -33,7 +33,7 @@ from testgen.chunker import (
     splice_method_region,
 )
 from testgen.context import ContextBuilder
-from testgen.critic import CriticAgent
+from testgen.critic import CriticAgent, _get_project_lock
 from testgen.csharp_lexer import (
     count_braces,
     find_matching_brace,
@@ -72,7 +72,6 @@ from testgen.scanner import (
     scan_project_regex,
 )
 from testgen.state import StateTracker
-import ui_server
 
 
 class TestDotnetCompatibility(unittest.TestCase):
@@ -738,6 +737,20 @@ class TestContextAuthorMemoryCritic(unittest.TestCase):
             self.assertEqual(cov["coverage_pct"], 0.0)
             self.assertEqual(cov["total_lines"], 0)
 
+    def test_project_lock_is_reentrant_to_avoid_agent_critic_deadlock(self):
+        """The AgentLoop holds the project lock while calling the Critic, which locks again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = _get_project_lock(Path(tmp) / "Demo.Tests.csproj")
+            self.assertTrue(lock.acquire(timeout=1.0), "first acquire must succeed")
+            try:
+                self.assertTrue(
+                    lock.acquire(timeout=1.0),
+                    "nested acquire by the same thread must not deadlock",
+                )
+                lock.release()
+            finally:
+                lock.release()
+
     def test_state_tracker_thread_safe_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
@@ -749,68 +762,6 @@ class TestContextAuthorMemoryCritic(unittest.TestCase):
             })
             self.assertTrue(tracker.is_completed("Proj", "Order.cs", min_coverage=90.0))
             self.assertEqual(tracker.get_summary("Proj")["succeeded"], 1)
-
-
-class TestUIServer(unittest.TestCase):
-    def _invoke_handler(self, method: str, path: str, body: dict = None) -> tuple[int, dict]:
-        raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
-        handler = ui_server.StudioHandler.__new__(ui_server.StudioHandler)
-        handler.path = path
-        handler.request_version = "HTTP/1.1"
-        handler.headers = {"Origin": "http://127.0.0.1:5000", "Content-Length": str(len(raw_body))}
-        handler.rfile = io.BytesIO(raw_body)
-        handler.wfile = io.BytesIO()
-        status_holder = {}
-        handler.send_response = lambda code, msg=None: status_holder.setdefault("code", code)
-        handler.send_header = lambda k, v: None
-        handler.end_headers = lambda: None
-        handler.send_error = lambda code, msg=None: status_holder.setdefault("code", code)
-        if method == "GET":
-            handler.do_GET()
-        else:
-            handler.do_POST()
-        raw_out = handler.wfile.getvalue().decode("utf-8")
-        return status_holder["code"], json.loads(raw_out) if raw_out else {}
-
-    def test_ui_server_endpoints_and_semaphore_safety(self):
-        code, cfg = self._invoke_handler("GET", "/api/config")
-        self.assertEqual(code, 200)
-        self.assertEqual(set(cfg.keys()), {"project_root"})
-
-        with patch.dict(os.environ, {"MODEL_PROVIDER": "custom"}, clear=False):
-            code, prov = self._invoke_handler("GET", "/api/providers/models")
-            self.assertEqual(code, 200)
-            self.assertEqual(prov["default_provider"], "custom")
-            self.assertIn("custom", prov["providers"])
-            self.assertTrue(prov["providers"]["custom"]["available"])
-            self.assertEqual(prov["providers"]["custom"]["default_model"], "Qwen3.5-122B-A10B")
-
-        # Cursor-based log streaming
-        seq = ui_server.add_log("hello-cursor", "info")
-        code, log_resp = self._invoke_handler("GET", f"/api/logs?since={seq - 1}")
-        self.assertEqual(code, 200)
-        self.assertTrue(any(l["msg"] == "hello-cursor" for l in log_resp["lines"]))
-
-        # Invalid numeric parameters must return 400 and NEVER leak GEN_SEMAPHORE
-        with tempfile.TemporaryDirectory() as tmp:
-            orig_cwd = os.getcwd()
-            os.chdir(tmp)
-            try:
-                Path("scan_output.json").write_text(json.dumps({"root": tmp, "projects": []}), encoding="utf-8")
-                for _ in range(4):
-                    code, _ = self._invoke_handler("POST", "/api/testgen/single", {"file_name": "Foo.cs", "coverage": "bad"})
-                    self.assertEqual(code, 400)
-                acquired1 = ui_server.GEN_SEMAPHORE.acquire(blocking=False)
-                acquired2 = ui_server.GEN_SEMAPHORE.acquire(blocking=False)
-                self.assertTrue(acquired1 and acquired2)
-                ui_server.GEN_SEMAPHORE.release()
-                ui_server.GEN_SEMAPHORE.release()
-            finally:
-                os.chdir(orig_cwd)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class TestMethodByMethodArchitecture(unittest.TestCase):

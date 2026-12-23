@@ -9,7 +9,7 @@ Repair/Fallback), locks passing regions, and runs final file-level verification.
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from testgen.author import AuthorAgent, ModelNotConfiguredError, ModelRateLimitError
 from testgen.chunker import (
@@ -141,6 +141,49 @@ class TestGenLoop:
             self.logger.info(f"   [AUTO-HEAL] Added {len(added)} missing project reference(s): {names}")
             return True
         return False
+
+    def _apply_compile_error_heals(
+        self,
+        candidate_code: str,
+        context: Dict[str, Any],
+        eval_result: Dict[str, Any],
+    ) -> Tuple[str, bool]:
+        """
+        Applies deterministic `using` injection and missing project-reference repair for a single
+        compile failure. Both repairs are applied before the caller re-runs the Critic, so a heal
+        costs one `dotnet test` instead of two or three.
+        """
+        if eval_result.get("status") != "COMPILE_ERROR":
+            return candidate_code, False
+
+        failure_cls = CriticAgent.classify_failure(eval_result)
+        missing = failure_cls.get("missing_symbols") or []
+        healed = candidate_code
+        changed = False
+
+        if failure_cls.get("category") in ("COMPILE_NAMESPACE_TYPE", "COMPILE_SIGNATURE_CONTRACT") and missing:
+            healed = self._auto_inject_missing_usings(
+                healed,
+                context,
+                extra_missing_symbols=missing,
+            )
+            if healed != candidate_code:
+                changed = True
+                self.logger.info(
+                    f"   [AUTO-HEAL] Injected missing namespace using(s) for: {', '.join(missing)}"
+                )
+
+        if self._auto_heal_missing_project_references(missing):
+            re_healed = self._auto_inject_missing_usings(
+                healed,
+                context,
+                extra_missing_symbols=missing,
+            )
+            if re_healed != healed:
+                healed = re_healed
+            changed = True
+
+        return healed, changed
 
     def _extract_class_fixture_preamble(self, skeleton_code: str) -> str:
         """Extracts class declaration + Mock fields + CreateSut helper from the test file for Author prompt."""
@@ -488,46 +531,20 @@ class TestGenLoop:
                             target_full_path=target_full_path,
                         )
 
-                        # Deterministic namespace/type self-healing before burning an LLM retry
-                        if eval_result.get("status") == "COMPILE_ERROR":
-                            failure_cls = CriticAgent.classify_failure(eval_result)
-                            if failure_cls["category"] in (
-                                "COMPILE_NAMESPACE_TYPE",
-                                "COMPILE_SIGNATURE_CONTRACT",
-                            ) and failure_cls["missing_symbols"]:
-                                healed = self._auto_inject_missing_usings(
-                                    candidate_file_code,
-                                    context,
-                                    extra_missing_symbols=failure_cls["missing_symbols"],
-                                )
-                                if healed != candidate_file_code:
-                                    self.logger.info(
-                                        f"   [AUTO-HEAL] Injected missing namespace using(s) for: "
-                                        f"{', '.join(failure_cls['missing_symbols'])}"
-                                    )
-                                    candidate_file_code = healed
-                                    test_file_path.write_text(candidate_file_code, encoding="utf-8")
-                                    eval_result = self.critic.run_tests_and_evaluate(
-                                        target_file_name,
-                                        target_full_path=target_full_path,
-                                    )
-
-                        # If the type is still missing, add the owning project reference from the scan manifest.
-                        if eval_result.get("status") == "COMPILE_ERROR":
-                            failure_cls = CriticAgent.classify_failure(eval_result)
-                            if self._auto_heal_missing_project_references(
-                                failure_cls.get("missing_symbols") or [],
-                            ):
-                                candidate_file_code = self._auto_inject_missing_usings(
-                                    candidate_file_code,
-                                    context,
-                                    extra_missing_symbols=failure_cls.get("missing_symbols") or [],
-                                )
-                                test_file_path.write_text(candidate_file_code, encoding="utf-8")
-                                eval_result = self.critic.run_tests_and_evaluate(
-                                    target_file_name,
-                                    target_full_path=target_full_path,
-                                )
+                        # Deterministic namespace/type + project-reference self-healing
+                        # (both repairs applied first, then a single re-evaluation)
+                        healed_code, heals_applied = self._apply_compile_error_heals(
+                            candidate_file_code,
+                            context,
+                            eval_result,
+                        )
+                        if heals_applied:
+                            candidate_file_code = healed_code
+                            test_file_path.write_text(candidate_file_code, encoding="utf-8")
+                            eval_result = self.critic.run_tests_and_evaluate(
+                                target_file_name,
+                                target_full_path=target_full_path,
+                            )
 
                         # Never leave an uncompilable candidate on disk for concurrent workers
                         if eval_result.get("status") == "COMPILE_ERROR":
@@ -704,7 +721,28 @@ class TestGenLoop:
 
         self.logger.info(f"\n>>> [FINAL RESOLVE CHECK] Verifying full test suite for {target_file_name}...")
         test_file_path.write_text(current_best_file_code, encoding="utf-8")
-        final_eval = self.critic.run_tests_and_evaluate(target_file_name, target_full_path=target_full_path)
+
+        # Reuse the last evaluation when the file on disk is byte-identical to it. This avoids
+        # one redundant full `dotnet test` per generated file (a major chunk of wall-clock time
+        # on solutions with many project references).
+        final_eval: Optional[Dict[str, Any]] = None
+        if (
+            baseline_eval
+            and baseline_eval.get("status") not in ("COMPILE_ERROR", "NO_TESTS")
+            and int(baseline_eval.get("test_counts", {}).get("total", 0)) > 0
+        ):
+            try:
+                if test_file_path.read_text(encoding="utf-8", errors="ignore") == current_best_file_code:
+                    final_eval = baseline_eval
+                    self.logger.info(
+                        ">>> [FINAL RESOLVE CHECK] File unchanged since the last passing evaluation; "
+                        "reusing it instead of re-running `dotnet test`."
+                    )
+            except Exception:
+                final_eval = None
+
+        if final_eval is None:
+            final_eval = self.critic.run_tests_and_evaluate(target_file_name, target_full_path=target_full_path)
         log_critic_evaluation(target_file_name, total_llm_iterations, final_eval, self.target_coverage_pct)
         final_cov = float(final_eval.get("coverage_pct", 0.0))
         final_passed = bool(final_eval.get("passed", False))
@@ -918,40 +956,18 @@ class TestGenLoop:
             )
 
             if eval_result.get("status") == "COMPILE_ERROR":
-                failure_cls = CriticAgent.classify_failure(eval_result)
-                if failure_cls["category"] in (
-                    "COMPILE_NAMESPACE_TYPE",
-                    "COMPILE_SIGNATURE_CONTRACT",
-                ) and failure_cls["missing_symbols"]:
-                    healed = self._auto_inject_missing_usings(
-                        test_code,
-                        context,
-                        extra_missing_symbols=failure_cls["missing_symbols"],
+                healed_code, heals_applied = self._apply_compile_error_heals(
+                    test_code,
+                    context,
+                    eval_result,
+                )
+                if heals_applied:
+                    test_code = healed_code
+                    test_file_path.write_text(test_code, encoding="utf-8")
+                    eval_result = self.critic.run_tests_and_evaluate(
+                        target_file_name,
+                        target_full_path=target_full_path,
                     )
-                    if healed != test_code:
-                        test_code = healed
-                        test_file_path.write_text(test_code, encoding="utf-8")
-                        eval_result = self.critic.run_tests_and_evaluate(
-                            target_file_name,
-                            target_full_path=target_full_path,
-                        )
-
-                # If the type is still missing, add the owning project reference from the scan manifest.
-                if eval_result.get("status") == "COMPILE_ERROR":
-                    failure_cls = CriticAgent.classify_failure(eval_result)
-                    if self._auto_heal_missing_project_references(
-                        failure_cls.get("missing_symbols") or [],
-                    ):
-                        test_code = self._auto_inject_missing_usings(
-                            test_code,
-                            context,
-                            extra_missing_symbols=failure_cls.get("missing_symbols") or [],
-                        )
-                        test_file_path.write_text(test_code, encoding="utf-8")
-                        eval_result = self.critic.run_tests_and_evaluate(
-                            target_file_name,
-                            target_full_path=target_full_path,
-                        )
 
             status = eval_result["status"]
             coverage = float(eval_result.get("coverage_pct", 0.0))

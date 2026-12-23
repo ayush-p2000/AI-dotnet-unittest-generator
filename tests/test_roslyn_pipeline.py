@@ -1,0 +1,590 @@
+"""
+Verification Suite for Deterministic Roslyn-First, Two-Agent TestGen Pipeline
+=============================================================================
+Validates Phases 1–6 (including real RoslynScanner CSharpCompilation indexing,
+global:: collision detection, offline preflight, Cobertura scoping, deterministic
+scaffolding, per-[Fact] salvaging & locking, checkpointing, and final reports).
+"""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from testgen.model_client import CustomModelClient, ModelResponse
+from testgen.roslyn_pipeline.agents import (
+    MAX_PROMPT_CHARS,
+    BuildAndCoverageAgent,
+    TestGeneratorAgent,
+    build_method_prompt,
+)
+from testgen.roslyn_pipeline.coverage import (
+    CoverageSnapshot,
+    MethodWorkItem,
+    build_coverlet_scope_filters,
+    build_work_queue,
+    parse_cobertura_xml,
+)
+from testgen.roslyn_pipeline.indexer import (
+    parse_test_methods_roslyn,
+    remove_test_methods_roslyn,
+    run_roslyn_index,
+)
+from testgen.roslyn_pipeline.preflight import (
+    LOCKED_TEST_PACKAGES,
+    PreflightError,
+    sync_project_references,
+    verify_locked_packages_offline,
+)
+from testgen.roslyn_pipeline.reporter import (
+    PipelineCheckpoint,
+    generate_coverage_reports,
+)
+from testgen.roslyn_pipeline.scaffolder import (
+    AGENT_ANCHOR,
+    inject_methods_at_anchor,
+    scaffold_target_test_file,
+)
+
+
+def _create_synthetic_solution(root: Path) -> dict:
+    """Creates a realistic multi-project .NET 10 solution with BL, Api, ViewModels, Common library, and UnitTests."""
+    common_dir = root / "Library" / "Demo.Common"
+    vm_dir = root / "src" / "Demo.ViewModels"
+    bl_dir = root / "src" / "Demo.BL"
+    api_dir = root / "src" / "Demo.Api"
+    test_dir = root / "src" / "Demo.UnitTests"
+    for d in (common_dir, vm_dir, bl_dir, api_dir, test_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    common_csproj = common_dir / "Demo.Common.csproj"
+    common_csproj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+        encoding="utf-8",
+    )
+    (common_dir / "IOrderRepository.cs").write_text(
+        "namespace Demo.Common;\n"
+        "public interface IOrderRepository { Task<string?> FindAsync(int id, CancellationToken ct = default); }\n"
+        "public sealed class AppSettings { public string Currency { get; set; } = \"USD\"; }\n"
+        "public enum OrderStatus { Pending = 0, Completed = 1 }\n",
+        encoding="utf-8",
+    )
+
+    vm_csproj = vm_dir / "Demo.ViewModels.csproj"
+    vm_csproj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+        encoding="utf-8",
+    )
+    (vm_dir / "Order.cs").write_text(
+        "namespace Demo.ViewModels;\n"
+        "public class Order { public int Id { get; set; } public string Code { get; set; } = \"\"; }\n",
+        encoding="utf-8",
+    )
+
+    bl_csproj = bl_dir / "Demo.BL.csproj"
+    bl_csproj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk">\n'
+        '  <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable></PropertyGroup>\n'
+        '  <ItemGroup>\n'
+        '    <ProjectReference Include="..\\Demo.ViewModels\\Demo.ViewModels.csproj" />\n'
+        '    <ProjectReference Include="..\\..\\Library\\Demo.Common\\Demo.Common.csproj" />\n'
+        '  </ItemGroup>\n'
+        '</Project>',
+        encoding="utf-8",
+    )
+    (bl_dir / "Order.cs").write_text(
+        "namespace Demo.BL;\n"
+        "public class Order { public int Id { get; set; } public decimal Total { get; set; } }\n",
+        encoding="utf-8",
+    )
+    (bl_dir / "AppDbContext.cs").write_text(
+        "namespace Demo.BL;\n"
+        "public class DbContext { }\n"
+        "public class AppDbContext : DbContext { public AppDbContext(object opts) { } }\n",
+        encoding="utf-8",
+    )
+    (bl_dir / "OrderService.cs").write_text(
+        "using System;\n"
+        "using System.Threading;\n"
+        "using System.Threading.Tasks;\n"
+        "using Demo.Common;\n"
+        "namespace Demo.BL;\n"
+        "public interface IConfiguration { string? this[string key] { get; } }\n"
+        "public interface IOptions<T> { T Value { get; } }\n"
+        "public interface ILogger<T> { }\n"
+        "public interface IHttpClientFactory { System.Net.Http.HttpClient CreateClient(string name); }\n"
+        "public class OrderService\n"
+        "{\n"
+        "    private readonly IOrderRepository _repo;\n"
+        "    private readonly AppDbContext _db;\n"
+        "    private readonly IConfiguration _config;\n"
+        "    private readonly IOptions<AppSettings> _opts;\n"
+        "    private readonly ILogger<OrderService> _logger;\n"
+        "    private readonly IHttpClientFactory _httpFactory;\n"
+        "    public OrderService(IOrderRepository repo, AppDbContext db, IConfiguration config, IOptions<AppSettings> opts, ILogger<OrderService> logger, IHttpClientFactory httpFactory)\n"
+        "    {\n"
+        "        ArgumentNullException.ThrowIfNull(repo);\n"
+        "        _repo = repo;\n"
+        "        _db = db;\n"
+        "        _config = config;\n"
+        "        _opts = opts;\n"
+        "        _logger = logger;\n"
+        "        _httpFactory = httpFactory;\n"
+        "    }\n"
+        "    public async Task<string> CreateOrder(int id, decimal amount, CancellationToken ct = default)\n"
+        "    {\n"
+        "        try\n"
+        "        {\n"
+        "            if (id <= 0)\n"
+        "            {\n"
+        "                return \"invalid\";\n"
+        "            }\n"
+        "            else\n"
+        "            {\n"
+        "                var found = await _repo.FindAsync(id, ct) ?? \"missing\";\n"
+        "                var norm = NormalizeAmount(amount);\n"
+        "                return found + \":\" + norm;\n"
+        "            }\n"
+        "        }\n"
+        "        catch (InvalidOperationException)\n"
+        "        {\n"
+        "            return \"error\";\n"
+        "        }\n"
+        "    }\n"
+        "    private string NormalizeAmount(decimal amount)\n"
+        "    {\n"
+        "        return amount switch\n"
+        "        {\n"
+        "            <= 0 => \"zero\",\n"
+        "            _ => amount.ToString(),\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "internal class InternalOnlyService\n"
+        "{\n"
+        "    public int Secret() => 42;\n"
+        "}\n"
+        "public static class ExternalHelper { public static int Compute(int x) => x + 1; }\n"
+        "public class LegacyStaticCaller\n"
+        "{\n"
+        "    public int Run(int x) => ExternalHelper.Compute(x);\n"
+        "}\n"
+        "public static class ServiceCollectionExtensions\n"
+        "{\n"
+        "    public static object AddDemo(this IServiceCollection s) => s;\n"
+        "}\n"
+        "public interface IServiceCollection { }\n",
+        encoding="utf-8",
+    )
+
+    api_csproj = api_dir / "Demo.Api.csproj"
+    api_csproj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk">\n'
+        '  <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable></PropertyGroup>\n'
+        '  <ItemGroup><ProjectReference Include="..\\Demo.BL\\Demo.BL.csproj" /></ItemGroup>\n'
+        '</Project>',
+        encoding="utf-8",
+    )
+    (api_dir / "Program.cs").write_text(
+        "namespace Demo.Api; public class Program { public static void Main() {} }\n",
+        encoding="utf-8",
+    )
+    (api_dir / "OrdersController.cs").write_text(
+        "using Demo.BL;\n"
+        "namespace Demo.Api;\n"
+        "public class ControllerBase\n"
+        "{\n"
+        "    public object? HttpContext { get; set; }\n"
+        "    public object? User { get; set; }\n"
+        "    public FakeModelState ModelState { get; } = new();\n"
+        "}\n"
+        "public class FakeModelState { public bool IsValid { get; set; } = true; }\n"
+        "public class OrdersController : ControllerBase\n"
+        "{\n"
+        "    private readonly OrderService _svc;\n"
+        "    public OrdersController(OrderService svc) { _svc = svc; }\n"
+        "    public string Get(int id)\n"
+        "    {\n"
+        "        if (!ModelState.IsValid) return \"bad\";\n"
+        "        var _ = HttpContext;\n"
+        "        var __ = User;\n"
+        "        return id.ToString();\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    test_csproj = test_dir / "Demo.UnitTests.csproj"
+    test_csproj.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk">\n'
+        '  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>\n'
+        '  <ItemGroup><ProjectReference Include="..\\Demo.BL\\Demo.BL.csproj" /></ItemGroup>\n'
+        '</Project>',
+        encoding="utf-8",
+    )
+    (test_dir / "OrderServiceTests.cs").write_text(
+        "using Demo.BL;\n"
+        "namespace Demo.UnitTests;\n"
+        "public class FactAttribute : System.Attribute {}\n"
+        "public class OrderServiceTests\n"
+        "{\n"
+        "    [Fact]\n"
+        "    public void Smoke() { OrderService? s = null; _ = s; }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "root": root,
+        "common_csproj": common_csproj,
+        "vm_csproj": vm_csproj,
+        "bl_csproj": bl_csproj,
+        "api_csproj": api_csproj,
+        "test_csproj": test_csproj,
+    }
+
+
+class TestRoslynPipeline(unittest.TestCase):
+    def test_phase1_transitive_sync_and_offline_package_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sol = _create_synthetic_solution(Path(tmp))
+            bl_before = sol["bl_csproj"].read_text(encoding="utf-8")
+
+            added = sync_project_references(sol["test_csproj"], [sol["api_csproj"], sol["bl_csproj"]])
+            # Production csproj must NEVER be modified
+            self.assertEqual(sol["bl_csproj"].read_text(encoding="utf-8"), bl_before)
+            self.assertTrue(any("Demo.Api.csproj" in a for a in added))
+            self.assertTrue(any("Demo.ViewModels.csproj" in a for a in added))
+            self.assertTrue(any("Demo.Common.csproj" in a for a in added))
+
+            # Missing assets & packages MUST halt immediately with PreflightError
+            with self.assertRaises(PreflightError) as ctx:
+                verify_locked_packages_offline(sol["test_csproj"])
+            self.assertIn("project.assets.json", str(ctx.exception))
+            self.assertIn("Moq", str(ctx.exception))
+
+            # Passing offline check when exact locked versions exist in assets + cache
+            fake_cache = Path(tmp) / "nuget_cache"
+            pkg_refs_xml = []
+            assets_libs = {}
+            for name, ver in LOCKED_TEST_PACKAGES.items():
+                pkg_refs_xml.append(f'    <PackageReference Include="{name}" Version="{ver}" />')
+                assets_libs[f"{name}/{ver}"] = {"type": "package"}
+                (fake_cache / name.lower() / ver).mkdir(parents=True, exist_ok=True)
+
+            sol["test_csproj"].write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>\n'
+                + "\n".join(pkg_refs_xml)
+                + "\n</ItemGroup></Project>",
+                encoding="utf-8",
+            )
+            obj_dir = sol["test_csproj"].parent / "obj"
+            obj_dir.mkdir(exist_ok=True)
+            (obj_dir / "project.assets.json").write_text(
+                json.dumps({"packageFolders": {str(fake_cache): {}}, "libraries": assets_libs}),
+                encoding="utf-8",
+            )
+            verified = verify_locked_packages_offline(sol["test_csproj"])
+            self.assertEqual(verified["Moq"], "4.20.72")
+            self.assertEqual(verified["xunit.analyzers"], "1.17.0")
+            self.assertEqual(verified["coverlet.msbuild"], "6.0.4")
+
+            # Flex mode accepts alternate cached versions for arbitrary .NET 10 repos (still strictly offline)
+            (fake_cache / "xunit" / "2.9.3").mkdir(parents=True, exist_ok=True)
+            assets_libs["xunit/2.9.3"] = {"type": "package"}
+            (obj_dir / "project.assets.json").write_text(
+                json.dumps({"packageFolders": {str(fake_cache): {}}, "libraries": assets_libs}),
+                encoding="utf-8",
+            )
+            flex_verified = verify_locked_packages_offline(sol["test_csproj"], strict_locked=False)
+            self.assertEqual(flex_verified["xunit"], "2.9.3")
+            self.assertEqual(flex_verified["Moq"], "4.20.72")
+
+    def test_phase2_and_phase4_real_roslyn_index_and_scaffolder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sol = _create_synthetic_solution(Path(tmp))
+            sync_project_references(sol["test_csproj"], [sol["api_csproj"], sol["bl_csproj"]])
+
+            idx = run_roslyn_index(sol["test_csproj"])
+            self.assertIn("Demo.BL", idx["coverage_assemblies"])
+            self.assertIn("Demo.Api", idx["coverage_assemblies"])
+            self.assertIn("Demo.ViewModels", idx["excluded_assemblies"])
+            self.assertIn("Demo.Common", idx["excluded_assemblies"])
+
+            # Collision detection for BL.Order vs ViewModels.Order
+            self.assertIn("Order", idx["short_name_collisions"])
+            self.assertIn("global::Demo.BL.Order", idx["short_name_collisions"]["Order"])
+            self.assertIn("global::Demo.ViewModels.Order", idx["short_name_collisions"]["Order"])
+
+            # Exemptions (Internal without IVT, Program.cs, DI extension, pure DTO)
+            exempt_names = {e["class_name"] for e in idx["exemptions"]}
+            self.assertTrue(any("InternalOnlyService" in n for n in exempt_names))
+            self.assertTrue(any("Program" in n for n in exempt_names))
+            self.assertTrue(any("ServiceCollectionExtensions" in n for n in exempt_names))
+
+            targets = {t["name"]: t for t in idx["target_classes"]}
+            self.assertIn("OrderService", targets)
+            self.assertIn("OrdersController", targets)
+
+            order_svc = targets["OrderService"]
+            di_kinds = {p["name"]: p["di_kind"] for p in order_svc["selected_constructor"]["parameters"]}
+            self.assertEqual(di_kinds["repo"], "interface")
+            self.assertEqual(di_kinds["db"], "db_context")
+            self.assertEqual(di_kinds["config"], "configuration")
+            self.assertEqual(di_kinds["opts"], "options")
+            self.assertEqual(di_kinds["logger"], "logger")
+            self.assertEqual(di_kinds["httpFactory"], "http_client_factory")
+            self.assertIn("repo", order_svc["selected_constructor"]["null_guard_params"])
+
+            create_order = next(m for m in order_svc["methods"] if m["name"] == "CreateOrder")
+            self.assertIn("NormalizeAmount", create_order["called_private_helpers"])
+            branch_kinds = {b["kind"] for b in create_order["branch_checklist"]}
+            self.assertTrue({"if", "else", "null_coalesce", "try_catch", "early_return"}.issubset(branch_kinds))
+
+            # Static blocker detected
+            legacy = targets["LegacyStaticCaller"]
+            run_m = next(m for m in legacy["methods"] if m["name"] == "Run")
+            self.assertTrue(any("ExternalHelper.Compute" in b for b in run_m["static_blockers"]))
+
+            # Controller flags
+            ctrl = targets["OrdersController"]
+            self.assertTrue(ctrl["is_controller"])
+            self.assertTrue(ctrl["uses_http_context"])
+            self.assertTrue(ctrl["uses_model_state"])
+            self.assertTrue(ctrl["uses_user_principal"])
+
+            # Existing test matched via Roslyn SemanticModel
+            self.assertTrue(any(m["test_class_fqn"].endswith("OrderServiceTests") and m["verified_by_roslyn"]
+                                for m in order_svc["existing_test_matches"]))
+
+            # Phase 4: Deterministic Scaffolding
+            sc = scaffold_target_test_file(sol["test_csproj"], order_svc)
+            sc_code = sc["file_path"].read_text(encoding="utf-8")
+            self.assertIn("AutoGenerated", str(sc["file_path"]))
+            self.assertIn("UseInMemoryDatabase", sc_code)
+            self.assertIn(": IDisposable", sc_code)
+            self.assertIn("AddInMemoryCollection(_configData)", sc_code)
+            self.assertIn("Options.Create(", sc_code)
+            self.assertIn("HttpMessageHandler", sc_code)
+            self.assertIn("Constructor_WhenRepoIsNull_ThrowsArgumentNullException", sc_code)
+            self.assertIn(AGENT_ANCHOR, sc_code)
+            self.assertNotIn("using FluentAssertions", sc_code)
+            self.assertNotIn("Mock<global::Demo.BL.AppDbContext>", sc_code)
+
+            ctrl_sc = scaffold_target_test_file(sol["test_csproj"], ctrl)
+            ctrl_code = ctrl_sc["file_path"].read_text(encoding="utf-8")
+            self.assertIn("DefaultHttpContext", ctrl_code)
+            self.assertIn("SetAuthenticatedUser", ctrl_code)
+
+            # Parse & remove methods via real Roslyn AST
+            parsed = parse_test_methods_roslyn(
+                "[Fact]\npublic void Ok_Test() { Assert.True(true); }\n"
+                "[Fact]\npublic void Bad_Fluent() { var x = 1; x.Should().Be(1); }\n"
+                "[Fact]\npublic void Bad_Db() { var m = new Mock<AppDbContext>(); }\n"
+            )
+            by_name = {m["name"]: m for m in parsed["methods"]}
+            self.assertFalse(by_name["Ok_Test"]["uses_fluent_assertions"])
+            self.assertTrue(by_name["Bad_Fluent"]["uses_fluent_assertions"])
+            self.assertTrue(by_name["Bad_Db"]["uses_dbcontext_mock"])
+
+            inserted = inject_methods_at_anchor(sc["file_path"], [by_name["Ok_Test"], by_name["Bad_Fluent"]])
+            self.assertEqual(inserted, ["Ok_Test", "Bad_Fluent"])
+            removed = remove_test_methods_roslyn(sc["file_path"], {"Bad_Fluent"})
+            self.assertEqual(removed, 1)
+            after_rm = sc["file_path"].read_text(encoding="utf-8")
+            self.assertIn("Ok_Test", after_rm)
+            self.assertNotIn("Bad_Fluent", after_rm)
+            self.assertIn(AGENT_ANCHOR, after_rm)
+
+    def test_phase3_cobertura_scoping_and_phase6_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xml_path = Path(tmp) / "baseline.cobertura.xml"
+            xml_path.write_text(
+                '<coverage line-rate="0.5" branch-rate="0.5" branches-valid="4" branches-covered="2">\n'
+                '  <packages>\n'
+                '    <package name="Demo.BL">\n'
+                '      <classes>\n'
+                '        <class name="Demo.BL.OrderService" filename="OrderService.cs">\n'
+                '          <lines>\n'
+                '            <line number="10" hits="1" />\n'
+                '            <line number="11" hits="1" branch="true" condition-coverage="50% (1/2)" />\n'
+                '            <line number="12" hits="0" />\n'
+                '            <line number="50" hits="0" />\n'
+                '          </lines>\n'
+                '        </class>\n'
+                '      </classes>\n'
+                '    </package>\n'
+                '    <package name="Demo.ViewModels">\n'
+                '      <classes>\n'
+                '        <class name="Demo.ViewModels.Order" filename="Order.cs">\n'
+                '          <lines><line number="1" hits="0" /></lines>\n'
+                '        </class>\n'
+                '      </classes>\n'
+                '    </package>\n'
+                '  </packages>\n'
+                '</coverage>\n',
+                encoding="utf-8",
+            )
+            inc, exc, attrs = build_coverlet_scope_filters(["Demo.BL", "Demo.Api"], ["Demo.ViewModels"])
+            self.assertEqual(inc, "[Demo.BL]*,[Demo.Api]*")
+            self.assertIn("[*ViewModel*]*", exc)
+            self.assertIn("ExcludeFromCodeCoverageAttribute", attrs)
+
+            snap = parse_cobertura_xml(xml_path, allowed_assemblies={"Demo.BL"})
+            self.assertEqual(snap.lines_valid, 4)
+            self.assertEqual(snap.lines_covered, 2)
+            self.assertAlmostEqual(snap.overall_line_rate, 0.5)
+            self.assertNotIn("Demo.ViewModels.Order", snap.classes)
+            self.assertEqual(snap.classes["Demo.BL.OrderService"].partial_branch_lines[11], "50% (1/2)")
+
+            idx_data = {
+                "test_csproj": "Demo.UnitTests.csproj",
+                "coverage_assemblies": ["Demo.BL"],
+                "excluded_assemblies": ["Demo.ViewModels"],
+                "short_name_collisions": {},
+                "symbol_table": {},
+                "exemptions": [{"assembly": "Demo.BL", "class_name": "Demo.BL.InternalOnly", "reason": "No IVT"}],
+                "target_classes": [
+                    {
+                        "assembly": "Demo.BL",
+                        "role": "bl",
+                        "name": "OrderService",
+                        "full_name": "Demo.BL.OrderService",
+                        "global_name": "global::Demo.BL.OrderService",
+                        "methods": [
+                            {
+                                "name": "CreateOrder",
+                                "accessibility": "public",
+                                "start_line": 10,
+                                "end_line": 15,
+                                "source_code": "public void CreateOrder()\n{\n    var x = 1;\n}",
+                                "called_private_helpers": ["Helper"],
+                                "branch_checklist": [{"line": 11, "kind": "if", "description": "if x"}],
+                                "static_blockers": ["Line 12: static call `Foo.Bar()`"],
+                            }
+                        ],
+                        "private_helpers": [
+                            {"name": "Helper", "start_line": 49, "end_line": 55, "source_code": "private void Helper()\n{\n    return;\n}"}
+                        ],
+                        "existing_test_matches": [{"test_class_fqn": "T.OrderServiceTests", "test_methods": ["Smoke"]}],
+                    }
+                ],
+            }
+            cls_q, m_map = build_work_queue(idx_data, snap)
+            self.assertEqual(len(cls_q), 1)
+            wi = m_map["Demo.BL.OrderService"][0]
+            self.assertEqual(wi.uncovered_lines, [12])
+            self.assertEqual(wi.attached_private_helpers[0]["uncovered_lines"], [50])
+
+            # Prompt slicer stays under budget and includes inline markers
+            sys_p, usr_p = build_method_prompt("Test Class: OrderService_AutoGenTests", wi, {}, {})
+            self.assertIn("Assert.Equivalent", sys_p)
+            self.assertLessEqual(len(usr_p), MAX_PROMPT_CHARS)
+            self.assertIn("UNCOVERED LINE #12", usr_p)
+            self.assertIn("UNCOVERED LINE #50", usr_p)
+
+            # Checkpoint & Report Generation
+            cp = PipelineCheckpoint(Path(tmp) / "cp.json")
+            cp.record_class("Demo.BL.OrderService", "Demo.BL", "bl", 0.5, 0.95, 0.9, 1, 4, "", [], [])
+            self.assertTrue(cp.is_completed("Demo.BL.OrderService"))
+
+            fin_snap = CoverageSnapshot(
+                overall_line_rate=0.95,
+                overall_branch_rate=0.90,
+                lines_valid=20,
+                lines_covered=19,
+                branches_valid=10,
+                branches_covered=9,
+                classes=snap.classes,
+            )
+            paths = generate_coverage_reports(Path(tmp), idx_data, snap, fin_snap, cp, threshold_exit_code=0)
+            md = paths["markdown"].read_text(encoding="utf-8")
+            rpt = json.loads(paths["json"].read_text(encoding="utf-8"))
+            self.assertIn("PASS (>90%)", md)
+            self.assertTrue(rpt["coverage_scope"]["viewmodel_dto_excluded"])
+            self.assertIn("Static dependency call", md)
+
+    def test_phase5_agent1_filters_and_agent2_pass_locking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            test_csproj = Path(tmp) / "Demo.UnitTests.csproj"
+            test_csproj.write_text("<Project></Project>", encoding="utf-8")
+            target_cls = {
+                "assembly": "Demo.BL",
+                "role": "bl",
+                "name": "Calc",
+                "full_name": "Demo.BL.Calc",
+                "global_name": "global::Demo.BL.Calc",
+                "namespace": "Demo.BL",
+                "methods": [],
+                "existing_test_matches": [],
+            }
+            sc = scaffold_target_test_file(test_csproj, target_cls)
+            wi = MethodWorkItem(
+                target_class=target_cls,
+                method={"name": "Add", "start_line": 1, "end_line": 4, "source_code": "public int Add(int a) => a;"},
+                uncovered_lines=[2, 3],
+            )
+
+            mock_client = CustomModelClient(model_name="Qwen", base_url="https://mock/v1/chat/completions", api_key="tok")
+            gen = TestGeneratorAgent(model_client=mock_client)
+            r1 = ModelResponse(
+                content=(
+                    "```csharp\n"
+                    "[Fact]\npublic void Add_Good() { Assert.Equal(2, 2); }\n"
+                    "[Fact]\npublic void Add_Fluent() { 2.Should().Be(2); }\n"
+                    "```"
+                ),
+                model="Qwen",
+            )
+            with patch.object(mock_client, "generate", return_value=r1):
+                methods = gen.generate_methods("hdr", wi, {}, {})
+            self.assertEqual([m["name"] for m in methods], ["Add_Good"])
+
+            # Agent 2 locks passing method even when another fails
+            agent2 = BuildAndCoverageAgent(test_csproj=test_csproj, generator=gen)
+            seq_methods = [
+                [{"name": "Add_Pass", "full_text": "[Fact]\npublic void Add_Pass() { Assert.True(true); }"},
+                 {"name": "Add_Fail", "full_text": "[Fact]\npublic void Add_Fail() { Assert.True(false); }"}],
+                [{"name": "Add_Fix", "full_text": "[Fact]\npublic void Add_Fix() { Assert.True(true); }"}],
+            ]
+            from testgen.roslyn_pipeline.coverage import ClassCoverage
+            snap1 = CoverageSnapshot(
+                overall_line_rate=0.5, overall_branch_rate=0.5, lines_valid=2, lines_covered=1,
+                branches_valid=2, branches_covered=1, returncode=1,
+                raw_output="Passed Add_Pass\nFailed Add_Fail",
+                classes={"Demo.BL.Calc": ClassCoverage("Demo.BL", "Demo.BL.Calc", "Calc.cs", 0.5, 0.5, 2, 1, [3], {}, {2: 1, 3: 0})},
+            )
+            snap2 = CoverageSnapshot(
+                overall_line_rate=1.0, overall_branch_rate=1.0, lines_valid=2, lines_covered=2,
+                branches_valid=2, branches_covered=2, returncode=0,
+                raw_output="Passed Add_Fix",
+                classes={"Demo.BL.Calc": ClassCoverage("Demo.BL", "Demo.BL.Calc", "Calc.cs", 1.0, 1.0, 2, 2, [], {}, {2: 1, 3: 1})},
+            )
+            with patch.object(gen, "generate_methods", side_effect=seq_methods):
+                with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
+                    with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", side_effect=[snap1, snap2]):
+                        res = agent2.process_method(wi, sc, {}, {})
+            self.assertEqual(res.status, "PASS")
+            self.assertEqual(res.iterations_used, 2)
+            self.assertIn("Add_Pass", res.locked_passed)
+            self.assertIn("Add_Fix", res.locked_passed)
+            self.assertIn("Add_Fail", res.removed_failed)
+
+    def test_hard_constraints_no_dotnet_restore_and_model_client_untouched(self):
+        # Verify zero `dotnet restore` invocations in new pipeline code
+        pipeline_dir = Path("testgen/roslyn_pipeline")
+        for py in list(pipeline_dir.glob("*.py")) + [Path("run_roslyn_pipeline.py")]:
+            text = py.read_text(encoding="utf-8")
+            self.assertNotIn('"restore"', text, f"Found forbidden dotnet restore in {py}")
+            self.assertNotIn("'restore'", text, f"Found forbidden dotnet restore in {py}")
+
+        # Verify model_client.py was NOT modified
+        proc = subprocess.run(["git", "diff", "--name-only", "testgen/model_client.py"], capture_output=True, text=True)
+        self.assertEqual(proc.stdout.strip(), "", "testgen/model_client.py MUST NOT be modified!")
+
+
+if __name__ == "__main__":
+    unittest.main()

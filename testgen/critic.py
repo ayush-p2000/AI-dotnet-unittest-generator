@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -21,17 +22,23 @@ from testgen.logger import get_logger
 from testgen.model_client import parse_bool_env, parse_float_env, parse_int_env
 from testgen.scaffold import repair_nuget_nu1102
 
-_PROJECT_LOCKS: Dict[str, threading.Lock] = {}
+_PROJECT_LOCKS: Dict[str, Any] = {}
 _PROJECT_LOCKS_GUARD = threading.Lock()
 
 
-def _get_project_lock(test_csproj: Path) -> threading.Lock:
-    """Serializes `dotnet test` execution per `.csproj` to prevent MSBuild/file lock collisions."""
+def _get_project_lock(test_csproj: Path) -> Any:
+    """
+    Serializes `dotnet test` execution per `.csproj` to prevent MSBuild/file lock collisions.
+
+    Returns a *reentrant* lock: callers such as the AgentLoop may hold the project lock while
+    writing the test file and then invoke the Critic, which acquires the same lock internally.
+    A plain `threading.Lock` self-deadlocks in that case (same thread, second acquire blocks forever).
+    """
     key = str(test_csproj.resolve()).lower()
     with _PROJECT_LOCKS_GUARD:
         lock = _PROJECT_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _PROJECT_LOCKS[key] = lock
         return lock
 
@@ -40,8 +47,44 @@ def _get_test_timeout() -> float:
     return parse_float_env(["DOTNET_TEST_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 300.0)
 
 
-def _get_build_timeout() -> float:
-    return parse_float_env(["DOTNET_BUILD_TIMEOUT", "DOTNET_COMMAND_TIMEOUT"], 600.0)
+def _get_critic_budget() -> float:
+    """
+    Hard wall-clock budget for one `run_tests_and_evaluate` invocation, including NU1102/NU1301
+    retries. Prevents a single method evaluation from silently consuming 10+ minutes when NuGet,
+    build, or test-host retries stack up.
+    """
+    return parse_float_env(["DOTNET_CRITIC_BUDGET"], _get_test_timeout())
+
+
+def _restore_assets_fresh(test_csproj: Path) -> bool:
+    """
+    True when `obj/project.assets.json` exists and is newer than the project and the nearest
+    Directory.*/global.json inputs. Lets repeated per-method `dotnet test` calls use
+    `--no-restore` instead of re-contacting the NuGet feed on every evaluation.
+    """
+    assets = test_csproj.parent / "obj" / "project.assets.json"
+    try:
+        if not assets.is_file():
+            return False
+        assets_mtime = assets.stat().st_mtime
+        inputs: List[Path] = [test_csproj]
+        curr = test_csproj.parent
+        for _ in range(4):
+            for name in (
+                "Directory.Packages.props",
+                "Directory.Build.props",
+                "Directory.Build.targets",
+                "global.json",
+            ):
+                candidate = curr / name
+                if candidate.is_file():
+                    inputs.append(candidate)
+            if curr == curr.parent:
+                break
+            curr = curr.parent
+        return all(p.stat().st_mtime <= assets_mtime for p in inputs)
+    except Exception:
+        return False
 
 
 class CriticAgent:
@@ -78,10 +121,15 @@ class CriticAgent:
         if nuget_cfg is not None:
             restore_props.append(f"-p:RestoreConfigFile={nuget_cfg}")
 
-        timeout_sec = max(_get_test_timeout(), _get_build_timeout()) if results_dir is None else _get_test_timeout()
+        timeout_sec = _get_test_timeout()
+        budget_sec = _get_critic_budget()
+        deadline = time.monotonic() + budget_sec
+        assets_fresh = _restore_assets_fresh(self.test_csproj)
         per_test_hang_sec = max(15, min(int(timeout_sec), parse_int_env(["DOTNET_BLAME_HANG_TIMEOUT"], 90)))
         blame_args = ["--blame-hang-dump-type", "none", "--blame-hang-timeout", f"{per_test_hang_sec}s"]
-        filter_expr = f"FullyQualifiedName~.{stem}Test|FullyQualifiedName={stem}Test"
+        # Broad substring filter: matches `<Stem>Test`, `<Stem>Tests`, `<Stem>UnitTests`, etc.
+        # and avoids a costly full-suite fallback run just because the generated class used a plural name.
+        filter_expr = f"FullyQualifiedName~{stem}"
         cmd = [
             dotnet_cmd,
             "test",
@@ -99,16 +147,38 @@ class CriticAgent:
             *restore_props,
         ]
 
+        def _run_test(cmd_list: List[str]) -> subprocess.CompletedProcess:
+            """Runs one `dotnet test` inside the shared wall-clock budget and skips restore when possible."""
+            remaining = deadline - time.monotonic()
+            if remaining <= 5:
+                raise subprocess.TimeoutExpired(cmd=cmd_list, timeout=0)
+            effective = list(cmd_list)
+            if (
+                "--no-restore" not in effective
+                and "--no-build" not in effective
+                and _restore_assets_fresh(self.test_csproj)
+            ):
+                effective.append("--no-restore")
+            started = time.monotonic()
+            result = run_subprocess_safe(effective, timeout=min(timeout_sec, remaining))
+            self.logger.info(
+                f"Critic: `dotnet test` finished in {time.monotonic() - started:.1f}s "
+                f"(exit {result.returncode}{', --no-restore' if '--no-restore' in effective else ''})."
+            )
+            return result
+
         lock = _get_project_lock(self.test_csproj)
         try:
             with lock:
                 self.logger.info(
                     f"Critic: Running `dotnet test` for {target_file_name} "
-                    f"(timeout={timeout_sec:.0f}s, per-test hang limit={per_test_hang_sec}s)..."
+                    f"(timeout={timeout_sec:.0f}s, budget={budget_sec:.0f}s, "
+                    f"restore={'skipped' if assets_fresh else 'enabled'}, "
+                    f"per-test hang limit={per_test_hang_sec}s)..."
                 )
                 executed_cmd = " ".join(cmd)
                 try:
-                    proc = run_subprocess_safe(cmd, timeout=timeout_sec)
+                    proc = _run_test(cmd)
                 except subprocess.TimeoutExpired:
                     return self._timeout_result(target_file_name, executed_cmd=executed_cmd, timeout_sec=timeout_sec)
 
@@ -120,7 +190,7 @@ class CriticAgent:
                     if repair_nuget_nu1102(self.test_csproj, combined_pre):
                         self.logger.warning("Critic: NuGet NU1102 auto-healed in test .csproj; retrying `dotnet test`...")
                         try:
-                            proc = run_subprocess_safe(cmd, timeout=timeout_sec)
+                            proc = _run_test(cmd)
                             stdout = proc.stdout
                             stderr = proc.stderr
                             combined_pre = f"{stdout}\n{stderr}"
@@ -134,7 +204,7 @@ class CriticAgent:
                         cmd_no_restore = list(cmd) + ["--no-restore"]
                         executed_cmd = " ".join(cmd_no_restore)
                         try:
-                            proc = run_subprocess_safe(cmd_no_restore, timeout=timeout_sec)
+                            proc = _run_test(cmd_no_restore)
                             stdout = proc.stdout
                             stderr = proc.stderr
                         except subprocess.TimeoutExpired:
@@ -146,6 +216,7 @@ class CriticAgent:
                 )
                 if filter_miss:
                     self.logger.info(f"Critic: No tests matched filter '{filter_expr}', falling back to full suite run...")
+                    # The filtered attempt already built the project; reuse those binaries.
                     cmd_unfiltered = [
                         dotnet_cmd,
                         "test",
@@ -159,10 +230,11 @@ class CriticAgent:
                         "normal",
                         *blame_args,
                         *restore_props,
+                        "--no-build",
                     ]
                     executed_cmd = " ".join(cmd_unfiltered)
                     try:
-                        proc = run_subprocess_safe(cmd_unfiltered, timeout=timeout_sec)
+                        proc = _run_test(cmd_unfiltered)
                     except subprocess.TimeoutExpired:
                         return self._timeout_result(target_file_name, executed_cmd=executed_cmd, timeout_sec=timeout_sec)
                     stdout = proc.stdout

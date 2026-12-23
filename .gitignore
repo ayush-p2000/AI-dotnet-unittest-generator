@@ -31,6 +31,7 @@ bin/
 obj/
 TestResults/
 coverage.*
+!testgen/roslyn_pipeline/coverage.py
 *.user
 *.suo
 .vs/

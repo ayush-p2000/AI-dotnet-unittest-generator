@@ -1,0 +1,666 @@
+"""
+Phase 5: Context-Window-Safe Two-Agent Loop (Qwen 122B-A10B)
+============================================================
+Reuses the existing UNMODIFIED `CustomModelClient` from `testgen.model_client`.
+
+- Task 5.1: Minimal branch-annotated context slicer (~2,500–4,000 tokens max)
+- Task 5.2: Agent 1 — `TestGeneratorAgent` (pure xUnit + Moq 4.20.72 + EF InMemory,
+  STRICTLY forbidding FluentAssertions, wrappers, and DbContext mocks)
+- Task 5.3: Agent 2 — `BuildAndCoverageAgent` with fast `dotnet build --no-restore`
+  compile check, cumulative scoped `dotnet test --no-restore --no-build` (45s timeout),
+  and per-`[Fact]` pass locking & salvaging via Roslyn AST
+- Task 5.4: Up-to-3-iterations repair & coverage delta loop + atomic rollback guard
+- Task 5.5: Class-level >90% verification & top-up pass
+"""
+
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from testgen.author import extract_csharp_code
+from testgen.dotnet import get_dotnet_cmd, run_subprocess_safe
+from testgen.logger import get_logger
+from testgen.model_client import CustomModelClient, ModelNotConfiguredError, ModelRateLimitError
+from testgen.roslyn_pipeline.coverage import (
+    CoverageSnapshot,
+    MethodWorkItem,
+    compute_method_line_coverage,
+    get_class_coverage,
+    run_scoped_coverage,
+)
+from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn, remove_test_methods_roslyn
+from testgen.roslyn_pipeline.scaffolder import inject_methods_at_anchor
+
+MAX_HELPER_LINES = 80
+MAX_PROMPT_CHARS = 13500  # ~3,500-4,000 tokens target budget
+MAX_METHOD_ITERATIONS = 3
+COVERAGE_TARGET_RATE = 0.90
+
+TEST_GENERATOR_SYSTEM_PROMPT = (
+    "You are an expert C# .NET 10 unit test engineer (Agent 1: TestGeneratorAgent).\n"
+    "Output ONLY valid C# xUnit [Fact] or [Theory] ([InlineData]) test methods inside ONE ```csharp ... ``` code block.\n"
+    "\n"
+    "STRICTLY FORBIDDEN:\n"
+    "- NEVER emit `namespace`, `using`, `class` declarations, fields, constructors, or `IDisposable`.\n"
+    "- NEVER use `FluentAssertions` or `.Should()`.\n"
+    "- NEVER mock `DbContext`, `DbSet<T>`, extension methods (`ILogger.Log*`, `IMemoryCache.GetOrCreate*`), or non-virtual concrete methods.\n"
+    "\n"
+    "MANDATORY RULES:\n"
+    "1. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY:\n"
+    "   - `Assert.Equal`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`\n"
+    "   - `Assert.Equivalent(expected, actual)` for deep DTO/ViewModel value comparisons\n"
+    "   - `Assert.IsType<OkObjectResult>(result)` / `Assert.IsType<BadRequestObjectResult>(result)` for API controllers\n"
+    "   - `await Assert.ThrowsAsync<T>(...)` / `Assert.Throws<T>(...)`\n"
+    "2. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
+    "3. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
+    "4. NULLABLE & ANALYZERS: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests) and `xunit.analyzers`.\n"
+    "5. >90% BRANCH COMPLETENESS: Write distinct test methods covering EVERY marked uncovered line (`hits=0`) and partial branch in `<BranchChecklist>` (happy path, invalid ModelState/null guards, not-found/empty results, and caught/thrown exceptions).\n"
+    "6. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
+)
+
+
+def _annotate_source_with_coverage(
+    source_code: str,
+    start_line: int,
+    uncovered_lines: List[int],
+    partial_branch_lines: Dict[int, str],
+) -> str:
+    """Marks uncovered lines and partial branches inline inside `<TargetMethod>`."""
+    uncov_set = set(uncovered_lines)
+    out_lines: List[str] = []
+    for offset, raw_ln in enumerate(source_code.splitlines()):
+        ln_no = start_line + offset
+        marker = ""
+        if ln_no in uncov_set:
+            marker = f" // <--- UNCOVERED LINE #{ln_no} (hits=0) [MUST HIT]"
+        elif ln_no in partial_branch_lines:
+            marker = f" // <--- PARTIAL BRANCH #{ln_no} ({partial_branch_lines[ln_no]}; UNCOVERED branch)"
+        out_lines.append(raw_ln + marker)
+    return "\n".join(out_lines)
+
+
+def _format_dependency_signatures(
+    method: Dict[str, Any],
+    helpers: List[Dict[str, Any]],
+    symbol_table: Dict[str, Dict[str, Any]],
+    collisions: Dict[str, List[str]],
+) -> str:
+    """Includes ONLY invoked interface methods and touched DTO/ViewModel/entity/enum/exception signatures."""
+    invoked: Set[str] = set(method.get("invoked_dependency_methods") or [])
+    ref_types: Set[str] = set(method.get("referenced_types") or [])
+    for h in helpers:
+        invoked.update(h.get("invoked_dependency_methods") or [])
+        ref_types.update(h.get("referenced_types") or [])
+
+    parts: List[str] = []
+    if invoked:
+        parts.append("Invoked Dependency Methods:")
+        for sig in sorted(invoked)[:20]:
+            parts.append(f"  - {sig}")
+
+    if ref_types:
+        parts.append("\nTouched Types (stripped signatures):")
+        for gn in sorted(ref_types)[:16]:
+            info = symbol_table.get(gn)
+            if not info:
+                continue
+            collision_note = " [COLLISION: use global::]" if info.get("name") in collisions else ""
+            header = f"// {info.get('kind', 'type')} {gn}{collision_note}"
+            lines = [header]
+            if info.get("enum_members"):
+                lines.append("  values: " + ", ".join(info["enum_members"][:20]))
+            if info.get("constructors"):
+                lines.append("  ctors: " + " | ".join(info["constructors"][:3]))
+            if info.get("properties"):
+                lines.append("  props: " + "; ".join(info["properties"][:15]))
+            if info.get("methods"):
+                lines.append("  methods: " + "; ".join(info["methods"][:10]))
+            parts.append("\n".join(lines))
+
+    return "\n".join(parts) if parts else "None required."
+
+
+def build_method_prompt(
+    scaffold_header: str,
+    work_item: MethodWorkItem,
+    symbol_table: Dict[str, Dict[str, Any]],
+    collisions: Dict[str, List[str]],
+    repair_feedback: Optional[str] = None,
+    delta_only_lines: Optional[List[int]] = None,
+    locked_passing_methods: Optional[List[str]] = None,
+) -> Tuple[str, str]:
+    """
+    Task 5.1: Builds a minimal branch-annotated prompt (~2,500–4,000 tokens max)
+    targeting ONE method at a time.
+    """
+    target_cls = work_item.target_class
+    method = work_item.method
+    uncov = delta_only_lines if delta_only_lines is not None else work_item.uncovered_lines
+
+    annotated_main = _annotate_source_with_coverage(
+        method.get("source_code", ""),
+        int(method.get("start_line", 1)),
+        uncov,
+        work_item.partial_branch_lines,
+    )
+
+    helper_blocks: List[str] = []
+    remaining_helper_budget = MAX_HELPER_LINES
+    for h in work_item.attached_private_helpers:
+        if remaining_helper_budget <= 0:
+            break
+        h_src = h.get("source_code", "")
+        h_lines = h_src.splitlines()
+        if len(h_lines) > remaining_helper_budget:
+            h_src = "\n".join(h_lines[:remaining_helper_budget]) + "\n// ... [helper truncated at 80-line cap]"
+        remaining_helper_budget -= min(len(h_lines), remaining_helper_budget)
+        helper_blocks.append(
+            _annotate_source_with_coverage(
+                h_src,
+                int(h.get("start_line", 1)),
+                h.get("uncovered_lines") or [],
+                h.get("partial_branch_lines") or {},
+            )
+        )
+
+    target_block = annotated_main
+    if helper_blocks:
+        target_block += "\n\n// --- Called Private Helper(s) ---\n" + "\n\n".join(helper_blocks)
+
+    # Branch checklist
+    checklist_items = method.get("branch_checklist") or []
+    checklist_lines = [
+        f"- Line {b['line']} [{b['kind']}]: {b['description']}" for b in checklist_items[:25]
+    ]
+    checklist_str = "\n".join(checklist_lines) if checklist_lines else "- Cover standard happy path and edge inputs."
+
+    dep_sigs = _format_dependency_signatures(
+        method, work_item.attached_private_helpers, symbol_table, collisions
+    )
+
+    existing_names: List[str] = []
+    for em in target_cls.get("existing_test_matches") or []:
+        existing_names.extend(em.get("test_methods") or [])
+    if locked_passing_methods:
+        existing_names.extend(locked_passing_methods)
+    existing_str = (
+        "Already covered/passing (do NOT duplicate these names or scenarios):\n- "
+        + "\n- ".join(dict.fromkeys(existing_names[:25]))
+        if existing_names
+        else "No existing tests matched for this method yet."
+    )
+
+    sections = [
+        f"<ScaffoldHeader>\n{scaffold_header}\n</ScaffoldHeader>",
+        f"<TargetMethod name=\"{method['name']}\" class=\"{target_cls['global_name']}\">\n```csharp\n{target_block}\n```\n</TargetMethod>",
+        f"<BranchChecklist>\n{checklist_str}\n</BranchChecklist>",
+        f"<DependencySignatures>\n{dep_sigs}\n</DependencySignatures>",
+        f"<ExistingTestsSummary>\n{existing_str}\n</ExistingTestsSummary>",
+    ]
+
+    if repair_feedback:
+        sections.append(
+            f"<RepairFeedback>\n{repair_feedback}\n"
+            "Fix ONLY the broken/failing test method(s) above. Do NOT repeat already-passing tests.\n</RepairFeedback>"
+        )
+    elif delta_only_lines:
+        sections.append(
+            f"<CoverageDelta>\nRemaining uncovered lines (hits=0): {', '.join(map(str, delta_only_lines[:30]))}\n"
+            "Write ONLY additional `[Fact]`/`[Theory]` methods that execute these remaining unhit lines.\n</CoverageDelta>"
+        )
+
+    user_prompt = "\n\n".join(sections)
+    if len(user_prompt) > MAX_PROMPT_CHARS:
+        # Trim dependency signatures first to preserve target method & scaffold header
+        trimmed_deps = dep_sigs[: max(800, len(dep_sigs) - (len(user_prompt) - MAX_PROMPT_CHARS) - 200)]
+        sections[3] = f"<DependencySignatures>\n{trimmed_deps}\n// ... [trimmed for prompt budget]\n</DependencySignatures>"
+        user_prompt = "\n\n".join(sections)
+    if len(user_prompt) > MAX_PROMPT_CHARS:
+        user_prompt = user_prompt[:MAX_PROMPT_CHARS] + "\n// ... [prompt capped]"
+
+    return TEST_GENERATOR_SYSTEM_PROMPT, user_prompt
+
+
+class TestGeneratorAgent:
+    """
+    Agent 1: Uses the EXISTING unmodified `CustomModelClient` (Qwen 122B-A10B config)
+    to generate pure xUnit `[Fact]`/`[Theory]` methods only.
+    """
+
+    def __init__(self, model_client: Optional[CustomModelClient] = None):
+        self.model_client = model_client or CustomModelClient()
+        self.logger = get_logger()
+
+    def generate_methods(
+        self,
+        scaffold_header: str,
+        work_item: MethodWorkItem,
+        symbol_table: Dict[str, Dict[str, Any]],
+        collisions: Dict[str, List[str]],
+        repair_feedback: Optional[str] = None,
+        delta_only_lines: Optional[List[int]] = None,
+        locked_passing_methods: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Calls `CustomModelClient.generate` and parses individual methods via Roslyn AST."""
+        sys_prompt, user_prompt = build_method_prompt(
+            scaffold_header=scaffold_header,
+            work_item=work_item,
+            symbol_table=symbol_table,
+            collisions=collisions,
+            repair_feedback=repair_feedback,
+            delta_only_lines=delta_only_lines,
+            locked_passing_methods=locked_passing_methods,
+        )
+
+        resp = self.model_client.generate(
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+            response_contract="method_tests",
+        )
+        raw_code = extract_csharp_code(resp.content)
+        if not raw_code.strip():
+            return []
+
+        parsed = parse_test_methods_roslyn(raw_code)
+        valid_methods: List[Dict[str, Any]] = []
+        for m in parsed.get("methods") or []:
+            if not m.get("has_test_attr"):
+                continue
+            if m.get("uses_fluent_assertions"):
+                self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden FluentAssertions/.Should() usage).")
+                continue
+            if m.get("uses_dbcontext_mock"):
+                self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden DbContext/DbSet Moq setup).")
+                continue
+            valid_methods.append(m)
+        return valid_methods
+
+
+def _parse_cs_errors_with_lines(build_output: str, test_file: Path) -> Tuple[List[str], List[int]]:
+    """Extracts `(error_lines, offending_line_numbers_in_test_file)` from `dotnet build` output."""
+    errors: List[str] = []
+    line_nos: List[int] = []
+    fname = test_file.name.lower()
+    for ln in (build_output or "").splitlines():
+        if ": error CS" in ln or ": error MSB" in ln or ": error NU" in ln:
+            errors.append(ln.strip())
+            if fname in ln.lower():
+                m = re.search(r"\((\d+),\d+\)", ln)
+                if m:
+                    line_nos.append(int(m.group(1)))
+    return errors, sorted(set(line_nos))
+
+
+def _map_lines_to_injected_methods(test_file: Path, injected_names: List[str], err_lines: List[int]) -> Set[str]:
+    """Maps compiler error line numbers back to the exact offending `[Fact]`/`[Theory]` method(s)."""
+    if not err_lines or not injected_names or not test_file.is_file():
+        return set()
+    parsed = parse_test_methods_roslyn(test_file.read_text(encoding="utf-8-sig", errors="ignore"))
+    injected_set = set(injected_names)
+    err_set = set(err_lines)
+    offending: Set[str] = set()
+    for m in parsed.get("methods") or []:
+        if m["name"] not in injected_set:
+            continue
+        if any(m["start_line"] <= ln <= m["end_line"] for ln in err_set):
+            offending.add(m["name"])
+    return offending
+
+
+def _parse_trx_pass_fail(test_output: str, results_dir: Path, injected_names: List[str]) -> Tuple[Set[str], Set[str], Dict[str, str]]:
+    """Returns `(passed_method_names, failed_method_names, failure_messages)` from TRX/console."""
+    passed: Set[str] = set()
+    failed: Set[str] = set()
+    messages: Dict[str, str] = {}
+    injected_set = set(injected_names)
+
+    trx_files = sorted(results_dir.glob("**/*.trx"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if trx_files:
+        try:
+            root = ET.parse(trx_files[0]).getroot()
+            for elem in root.iter():
+                if not elem.tag.endswith("UnitTestResult"):
+                    continue
+                tname = elem.attrib.get("testName", "")
+                outcome = elem.attrib.get("outcome", "")
+                # Match short method name (ignoring params on [Theory])
+                short = tname.split("(")[0].rsplit(".", 1)[-1]
+                if short not in injected_set:
+                    continue
+                if outcome.lower() == "passed":
+                    passed.add(short)
+                elif outcome.lower() in ("failed", "timeout", "error"):
+                    failed.add(short)
+                    msg_parts = [
+                        c.text.strip()
+                        for c in elem.iter()
+                        if (c.tag.endswith("Message") or c.tag.endswith("StackTrace")) and c.text and c.text.strip()
+                    ]
+                    messages[short] = "\n".join(msg_parts)[:1000]
+        except Exception:
+            pass
+
+    # If a [Theory] had any failing case, classify it as failed (not locked as passed)
+    passed -= failed
+
+    if not passed and not failed and test_output:
+        for name in injected_names:
+            if re.search(rf"\bFailed\b.*?\b{re.escape(name)}\b", test_output):
+                failed.add(name)
+                messages[name] = test_output[-800:]
+            elif re.search(rf"\bPassed\b.*?\b{re.escape(name)}\b", test_output):
+                passed.add(name)
+    return passed, failed, messages
+
+
+@dataclass
+class MethodRunResult:
+    method_name: str
+    iterations_used: int
+    locked_passed: List[str] = field(default_factory=list)
+    removed_failed: List[str] = field(default_factory=list)
+    final_line_rate: float = 0.0
+    uncovered_lines: List[int] = field(default_factory=list)
+    status: str = "PENDING"
+
+
+@dataclass
+class ClassRunResult:
+    target_class: Dict[str, Any]
+    test_file: Path
+    test_class_fqn: str
+    baseline_line_rate: float
+    final_line_rate: float
+    final_branch_rate: float
+    new_tests_added: int
+    existing_tests_matched: int
+    guard_tests_added: int
+    uncovered_lines: List[int] = field(default_factory=list)
+    method_results: List[MethodRunResult] = field(default_factory=list)
+    top_up_executed: bool = False
+    status: str = "BELOW_TARGET"
+
+
+class BuildAndCoverageAgent:
+    """
+    Agent 2: Validates generated `[Fact]`/`[Theory]` methods via fast `dotnet build --no-restore`,
+    cumulative scoped `dotnet test --no-restore --no-build` (45s deadlock timeout),
+    per-`[Fact]` pass locking, atomic Roslyn rollback, and class-level >90% top-up.
+    """
+
+    def __init__(self, test_csproj: Path, generator: TestGeneratorAgent):
+        self.test_csproj = Path(test_csproj).resolve()
+        self.generator = generator
+        self.logger = get_logger()
+
+    def _fast_build_no_restore(self, timeout_sec: float = 120.0) -> Tuple[bool, str]:
+        cmd = [get_dotnet_cmd(), "build", str(self.test_csproj), "--no-restore"]
+        proc = run_subprocess_safe(cmd, timeout=timeout_sec)
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        return proc.returncode == 0, combined
+
+    def process_method(
+        self,
+        work_item: MethodWorkItem,
+        scaffold_info: Dict[str, Any],
+        symbol_table: Dict[str, Dict[str, Any]],
+        collisions: Dict[str, List[str]],
+        max_iterations: int = MAX_METHOD_ITERATIONS,
+    ) -> MethodRunResult:
+        """Runs Tasks 5.3 & 5.4 (up to 3 iterations + per-`[Fact]` pass locking + atomic rollback)."""
+        test_file: Path = scaffold_info["file_path"]
+        test_fqn: str = scaffold_info["test_class_fqn"]
+        scaffold_header: str = scaffold_info["scaffold_header"]
+        target_cls = work_item.target_class
+        method_info = work_item.method
+        existing_fqns = [m["test_class_fqn"] for m in (target_cls.get("existing_test_matches") or [])]
+
+        result = MethodRunResult(
+            method_name=method_info["name"],
+            iterations_used=0,
+            final_line_rate=work_item.baseline_line_rate,
+            uncovered_lines=list(work_item.uncovered_lines),
+        )
+
+        repair_feedback: Optional[str] = None
+        delta_lines: Optional[List[int]] = None
+        locked_passing: List[str] = []
+
+        for iteration in range(1, max_iterations + 1):
+            result.iterations_used = iteration
+            self.logger.info(
+                f"[AGENT 2] `{target_cls['name']}.{method_info['name']}` — Iteration {iteration}/{max_iterations}"
+            )
+
+            try:
+                generated_methods = self.generator.generate_methods(
+                    scaffold_header=scaffold_header,
+                    work_item=work_item,
+                    symbol_table=symbol_table,
+                    collisions=collisions,
+                    repair_feedback=repair_feedback,
+                    delta_only_lines=delta_lines,
+                    locked_passing_methods=locked_passing,
+                )
+            except (ModelNotConfiguredError, ModelRateLimitError):
+                raise
+            except Exception as exc:
+                self.logger.warning(f"[AGENT 1 ERROR] `{method_info['name']}` iter {iteration}: {exc}")
+                repair_feedback = f"Previous generation failed: {exc}"
+                continue
+
+            if not generated_methods:
+                repair_feedback = "No valid pure-xUnit `[Fact]`/`[Theory]` methods were returned. Return ONLY valid methods without FluentAssertions or DbContext mocks."
+                continue
+
+            # Resolve exact non-colliding namespaces for any DTO/model/enum touched by this method
+            extra_usings: List[str] = []
+            for rt in method_info.get("referenced_types") or []:
+                sym_info = symbol_table.get(rt)
+                if sym_info and sym_info.get("namespace") and sym_info.get("name") not in collisions:
+                    if sym_info["namespace"] not in extra_usings:
+                        extra_usings.append(sym_info["namespace"])
+
+            injected_names = inject_methods_at_anchor(test_file, generated_methods, extra_usings=extra_usings)
+
+            # Step A: Fast Compile Check (`dotnet build --no-restore`)
+            build_ok, build_out = self._fast_build_no_restore()
+            if not build_ok:
+                cs_errors, err_lines = _parse_cs_errors_with_lines(build_out, test_file)
+                offending = _map_lines_to_injected_methods(test_file, injected_names, err_lines)
+                if not offending:
+                    # Unknown compile error — strip all newly injected methods from this iteration
+                    offending = set(injected_names)
+
+                remove_test_methods_roslyn(test_file, offending)
+                result.removed_failed.extend(sorted(offending))
+                kept = [n for n in injected_names if n not in offending]
+                if kept:
+                    self.logger.info(f"[SALVAGE] Kept {len(kept)} error-free method(s), repairing {len(offending)} broken.")
+                repair_feedback = (
+                    f"Compile errors in {', '.join(sorted(offending))}:\n"
+                    + "\n".join(cs_errors[:12])
+                )
+                delta_lines = None
+                continue
+
+            # Step B: Cumulative Scoped Test & Coverage Run (45s deadlock timeout)
+            iter_xml = self.test_csproj.parent / "TestResults" / "iter.cobertura.xml"
+            snap: CoverageSnapshot = run_scoped_coverage(
+                test_csproj=self.test_csproj,
+                target_assembly=target_cls["assembly"],
+                target_full_class_name=target_cls["full_name"],
+                existing_test_fqns=existing_fqns,
+                autogen_test_fqn=test_fqn,
+                timeout_sec=45.0,
+                output_xml=iter_xml,
+            )
+
+            # Step C: Per-`[Fact]` Pass Locking
+            passed_now, failed_now, fail_msgs = _parse_trx_pass_fail(
+                snap.raw_output,
+                self.test_csproj.parent / "TestResults",
+                injected_names,
+            )
+            if snap.timed_out:
+                remove_test_methods_roslyn(test_file, set(injected_names))
+                result.removed_failed.extend(injected_names)
+                repair_feedback = "Test run timed out (>45s deadlock). Avoid blocking `.Result`/`.Wait()` or infinite loops."
+                delta_lines = None
+                continue
+
+            # If runner succeeded with zero failed tests, lock all injected methods
+            if snap.returncode == 0 and not failed_now:
+                passed_now = set(injected_names)
+
+            if passed_now:
+                for p in sorted(passed_now):
+                    if p not in locked_passing:
+                        locked_passing.append(p)
+                result.locked_passed = list(locked_passing)
+
+            if failed_now:
+                remove_test_methods_roslyn(test_file, failed_now)
+                result.removed_failed.extend(sorted(failed_now))
+
+            # Evaluate method coverage from cumulative Cobertura XML
+            cc = get_class_coverage(snap, target_cls["full_name"])
+            m_rate, m_uncov, m_partials = compute_method_line_coverage(method_info, cc)
+            work_item.uncovered_lines = m_uncov
+            work_item.partial_branch_lines = m_partials
+            result.final_line_rate = m_rate
+            result.uncovered_lines = m_uncov
+
+            # Immediate Success Exit: build ok, tests pass, method line-rate > 0.90
+            if not failed_now and m_rate > COVERAGE_TARGET_RATE:
+                result.status = "PASS"
+                self.logger.info(
+                    f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% line coverage."
+                )
+                return result
+
+            if failed_now:
+                detail = "\n".join(f"- {fn}: {fail_msgs.get(fn, 'assertion failure')}" for fn in sorted(failed_now)[:5])
+                repair_feedback = (
+                    f"Locked {len(passed_now)} passing test(s). Fix ONLY the failing test(s):\n{detail}"
+                )
+                delta_lines = None
+            else:
+                # Coverage Delta Path (all tests passed, method line-rate <= 0.90)
+                repair_feedback = None
+                delta_lines = m_uncov if m_uncov else None
+                if not delta_lines:
+                    result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+                    return result
+
+        # Atomic Rollback Guard: confirm final file still compiles cleanly
+        build_ok, _ = self._fast_build_no_restore()
+        if not build_ok:
+            self.logger.warning(f"[ROLLBACK] Final build broken after 3 iterations on `{method_info['name']}`; ensuring clean compile.")
+            if result.locked_passed:
+                # Keep only previously verified passing methods
+                parsed = parse_test_methods_roslyn(test_file.read_text(encoding="utf-8-sig", errors="ignore"))
+                keep_set = set(result.locked_passed)
+                extra = {
+                    m["name"] for m in (parsed.get("methods") or [])
+                    if m["name"] not in keep_set and not m["name"].startswith("Constructor_When")
+                }
+                if extra:
+                    remove_test_methods_roslyn(test_file, extra)
+
+        result.status = "PASS" if result.final_line_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+        return result
+
+    def process_class(
+        self,
+        target_class: Dict[str, Any],
+        work_items: List[MethodWorkItem],
+        scaffold_info: Dict[str, Any],
+        symbol_table: Dict[str, Dict[str, Any]],
+        collisions: Dict[str, List[str]],
+    ) -> ClassRunResult:
+        """Runs all queued methods for a class + Task 5.5 class-level >90% top-up pass."""
+        test_file: Path = scaffold_info["file_path"]
+        test_fqn: str = scaffold_info["test_class_fqn"]
+        existing_matches = target_class.get("existing_test_matches") or []
+        existing_fqns = [m["test_class_fqn"] for m in existing_matches]
+        baseline_rate = float(target_class.get("_baseline_line_rate", 0.0))
+
+        cls_res = ClassRunResult(
+            target_class=target_class,
+            test_file=test_file,
+            test_class_fqn=test_fqn,
+            baseline_line_rate=baseline_rate,
+            final_line_rate=baseline_rate,
+            final_branch_rate=0.0,
+            new_tests_added=int(scaffold_info.get("guard_tests_added", 0)),
+            existing_tests_matched=sum(len(m.get("test_methods") or []) for m in existing_matches),
+            guard_tests_added=int(scaffold_info.get("guard_tests_added", 0)),
+        )
+
+        for wi in work_items:
+            m_res = self.process_method(
+                work_item=wi,
+                scaffold_info=scaffold_info,
+                symbol_table=symbol_table,
+                collisions=collisions,
+            )
+            cls_res.method_results.append(m_res)
+            cls_res.new_tests_added += len(m_res.locked_passed)
+
+        # Task 5.5: Class-level >90% verification & top-up pass
+        cls_snap = run_scoped_coverage(
+            test_csproj=self.test_csproj,
+            target_assembly=target_class["assembly"],
+            target_full_class_name=target_class["full_name"],
+            existing_test_fqns=existing_fqns,
+            autogen_test_fqn=test_fqn,
+            timeout_sec=45.0,
+        )
+        cc = get_class_coverage(cls_snap, target_class["full_name"])
+        if cc is not None:
+            cls_res.final_line_rate = cc.line_rate
+            cls_res.final_branch_rate = cls_snap.overall_branch_rate
+            cls_res.uncovered_lines = cc.uncovered_lines
+
+        if cls_res.final_line_rate <= COVERAGE_TARGET_RATE and work_items:
+            # Select top 1-2 methods with most remaining unhit lines (skipping pure static blockers)
+            top_candidates = [
+                wi for wi in work_items
+                if wi.uncovered_lines and not wi.method.get("static_blockers")
+            ]
+            top_candidates.sort(key=lambda w: len(w.uncovered_lines), reverse=True)
+            for wi in top_candidates[:2]:
+                cls_res.top_up_executed = True
+                self.logger.info(
+                    f"[TOP-UP] Pushing `{target_class['name']}.{wi.method['name']}` "
+                    f"({len(wi.uncovered_lines)} unhit lines left) toward >90%..."
+                )
+                extra_res = self.process_method(
+                    work_item=wi,
+                    scaffold_info=scaffold_info,
+                    symbol_table=symbol_table,
+                    collisions=collisions,
+                    max_iterations=1,
+                )
+                cls_res.new_tests_added += len(extra_res.locked_passed)
+
+            # Re-measure cumulative class coverage after top-up
+            cls_snap2 = run_scoped_coverage(
+                test_csproj=self.test_csproj,
+                target_assembly=target_class["assembly"],
+                target_full_class_name=target_class["full_name"],
+                existing_test_fqns=existing_fqns,
+                autogen_test_fqn=test_fqn,
+                timeout_sec=45.0,
+            )
+            cc2 = get_class_coverage(cls_snap2, target_class["full_name"])
+            if cc2 is not None:
+                cls_res.final_line_rate = cc2.line_rate
+                cls_res.final_branch_rate = cls_snap2.overall_branch_rate
+                cls_res.uncovered_lines = cc2.uncovered_lines
+
+        cls_res.status = "PASS" if cls_res.final_line_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+        return cls_res
