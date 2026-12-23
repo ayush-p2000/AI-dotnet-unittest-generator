@@ -788,6 +788,14 @@ class TestRoslynPipeline(unittest.TestCase):
             test_file.write_text(original_cs, encoding="utf-8")
 
             env_case = FailingTestCase(
+                full_test_name="Demo.UnitTests.DbTests.ConnectsSql",
+                class_fqn="Demo.UnitTests.DbTests",
+                method_name="ConnectsSql",
+                error_message="SqlException: network error",
+                stack_trace="No connection could be made because target machine refused it",
+                test_file=test_file,
+            )
+            am_case = FailingTestCase(
                 full_test_name="Demo.UnitTests.ProfileTests.CreatesMapper",
                 class_fqn="Demo.UnitTests.ProfileTests",
                 method_name="CreatesMapper",
@@ -795,6 +803,8 @@ class TestRoslynPipeline(unittest.TestCase):
                 stack_trace="at AutoMapper.Licensing.LicenseAccessor..ctor()",
                 test_file=test_file,
             )
+            _am_sys, am_usr = build_fix_prompt(am_case, "public void CreatesMapper() {}", "")
+            self.assertIn("NullLoggerFactory.Instance", am_usr)
             fix_case = FailingTestCase(
                 full_test_name="Demo.UnitTests.MathTests.Add_ReturnsSum",
                 class_fqn="Demo.UnitTests.MathTests",

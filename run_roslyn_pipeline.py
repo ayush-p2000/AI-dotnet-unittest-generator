@@ -243,11 +243,11 @@ def _run_interactive_wizard(args: argparse.Namespace) -> Optional[argparse.Names
             default=False,
         )
         if args.fix_failing_tests:
-            raw_mf = _prompt("Max existing failing tests to attempt (0 = all)", "5")
+            raw_mf = _prompt("Max existing failing tests to attempt (0 = all)", "0")
             try:
                 args.max_fixes = int(raw_mf)
             except ValueError:
-                args.max_fixes = 5
+                args.max_fixes = 0
     else:
         args.fix_failing_tests = False
 

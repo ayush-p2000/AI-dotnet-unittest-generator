@@ -86,9 +86,10 @@ def _resolve_missing_usings_from_code(
     seen = set()
 
     def _add_ns(ns: str) -> None:
-        if ns and ns not in seen:
-            seen.add(ns)
-            extra_usings.append(ns)
+        clean = (ns or "").strip()
+        if clean and "<" not in clean and ">" not in clean and " " not in clean and clean not in seen:
+            seen.add(clean)
+            extra_usings.append(clean)
 
     for rt in base_ref_types or []:
         sym_info = symbol_table.get(rt)

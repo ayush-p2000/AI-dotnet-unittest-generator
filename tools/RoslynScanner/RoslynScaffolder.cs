@@ -109,6 +109,15 @@ namespace RoslynScanner
             string SutArg,
             string? DisposeStmt);
 
+        private static bool IsValidUsingNamespace(string? ns)
+        {
+            if (string.IsNullOrWhiteSpace(ns)) return false;
+            string t = ns.Trim();
+            if (t.Equals("<global namespace>", StringComparison.OrdinalIgnoreCase)) return false;
+            if (t.Contains('<') || t.Contains('>') || t.Any(char.IsWhiteSpace)) return false;
+            return true;
+        }
+
         private static string SafeIdent(string name)
         {
             string clean = new string((name ?? "arg").Where(c => char.IsLetterOrDigit(c) || c == '_').ToArray());
@@ -315,14 +324,14 @@ namespace RoslynScanner
             {
                 usingSet.Add("Microsoft.AspNetCore.Mvc");
             }
-            if (!string.IsNullOrWhiteSpace(tc.Namespace)) usingSet.Add(tc.Namespace);
+            if (IsValidUsingNamespace(tc.Namespace)) usingSet.Add(tc.Namespace.Trim());
             foreach (var u in tc.RequiredUsings ?? new List<string>())
             {
-                if (!string.IsNullOrWhiteSpace(u)) usingSet.Add(u.Trim());
+                if (IsValidUsingNamespace(u)) usingSet.Add(u.Trim());
             }
             foreach (var u in spec.ExtraUsings ?? new List<string>())
             {
-                if (!string.IsNullOrWhiteSpace(u)) usingSet.Add(u.Trim());
+                if (IsValidUsingNamespace(u)) usingSet.Add(u.Trim());
             }
             var sortedUsings = usingSet.OrderBy(u => u, StringComparer.Ordinal).ToList();
 
@@ -463,7 +472,7 @@ namespace RoslynScanner
                 .ToList();
 
             string outPath = Path.GetFullPath(spec.OutputPath);
-            if (spec.Overwrite || !File.Exists(outPath))
+            if (syntaxErrors.Count == 0 && (spec.Overwrite || !File.Exists(outPath)))
             {
                 string? dir = Path.GetDirectoryName(outPath);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
@@ -505,7 +514,7 @@ namespace RoslynScanner
             foreach (var u in (spec.ExtraUsings ?? new List<string>()).Distinct(StringComparer.Ordinal))
             {
                 string clean = u.Trim();
-                if (string.IsNullOrEmpty(clean) || existingUsings.Contains(clean)) continue;
+                if (!IsValidUsingNamespace(clean) || existingUsings.Contains(clean)) continue;
                 existingUsings.Add(clean);
                 addedUsings.Add(clean);
                 newUsingNodes.Add(SyntaxFactory.UsingDirective(SyntaxFactory.ParseName(clean)));

@@ -1187,7 +1187,7 @@ namespace RoslynScanner
 
                 // Collect exact required `using` namespaces via Roslyn metadata (target + ctor + referenced types + .csproj globals)
                 var reqUsings = new HashSet<string>(StringComparer.Ordinal);
-                string targetNs = sym.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+                string targetNs = SafeNamespace(sym.ContainingNamespace);
                 if (!string.IsNullOrWhiteSpace(targetNs)) reqUsings.Add(targetNs);
                 foreach (var gu in proj.GlobalUsings)
                 {
@@ -1577,6 +1577,15 @@ namespace RoslynScanner
             return ("concrete", null, false, $"default({t.ToDisplayString(GlobalFormat)})!");
         }
 
+        private static string SafeNamespace(INamespaceSymbol? ns)
+        {
+            if (ns == null || ns.IsGlobalNamespace) return string.Empty;
+            string s = ns.ToDisplayString();
+            if (string.IsNullOrWhiteSpace(s) || s.Equals("<global namespace>", StringComparison.OrdinalIgnoreCase))
+                return string.Empty;
+            return s;
+        }
+
         private static void CollectNestedTypeGlobals(ITypeSymbol? t, HashSet<string> outGlobals)
         {
             if (t == null) return;
@@ -1588,7 +1597,7 @@ namespace RoslynScanner
                     foreach (var arg in nt.TypeArguments) CollectNestedTypeGlobals(arg, outGlobals);
                 }
                 if (nt.SpecialType != SpecialType.None) return;
-                string ns = nt.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+                string ns = SafeNamespace(nt.ContainingNamespace);
                 if (ns.Equals("System", StringComparison.Ordinal) || ns.StartsWith("System.", StringComparison.Ordinal))
                 {
                     if (!nt.Name.EndsWith("Exception", StringComparison.Ordinal)) return;
@@ -1613,7 +1622,7 @@ namespace RoslynScanner
                 Name = sym.Name,
                 FullName = sym.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
                 GlobalName = sym.ToDisplayString(GlobalFormat),
-                Namespace = sym.ContainingNamespace?.ToDisplayString() ?? string.Empty,
+                Namespace = SafeNamespace(sym.ContainingNamespace),
                 Assembly = sym.ContainingAssembly?.Name ?? string.Empty,
                 Kind = kind,
                 IsAbstract = sym.IsAbstract,
@@ -1712,7 +1721,7 @@ namespace RoslynScanner
                         foreach (var arg in nt.TypeArguments) AddRefType(arg, depth);
                     }
                     string gn = nt.ToDisplayString(GlobalFormat);
-                    string ns = nt.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+                    string ns = SafeNamespace(nt.ContainingNamespace);
                     bool isSys = ns.Equals("System", StringComparison.Ordinal) || ns.StartsWith("System.", StringComparison.Ordinal);
                     if (!isSys || nt.Name.EndsWith("Exception", StringComparison.Ordinal))
                     {
@@ -1762,7 +1771,7 @@ namespace RoslynScanner
                             }
                             else
                             {
-                                string ctNs = im.ContainingType?.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+                                string ctNs = SafeNamespace(im.ContainingType?.ContainingNamespace);
                                 bool isSystemType = ctNs.Equals("System", StringComparison.Ordinal)
                                     || ctNs.StartsWith("System.", StringComparison.Ordinal);
                                 if (im.ContainingType != null && !isSystemType)

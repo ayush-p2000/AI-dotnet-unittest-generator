@@ -40,12 +40,14 @@ FIXER_SYSTEM_PROMPT = (
     "- NO namespace, using, class, fields, or constructor.\n"
     "- Use xUnit Assert.* ONLY (no FluentAssertions / .Should()).\n"
     "- NEVER remove assertions or use Assert.True(true).\n"
+    "- Use `global::` fully qualified types whenever ambiguous or required (e.g., `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance`).\n"
     "- Fix the test to match the actual code behavior and existing class fields/mocks."
 )
 
-# Failures that are almost certainly environment/licensing issues rather than test code bugs
+# Failures that are unreachable infrastructure/OS errors rather than fixable C# test code.
+# NOTE: AutoMapper v15+ `LicenseAccessor` NullReferenceException IS fixable in code
+# (pass `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance`) and is NOT skipped!
 _ENV_BLOCKER_PATTERNS = (
-    re.compile(r"LicenseAccessor|AutoMapper\.Licensing|missing license|license key", re.IGNORECASE),
     re.compile(r"No connection could be made|SqlException|ORA-\d+|Access is denied", re.IGNORECASE),
     re.compile(r"Could not load file or assembly", re.IGNORECASE),
 )
@@ -304,6 +306,15 @@ def build_fix_prompt(
         f"<FailingTest file=\"{case.test_file.name if case.test_file else ''}\">\n{method_source.strip()}\n</FailingTest>",
         f"<Failure>\nTest: {case.full_test_name}\nError: {case.error_message}\n{case.stack_trace}\n</Failure>",
     ]
+    if "automapper" in f"{case.error_message}\n{case.stack_trace}".lower() or "licenseaccessor" in f"{case.error_message}\n{case.stack_trace}".lower():
+        sections.append(
+            "<AutoMapperHint>\n"
+            "AutoMapper v15+ `LicenseAccessor..ctor(IGlobalConfiguration, ILoggerFactory)` throws NullReferenceException "
+            "when `ILoggerFactory` is null.\n"
+            "Fix by passing `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance` as the 2nd argument to "
+            "`new MapperConfiguration(cfg => { ... }, global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance)`.\n"
+            "</AutoMapperHint>"
+        )
     prod_snippet = _read_code_window(case.prod_file, case.prod_line)
     if prod_snippet:
         sections.append(f"<ProductionCode file=\"{case.prod_file.name}\">\n{prod_snippet}\n</ProductionCode>")
@@ -382,6 +393,22 @@ def _build_and_test_single(
     return True, "PASS"
 
 
+def _apply_automapper_null_logger_fix(method_text: str) -> Optional[str]:
+    """
+    Deterministic fast-path for AutoMapper v15+ `LicenseAccessor..ctor` NullReferenceException:
+    upgrades explicit `, null)` inside `MapperConfiguration(...)` to pass
+    `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance`.
+    """
+    if "MapperConfiguration(" not in method_text:
+        return None
+    updated = re.sub(
+        r"(MapperConfiguration\s*\([^;{}]*?),\s*null\s*\)",
+        r"\1, global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance)",
+        method_text,
+    )
+    return updated if updated != method_text else None
+
+
 def fix_failing_tests(
     test_csproj: Path,
     model_client: Optional[CustomModelClient] = None,
@@ -390,7 +417,8 @@ def fix_failing_tests(
 ) -> List[TestFixResult]:
     """
     Attempts surgical, atomically rolled-back fixes for existing failing tests.
-    - Respects `max_fixes` (0 = all discovered failing tests).
+    - Respects `max_fixes` as max *attempted* fixes (0 = all discovered failing tests).
+    - Skipped unreachable env blockers do NOT consume `max_fixes`.
     - Preserves original `.cs` file content on any compile or test failure.
     """
     logger = get_logger()
@@ -400,13 +428,15 @@ def fix_failing_tests(
         logger.info("[FIXER] No existing failing tests to fix.")
         return []
 
-    if max_fixes > 0:
-        failing = failing[:max_fixes]
-
     client = model_client or CustomModelClient()
     results: List[TestFixResult] = []
+    attempted_count = 0
 
     for idx, case in enumerate(failing, 1):
+        if max_fixes > 0 and attempted_count >= max_fixes:
+            logger.info(f"[FIXER] Reached --max-fixes={max_fixes} attempted fix limit; stopping.")
+            break
+
         blocker = _is_env_blocker(case.error_message, case.stack_trace)
         if blocker:
             logger.info(f"[FIXER] [{idx}/{len(failing)}] SKIP `{case.method_name}` — {blocker}")
@@ -429,6 +459,25 @@ def fix_failing_tests(
             logger.info(f"[FIXER] [{idx}/{len(failing)}] SKIP `{case.method_name}` — method not found via Roslyn")
             results.append(TestFixResult(test=case, status="SKIPPED", reason="method not found via Roslyn"))
             continue
+
+        attempted_count += 1
+        # Fast deterministic pass if AutoMapper explicitly passed `null` loggerFactory
+        if "licenseaccessor" in f"{case.error_message}\n{case.stack_trace}".lower():
+            quick_fix = _apply_automapper_null_logger_fix(target_m["full_text"])
+            if quick_fix:
+                patched = _replace_method_lines(
+                    original_text,
+                    int(target_m["start_line"]),
+                    int(target_m["end_line"]),
+                    quick_fix,
+                )
+                write_text_resilient(case.test_file, patched, encoding=encoding)
+                ok, _msg = _build_and_test_single(test_csproj, case.class_fqn, case.method_name)
+                if ok:
+                    logger.info(f"[FIXER] [{idx}/{len(failing)}] FIXED `{case.method_name}` (AutoMapper NullLoggerFactory fast-path)")
+                    results.append(TestFixResult(test=case, status="FIXED", attempts=0))
+                    continue
+                write_text_resilient(case.test_file, original_text, encoding=encoding)
 
         # Header ends just before the FIRST test method so fields/ctor context is accurate
         first_m_line = min(int(m["start_line"]) for m in (parsed.get("methods") or [target_m]))
