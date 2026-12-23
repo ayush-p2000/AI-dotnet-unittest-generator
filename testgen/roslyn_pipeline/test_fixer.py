@@ -1,0 +1,492 @@
+"""
+Existing Failing Test Auto-Fixer (Weak-Model-Optimized, Atomic Rollback)
+========================================================================
+Discovers pre-existing failing xUnit tests (strictly `--no-restore --no-build`)
+and attempts surgical, single-method fixes using the unmodified `CustomModelClient`.
+
+Design rules for weaker LLMs:
+- Prompts are ultra-concise (~400–900 tokens) with ONLY the failing method,
+  the exact error message/stack frame, test-class field header, and (when found)
+  a tiny snippet around the throwing production line.
+- Anti-cheat guards reject outputs that drop assertions, emit `Assert.True(true)`,
+  rename the test, or introduce FluentAssertions (`.Should()`).
+- Atomic rollback restores the exact original `.cs` file bytes if a fix fails
+  to compile or still fails its filtered `dotnet test` run.
+- Never modifies production source code and never executes `dotnet restore`.
+"""
+
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from testgen.author import extract_csharp_code
+from testgen.dotnet import get_dotnet_cmd, run_subprocess_safe, write_text_resilient
+from testgen.logger import get_logger
+from testgen.model_client import CustomModelClient, ModelRateLimitError
+from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn
+
+MAX_FIX_PROMPT_CHARS = 4500
+MAX_HEADER_CHARS = 1200
+MAX_PROD_SNIPPET_CHARS = 1000
+MAX_FIX_RETRIES = 2
+
+FIXER_SYSTEM_PROMPT = (
+    "Fix ONE failing C# xUnit test method.\n"
+    "Output ONLY the fixed [Fact] or [Theory] method inside ONE ```csharp ... ``` block.\n"
+    "Rules:\n"
+    "- Keep the EXACT same method name and test attributes.\n"
+    "- NO namespace, using, class, fields, or constructor.\n"
+    "- Use xUnit Assert.* ONLY (no FluentAssertions / .Should()).\n"
+    "- NEVER remove assertions or use Assert.True(true).\n"
+    "- Fix the test to match the actual code behavior and existing class fields/mocks."
+)
+
+# Failures that are almost certainly environment/licensing issues rather than test code bugs
+_ENV_BLOCKER_PATTERNS = (
+    re.compile(r"LicenseAccessor|AutoMapper\.Licensing|missing license|license key", re.IGNORECASE),
+    re.compile(r"No connection could be made|SqlException|ORA-\d+|Access is denied", re.IGNORECASE),
+    re.compile(r"Could not load file or assembly", re.IGNORECASE),
+)
+
+_STACK_FILE_LINE_RE = re.compile(r"\bin\s+([A-Za-z]:\\[^:\r\n]+\.cs):line\s+(\d+)")
+_CONSOLE_FAIL_RE = re.compile(r"^\s*([A-Za-z_][\w.]+)\.([A-Za-z_][\w`]+)(?:\([^)]*\))?\s+\[FAIL\]\s*$")
+
+
+@dataclass
+class FailingTestCase:
+    full_test_name: str
+    class_fqn: str
+    method_name: str
+    error_message: str
+    stack_trace: str = ""
+    test_file: Optional[Path] = None
+    test_line: int = 0
+    prod_file: Optional[Path] = None
+    prod_line: int = 0
+
+
+@dataclass
+class TestFixResult:
+    test: FailingTestCase
+    status: str  # FIXED | SKIPPED | FAILED
+    reason: str = ""
+    attempts: int = 0
+
+
+def _compact_error(text: str, max_chars: int = 400) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    joined = " | ".join(lines[:4])
+    return joined[:max_chars]
+
+
+def _compact_stack(text: str, max_frames: int = 6, max_chars: int = 500) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    # Prefer frames with `.cs:line` (user/repo frames) over framework reflection noise
+    app_frames = [ln for ln in lines if ".cs:line" in ln or not ln.startswith("at System.Reflection")]
+    picked = (app_frames or lines)[:max_frames]
+    return "\n".join(picked)[:max_chars]
+
+
+def _is_env_blocker(error_text: str, stack_text: str) -> Optional[str]:
+    blob = f"{error_text}\n{stack_text}"
+    for pat in _ENV_BLOCKER_PATTERNS:
+        m = pat.search(blob)
+        if m:
+            return f"environment/external blocker ({m.group(0)})"
+    return None
+
+
+def _extract_locations(
+    stack_trace: str,
+    test_project_dir: Path,
+) -> Tuple[Optional[Path], int, Optional[Path], int]:
+    """Extracts `(test_file, test_line, prod_file, prod_line)` from a .NET stack trace."""
+    test_file: Optional[Path] = None
+    test_line = 0
+    prod_file: Optional[Path] = None
+    prod_line = 0
+    test_dir_l = str(test_project_dir.resolve()).lower()
+
+    for m in _STACK_FILE_LINE_RE.finditer(stack_trace or ""):
+        fpath = Path(m.group(1))
+        lno = int(m.group(2))
+        if not fpath.is_file():
+            continue
+        if str(fpath.resolve()).lower().startswith(test_dir_l):
+            if test_file is None:
+                test_file, test_line = fpath.resolve(), lno
+        else:
+            if prod_file is None:
+                prod_file, prod_line = fpath.resolve(), lno
+    return test_file, test_line, prod_file, prod_line
+
+
+def _find_test_file_fallback(test_project_dir: Path, class_fqn: str, method_name: str) -> Optional[Path]:
+    """Finds the `.cs` file containing `class_fqn`/`method_name` when stack trace has no line info."""
+    short_cls = class_fqn.rsplit(".", 1)[-1]
+    candidates = list(test_project_dir.rglob(f"{short_cls}.cs"))
+    for cand in candidates:
+        try:
+            text = cand.read_text(encoding="utf-8-sig", errors="ignore")
+        except OSError:
+            continue
+        if method_name in text:
+            return cand.resolve()
+    return candidates[0].resolve() if candidates else None
+
+
+def _parse_trx_failures(trx_path: Path, test_project_dir: Path) -> List[FailingTestCase]:
+    """Parses failing `UnitTestResult` entries from a VSTest TRX file."""
+    failures: List[FailingTestCase] = []
+    seen = set()
+    try:
+        root = ET.parse(trx_path).getroot()
+    except ET.ParseError:
+        return failures
+
+    for elem in root.iter():
+        if not elem.tag.endswith("UnitTestResult"):
+            continue
+        outcome = (elem.attrib.get("outcome") or "").lower()
+        if outcome not in ("failed", "timeout", "error"):
+            continue
+        raw_name = (elem.attrib.get("testName") or "").strip()
+        if not raw_name:
+            continue
+        base_name = raw_name.split("(", 1)[0]
+        if "." not in base_name or base_name in seen:
+            continue
+        seen.add(base_name)
+        cls_fqn, m_name = base_name.rsplit(".", 1)
+
+        msg_text = ""
+        stack_text = ""
+        for child in elem.iter():
+            if child.tag.endswith("Message") and child.text and not msg_text:
+                msg_text = child.text.strip()
+            elif child.tag.endswith("StackTrace") and child.text and not stack_text:
+                stack_text = child.text.strip()
+
+        t_file, t_line, p_file, p_line = _extract_locations(stack_text, test_project_dir)
+        if t_file is None:
+            t_file = _find_test_file_fallback(test_project_dir, cls_fqn, m_name)
+
+        failures.append(
+            FailingTestCase(
+                full_test_name=base_name,
+                class_fqn=cls_fqn,
+                method_name=m_name,
+                error_message=_compact_error(msg_text),
+                stack_trace=_compact_stack(stack_text),
+                test_file=t_file,
+                test_line=t_line,
+                prod_file=p_file,
+                prod_line=p_line,
+            )
+        )
+    return failures
+
+
+def _parse_console_failures(combined_output: str, test_project_dir: Path) -> List[FailingTestCase]:
+    """Fallback parser for xUnit / .NET 10 console output when no TRX file was produced."""
+    failures: List[FailingTestCase] = []
+    seen = set()
+    lines = (combined_output or "").splitlines()
+    for i, ln in enumerate(lines):
+        m = _CONSOLE_FAIL_RE.match(ln)
+        if not m:
+            continue
+        cls_fqn, m_name = m.group(1), m.group(2)
+        base_name = f"{cls_fqn}.{m_name}"
+        if base_name in seen:
+            continue
+        seen.add(base_name)
+        tail = "\n".join(lines[i + 1 : i + 12])
+        msg_line = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        t_file, t_line, p_file, p_line = _extract_locations(tail, test_project_dir)
+        if t_file is None:
+            t_file = _find_test_file_fallback(test_project_dir, cls_fqn, m_name)
+        failures.append(
+            FailingTestCase(
+                full_test_name=base_name,
+                class_fqn=cls_fqn,
+                method_name=m_name,
+                error_message=_compact_error(msg_line),
+                stack_trace=_compact_stack(tail),
+                test_file=t_file,
+                test_line=t_line,
+                prod_file=p_file,
+                prod_line=p_line,
+            )
+        )
+    return failures
+
+
+def discover_failing_tests(test_csproj: Path, timeout_sec: float = 180.0) -> List[FailingTestCase]:
+    """Runs `dotnet test --no-restore --no-build` and returns all failing test cases."""
+    logger = get_logger()
+    test_csproj = Path(test_csproj).resolve()
+    results_dir = test_csproj.parent / "TestResults" / "_existing_failures"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    trx_file = results_dir / "existing_failures.trx"
+    if trx_file.exists():
+        try:
+            trx_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    cmd = [
+        get_dotnet_cmd(),
+        "test",
+        str(test_csproj),
+        "--no-restore",
+        "--no-build",
+        "--logger",
+        "trx;LogFileName=existing_failures.trx",
+        "--results-directory",
+        str(results_dir),
+    ]
+    logger.info(f"[FIXER] Scanning failing tests: {' '.join(cmd)}")
+    proc = run_subprocess_safe(cmd, timeout=timeout_sec)
+    combined = f"{proc.stdout}\n{proc.stderr}".strip()
+
+    if trx_file.is_file():
+        failures = _parse_trx_failures(trx_file, test_csproj.parent)
+    else:
+        failures = _parse_console_failures(combined, test_csproj.parent)
+
+    logger.info(f"[FIXER] Discovered {len(failures)} failing test(s) (exit={proc.returncode}).")
+    return failures
+
+
+def _extract_class_header(file_text: str, first_method_line: int) -> str:
+    """Returns compact class fields + constructor snippet before the first test method."""
+    lines = file_text.splitlines()
+    cutoff = max(1, min(len(lines), first_method_line - 1))
+    header = "\n".join(lines[:cutoff]).strip()
+    if len(header) > MAX_HEADER_CHARS:
+        header = header[-MAX_HEADER_CHARS:]
+    return header
+
+
+def _read_code_window(path: Optional[Path], center_line: int, radius: int = 12) -> str:
+    if not path or not path.is_file() or center_line <= 0:
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8-sig", errors="ignore").splitlines()
+    except OSError:
+        return ""
+    start = max(0, center_line - radius - 1)
+    end = min(len(lines), center_line + radius)
+    snippet = "\n".join(f"{idx + 1}: {lines[idx]}" for idx in range(start, end))
+    return snippet[:MAX_PROD_SNIPPET_CHARS]
+
+
+def build_fix_prompt(
+    case: FailingTestCase,
+    method_source: str,
+    class_header: str,
+    retry_error: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Builds a minimal, high-signal prompt tailored for weaker models."""
+    sections: List[str] = [
+        f"<FailingTest file=\"{case.test_file.name if case.test_file else ''}\">\n{method_source.strip()}\n</FailingTest>",
+        f"<Failure>\nTest: {case.full_test_name}\nError: {case.error_message}\n{case.stack_trace}\n</Failure>",
+    ]
+    prod_snippet = _read_code_window(case.prod_file, case.prod_line)
+    if prod_snippet:
+        sections.append(f"<ProductionCode file=\"{case.prod_file.name}\">\n{prod_snippet}\n</ProductionCode>")
+    if class_header:
+        sections.append(f"<TestClassHeader>\n{class_header}\n</TestClassHeader>")
+    if retry_error:
+        sections.append(f"<RetryError>\n{retry_error.strip()[:700]}\n</RetryError>")
+
+    user_prompt = "\n\n".join(sections)
+    if len(user_prompt) > MAX_FIX_PROMPT_CHARS:
+        user_prompt = user_prompt[:MAX_FIX_PROMPT_CHARS]
+    return FIXER_SYSTEM_PROMPT, user_prompt
+
+
+def _validate_fixed_method(original_name: str, candidate: Dict) -> Optional[str]:
+    """Anti-cheat & quality validation so weak models can't weaken tests."""
+    if not candidate.get("has_test_attr"):
+        return "missing [Fact]/[Theory] attribute"
+    if candidate.get("name") != original_name:
+        return f"method renamed from `{original_name}` to `{candidate.get('name')}`"
+    if candidate.get("uses_fluent_assertions"):
+        return "forbidden FluentAssertions/.Should() usage"
+    body = candidate.get("full_text") or ""
+    if re.search(r"Assert\.True\s*\(\s*true\s*\)", body):
+        return "trivial `Assert.True(true)` rejected"
+    if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
+        return "assertions removed"
+    return None
+
+
+def _replace_method_lines(file_text: str, start_line: int, end_line: int, new_method_text: str) -> str:
+    """Replaces lines `[start_line, end_line]` (1-indexed inclusive) preserving surrounding file exactly."""
+    eol = "\r\n" if "\r\n" in file_text else "\n"
+    lines = file_text.splitlines(keepends=False)
+    indent_match = re.match(r"^(\s*)", lines[start_line - 1]) if 0 < start_line <= len(lines) else None
+    indent = indent_match.group(1) if indent_match else "        "
+
+    raw_new = new_method_text.strip("\r\n").splitlines()
+    # Normalize indentation only if the returned snippet isn't already indented
+    if raw_new and not raw_new[0].startswith((" ", "\t")):
+        indented_new = [indent + ln if ln.strip() else "" for ln in raw_new]
+    else:
+        indented_new = raw_new
+
+    updated = lines[: start_line - 1] + indented_new + lines[end_line:]
+    trailing = eol if file_text.endswith(("\n", "\r\n")) else ""
+    return eol.join(updated) + trailing
+
+
+def _build_and_test_single(
+    test_csproj: Path,
+    class_fqn: str,
+    method_name: str,
+    build_timeout: float = 180.0,
+    test_timeout: float = 45.0,
+) -> Tuple[bool, str]:
+    """Runs `dotnet build --no-restore` then filtered `dotnet test --no-restore --no-build`."""
+    dotnet = get_dotnet_cmd()
+    build_proc = run_subprocess_safe(
+        [dotnet, "build", str(test_csproj), "--no-restore"],
+        timeout=build_timeout,
+    )
+    if build_proc.returncode != 0:
+        b_out = f"{build_proc.stdout}\n{build_proc.stderr}"
+        errs = [ln.strip() for ln in b_out.splitlines() if ": error " in ln]
+        return False, "BUILD ERROR: " + (" | ".join(errs[:5]) or b_out[-400:])
+
+    test_filter = f"FullyQualifiedName~{class_fqn}.{method_name}"
+    test_proc = run_subprocess_safe(
+        [dotnet, "test", str(test_csproj), "--no-restore", "--no-build", "--filter", test_filter],
+        timeout=test_timeout,
+    )
+    if test_proc.returncode != 0:
+        t_out = f"{test_proc.stdout}\n{test_proc.stderr}"
+        return False, "TEST ERROR: " + _compact_error(t_out, 500)
+    return True, "PASS"
+
+
+def fix_failing_tests(
+    test_csproj: Path,
+    model_client: Optional[CustomModelClient] = None,
+    max_fixes: int = 0,
+    cases: Optional[List[FailingTestCase]] = None,
+) -> List[TestFixResult]:
+    """
+    Attempts surgical, atomically rolled-back fixes for existing failing tests.
+    - Respects `max_fixes` (0 = all discovered failing tests).
+    - Preserves original `.cs` file content on any compile or test failure.
+    """
+    logger = get_logger()
+    test_csproj = Path(test_csproj).resolve()
+    failing = cases if cases is not None else discover_failing_tests(test_csproj)
+    if not failing:
+        logger.info("[FIXER] No existing failing tests to fix.")
+        return []
+
+    if max_fixes > 0:
+        failing = failing[:max_fixes]
+
+    client = model_client or CustomModelClient()
+    results: List[TestFixResult] = []
+
+    for idx, case in enumerate(failing, 1):
+        blocker = _is_env_blocker(case.error_message, case.stack_trace)
+        if blocker:
+            logger.info(f"[FIXER] [{idx}/{len(failing)}] SKIP `{case.method_name}` — {blocker}")
+            results.append(TestFixResult(test=case, status="SKIPPED", reason=blocker))
+            continue
+
+        if not case.test_file or not case.test_file.is_file():
+            logger.info(f"[FIXER] [{idx}/{len(failing)}] SKIP `{case.method_name}` — test source file not located")
+            results.append(TestFixResult(test=case, status="SKIPPED", reason="test source file not located"))
+            continue
+
+        original_bytes = case.test_file.read_bytes()
+        has_bom = original_bytes.startswith(b"\xef\xbb\xbf")
+        encoding = "utf-8-sig" if has_bom else "utf-8"
+        original_text = original_bytes.decode(encoding, errors="ignore")
+
+        parsed = parse_test_methods_roslyn(original_text)
+        target_m = next((m for m in (parsed.get("methods") or []) if m.get("name") == case.method_name), None)
+        if not target_m:
+            logger.info(f"[FIXER] [{idx}/{len(failing)}] SKIP `{case.method_name}` — method not found via Roslyn")
+            results.append(TestFixResult(test=case, status="SKIPPED", reason="method not found via Roslyn"))
+            continue
+
+        # Header ends just before the FIRST test method so fields/ctor context is accurate
+        first_m_line = min(int(m["start_line"]) for m in (parsed.get("methods") or [target_m]))
+        header = _extract_class_header(original_text, first_m_line)
+        retry_err: Optional[str] = None
+        fixed = False
+        attempts = 0
+        last_reason = ""
+
+        for attempt in range(1, MAX_FIX_RETRIES + 1):
+            attempts = attempt
+            sys_p, user_p = build_fix_prompt(
+                case=case,
+                method_source=target_m["full_text"],
+                class_header=header,
+                retry_error=retry_err,
+            )
+            try:
+                resp = client.generate(system_prompt=sys_p, user_prompt=user_p, response_contract="method_tests")
+            except ModelRateLimitError:
+                write_text_resilient(case.test_file, original_text, encoding=encoding)
+                raise
+            except Exception as exc:
+                last_reason = f"LLM error: {exc}"
+                break
+
+            code = extract_csharp_code(resp.content)
+            cand_parsed = parse_test_methods_roslyn(code) if code.strip() else {"methods": []}
+            cands = cand_parsed.get("methods") or []
+            if len(cands) != 1:
+                retry_err = f"Expected exactly 1 method named `{case.method_name}`, got {len(cands)}."
+                last_reason = retry_err
+                continue
+
+            val_err = _validate_fixed_method(case.method_name, cands[0])
+            if val_err:
+                retry_err = f"Validation rejected output: {val_err}. Keep `{case.method_name}` and its assertions."
+                last_reason = val_err
+                continue
+
+            patched = _replace_method_lines(
+                original_text,
+                int(target_m["start_line"]),
+                int(target_m["end_line"]),
+                cands[0]["full_text"],
+            )
+            write_text_resilient(case.test_file, patched, encoding=encoding)
+            ok, msg = _build_and_test_single(test_csproj, case.class_fqn, case.method_name)
+            if ok:
+                logger.info(f"[FIXER] [{idx}/{len(failing)}] FIXED `{case.method_name}` (attempt {attempt}/{MAX_FIX_RETRIES})")
+                fixed = True
+                break
+
+            # Roll back before retry or exit
+            write_text_resilient(case.test_file, original_text, encoding=encoding)
+            retry_err = msg
+            last_reason = msg
+
+        if fixed:
+            results.append(TestFixResult(test=case, status="FIXED", attempts=attempts))
+        else:
+            write_text_resilient(case.test_file, original_text, encoding=encoding)
+            logger.warning(f"[FIXER] [{idx}/{len(failing)}] ROLLBACK `{case.method_name}` — {last_reason[:160]}")
+            results.append(TestFixResult(test=case, status="FAILED", reason=last_reason, attempts=attempts))
+
+    fixed_cnt = sum(1 for r in results if r.status == "FIXED")
+    skip_cnt = sum(1 for r in results if r.status == "SKIPPED")
+    fail_cnt = sum(1 for r in results if r.status == "FAILED")
+    logger.info(f"[FIXER] Summary: fixed={fixed_cnt} skipped={skip_cnt} rolled_back={fail_cnt}")
+    return results

@@ -351,11 +351,12 @@ def run_preflight(
     test_csproj_hint: Optional[Path] = None,
     locked_packages: Optional[Dict[str, str]] = None,
     strict_locked: bool = True,
+    sync_refs: bool = False,
     skip_build: bool = False,
 ) -> PreflightResult:
     """
     Runs all Phase 1 pre-flight steps:
-    1.1 Discover unit test `.csproj` and sync all transitive `<ProjectReference>` entries.
+    1.1 Discover unit test `.csproj` (and optionally sync transitive `<ProjectReference>` entries when `sync_refs=True`).
     1.2 Strictly verify offline NuGet packages in `project.assets.json` & local cache.
     1.3 Execute baseline `dotnet build "<TestCsprojPath>" --no-restore`.
     """
@@ -377,7 +378,22 @@ def run_preflight(
         f"[PREFLIGHT] Test project: {test_csproj} | Discovered {len(target_csprojs)} transitive source project(s)"
     )
 
-    added_refs = sync_project_references(test_csproj, target_csprojs)
+    added_refs: List[str] = []
+    if sync_refs:
+        added_refs = sync_project_references(test_csproj, target_csprojs)
+    else:
+        missing_count = len([
+            p for p in target_csprojs
+            if p.resolve() != test_csproj.resolve()
+            and p.resolve() not in {d.resolve() for d in direct_refs}
+            and not _is_test_csproj(p)
+        ])
+        if missing_count:
+            logger.info(
+                f"[PREFLIGHT] Keeping existing `<ProjectReference>` entries untouched "
+                f"({missing_count} transitive ref(s) resolved via MSBuild; pass --sync-refs to add explicitly)."
+            )
+
     verified_pkgs = verify_locked_packages_offline(
         test_csproj,
         locked_packages=locked_packages,

@@ -198,38 +198,58 @@ def parse_cobertura_xml(xml_path: Path, allowed_assemblies: Optional[Set[str]] =
     )
 
 
-def _has_coverlet_msbuild(test_csproj: Path) -> bool:
-    """Returns True when `coverlet.msbuild` is referenced in `test_csproj`."""
+def _has_package_ref(test_csproj: Path, package_name: str) -> bool:
+    """Returns True when `package_name` is referenced in `test_csproj` or `obj/project.assets.json`."""
+    pkg_l = package_name.lower()
     try:
         text = Path(test_csproj).read_text(encoding="utf-8-sig", errors="ignore").lower()
-        return 'include="coverlet.msbuild"' in text
+        if f'include="{pkg_l}"' in text:
+            return True
     except OSError:
-        return False
-
-
-def _run_coverlet_test(
-    test_csproj: Path,
-    output_xml: Path,
-    include_filter: str,
-    exclude_filter: Optional[str] = None,
-    exclude_attrs: str = DEFAULT_EXCLUDE_ATTRS,
-    test_filter: Optional[str] = None,
-    timeout_sec: float = 45.0,
-    threshold_line: Optional[int] = None,
-    allowed_assemblies: Optional[Set[str]] = None,
-) -> CoverageSnapshot:
-    logger = get_logger()
-    output_xml = Path(output_xml).resolve()
-    output_xml.parent.mkdir(parents=True, exist_ok=True)
-    if output_xml.exists():
+        pass
+    assets = Path(test_csproj).parent / "obj" / "project.assets.json"
+    if assets.is_file():
         try:
-            output_xml.unlink(missing_ok=True)
+            if f'"{pkg_l}/' in assets.read_text(encoding="utf-8-sig", errors="ignore").lower():
+                return True
         except OSError:
             pass
+    return False
 
-    use_msbuild = _has_coverlet_msbuild(test_csproj)
-    collector_dir = output_xml.parent / f"_collector_{output_xml.stem}"
 
+def _has_coverlet_msbuild(test_csproj: Path) -> bool:
+    """Returns True when `coverlet.msbuild` is referenced in `test_csproj`."""
+    return _has_package_ref(test_csproj, "coverlet.msbuild")
+
+
+def _has_coverlet_collector(test_csproj: Path) -> bool:
+    """Returns True when `coverlet.collector` is referenced in `test_csproj` or assets."""
+    return _has_package_ref(test_csproj, "coverlet.collector")
+
+
+def _summarize_test_output(combined: str) -> str:
+    """Extracts a concise 1–2 line summary from `dotnet test` stdout/stderr."""
+    lines = [ln.strip() for ln in (combined or "").splitlines() if ln.strip()]
+    key_lines = [
+        ln for ln in lines
+        if any(k in ln for k in ("Test summary:", "Failed!", "Passed!", "Total tests:", "Build failed", "error TESTERROR"))
+    ]
+    if key_lines:
+        return " | ".join(key_lines[-2:])[:240]
+    return (lines[-1][:200] if lines else "no output")
+
+
+def _build_coverlet_cmd(
+    test_csproj: Path,
+    output_xml: Path,
+    collector_dir: Path,
+    use_msbuild: bool,
+    include_filter: str,
+    exclude_filter: Optional[str],
+    exclude_attrs: str,
+    test_filter: Optional[str],
+    threshold_line: Optional[int],
+) -> List[str]:
     cmd = [
         get_dotnet_cmd(),
         "test",
@@ -259,7 +279,6 @@ def _run_coverlet_test(
                 "/p:ThresholdStat=total",
             ])
     else:
-        # Generic .NET 10 repo fallback: `coverlet.collector` via VSTest XPlat Code Coverage
         import shutil
         if collector_dir.exists():
             shutil.rmtree(collector_dir, ignore_errors=True)
@@ -269,27 +288,87 @@ def _run_coverlet_test(
             "--results-directory",
             str(collector_dir),
             "--",
-            f"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura",
+            "DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura",
             f"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Include={include_filter}",
         ])
         if exclude_filter:
             cmd.append(f"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Exclude={exclude_filter}")
         cmd.append(f"DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.ExcludeByAttribute={exclude_attrs}")
+    return cmd
 
-    cmd_str = " ".join(cmd)
-    logger.info(f"[COVERAGE] $ {cmd_str}")
-    try:
+
+def _run_coverlet_test(
+    test_csproj: Path,
+    output_xml: Path,
+    include_filter: str,
+    exclude_filter: Optional[str] = None,
+    exclude_attrs: str = DEFAULT_EXCLUDE_ATTRS,
+    test_filter: Optional[str] = None,
+    timeout_sec: float = 45.0,
+    threshold_line: Optional[int] = None,
+    allowed_assemblies: Optional[Set[str]] = None,
+) -> CoverageSnapshot:
+    logger = get_logger()
+    output_xml = Path(output_xml).resolve()
+    output_xml.parent.mkdir(parents=True, exist_ok=True)
+    if output_xml.exists():
+        try:
+            output_xml.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    use_msbuild = _has_coverlet_msbuild(test_csproj)
+    has_collector = _has_coverlet_collector(test_csproj)
+    collector_dir = output_xml.parent / f"_collector_{output_xml.stem}"
+
+    def _invoke(msbuild_mode: bool) -> Tuple[CoverageSnapshot, bool]:
+        cmd = _build_coverlet_cmd(
+            test_csproj=test_csproj,
+            output_xml=output_xml,
+            collector_dir=collector_dir,
+            use_msbuild=msbuild_mode,
+            include_filter=include_filter,
+            exclude_filter=exclude_filter,
+            exclude_attrs=exclude_attrs,
+            test_filter=test_filter,
+            threshold_line=threshold_line,
+        )
+        cmd_str = " ".join(cmd)
+        logger.info(f"[COVERAGE] $ {cmd_str}")
         proc = run_subprocess_safe(cmd, timeout=timeout_sec)
         combined = f"{proc.stdout}\n{proc.stderr}".strip()
         xml_to_parse = output_xml
-        if not use_msbuild and collector_dir.is_dir():
+        if not msbuild_mode and collector_dir.is_dir():
             found = sorted(collector_dir.glob("**/coverage.cobertura.xml"), key=lambda p: p.stat().st_mtime, reverse=True)
             if found:
                 xml_to_parse = found[0]
+        xml_exists = xml_to_parse.is_file()
         snap = parse_cobertura_xml(xml_to_parse, allowed_assemblies=allowed_assemblies)
         snap.command = cmd_str
         snap.returncode = proc.returncode
         snap.raw_output = combined
+        return snap, xml_exists
+
+    try:
+        snap, xml_exists = _invoke(use_msbuild)
+        # Fallback: coverlet.msbuild skips emitting XML whenever any test fails or under certain .NET 10/11 runners.
+        if not xml_exists and use_msbuild and has_collector:
+            logger.warning(
+                f"[COVERAGE] coverlet.msbuild produced no XML (exit={snap.returncode}: {_summarize_test_output(snap.raw_output)}); "
+                "retrying with coverlet.collector (`XPlat Code Coverage`)..."
+            )
+            snap, xml_exists = _invoke(False)
+
+        if not xml_exists:
+            logger.warning(
+                f"[COVERAGE] No Cobertura XML emitted (exit={snap.returncode}). "
+                f"Summary: {_summarize_test_output(snap.raw_output)}"
+            )
+        else:
+            logger.info(
+                f"[COVERAGE] exit={snap.returncode} lines={snap.lines_covered}/{snap.lines_valid} "
+                f"({snap.overall_line_rate*100:.2f}%) classes={len(snap.classes)}"
+            )
         return snap
     except subprocess.TimeoutExpired as exc:
         logger.warning(f"[COVERAGE] `dotnet test` timed out after {timeout_sec:.0f}s.")
@@ -301,7 +380,7 @@ def _run_coverlet_test(
             branches_valid=0,
             branches_covered=0,
             xml_path=output_xml,
-            command=cmd_str,
+            command=f"dotnet test {test_csproj}",
             returncode=-1,
             raw_output=f"Timed out after {timeout_sec:.0f}s\n{exc.stdout or ''}\n{exc.stderr or ''}",
             timed_out=True,

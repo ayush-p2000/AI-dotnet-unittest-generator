@@ -100,7 +100,8 @@ def run_roslyn_index(test_csproj: Path, output_json: Optional[Path] = None) -> D
 
 def parse_test_methods_roslyn(code: str) -> Dict[str, Any]:
     """Parses LLM-generated C# output into individual Roslyn `MethodDeclarationSyntax` nodes."""
-    with tempfile.NamedTemporaryFile("w", suffix=".cs", encoding="utf-8", delete=False) as tf:
+    # `newline=""` prevents Windows text-mode `\r\n` -> `\r\r\n` doubling, which shifts Roslyn line numbers!
+    with tempfile.NamedTemporaryFile("w", suffix=".cs", encoding="utf-8", newline="", delete=False) as tf:
         tf.write(code or "")
         tmp_path = Path(tf.name)
     try:

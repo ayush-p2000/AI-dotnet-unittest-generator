@@ -585,6 +585,261 @@ class TestRoslynPipeline(unittest.TestCase):
         proc = subprocess.run(["git", "diff", "--name-only", "testgen/model_client.py"], capture_output=True, text=True)
         self.assertEqual(proc.stdout.strip(), "", "testgen/model_client.py MUST NOT be modified!")
 
+    def test_discovery_regex_scan_and_offline_test_csproj_creator(self):
+        from testgen.roslyn_pipeline.discovery import (
+            create_offline_xunit_test_project,
+            derive_solution_root,
+            discover_repo_projects,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Source project WITH matching test project
+            svc_a = root / "RegionA" / "SvcA.BL"
+            svc_a_tests = root / "RegionA" / "SvcA.UnitTests"
+            svc_a.mkdir(parents=True)
+            svc_a_tests.mkdir(parents=True)
+            (svc_a / "SvcA.BL.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            test_a = svc_a_tests / "SvcA.UnitTests.csproj"
+            test_a.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>'
+                '<ItemGroup><ProjectReference Include="..\\SvcA.BL\\SvcA.BL.csproj" /></ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            # 2. Non-standard test project detected by <PackageReference Include="xunit">
+            weird_tests = root / "RegionA" / "CustomVerify"
+            weird_tests.mkdir(parents=True)
+            (weird_tests / "CustomVerify.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="xunit" Version="2.9.2" /></ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            # 3. Source project WITHOUT any unit test project
+            svc_b = root / "RegionB" / "SvcB.Api"
+            svc_b.mkdir(parents=True)
+            src_b = svc_b / "SvcB.Api.csproj"
+            src_b.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+            # 4. ViewModel library (should NOT be listed as uncovered logic candidate)
+            vm_dir = root / "RegionB" / "SvcB.ViewModels"
+            vm_dir.mkdir(parents=True)
+            (vm_dir / "SvcB.ViewModels.csproj").write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>',
+                encoding="utf-8",
+            )
+
+            scan = discover_repo_projects(root)
+            self.assertEqual(len(scan.test_projects), 2)
+            self.assertEqual([p.name for p in scan.uncovered_source_projects], ["SvcB.Api"])
+            self.assertEqual(derive_solution_root(test_a, root), (root / "RegionA").resolve())
+
+            # Fake local offline NuGet cache
+            fake_cache = root / "_nuget_cache"
+            for pkg, ver in [
+                ("microsoft.net.test.sdk", "17.12.0"),
+                ("xunit", "2.9.2"),
+                ("xunit.runner.visualstudio", "2.8.2"),
+                ("moq", "4.20.72"),
+                ("coverlet.collector", "6.0.0"),
+                ("microsoft.entityframeworkcore.inmemory", "10.0.15"),
+            ]:
+                (fake_cache / pkg / ver).mkdir(parents=True, exist_ok=True)
+
+            created, selected, _missing = create_offline_xunit_test_project(
+                source_csproj=src_b,
+                cache_folders=[fake_cache],
+            )
+            self.assertTrue(created.is_file())
+            self.assertEqual(selected["Microsoft.EntityFrameworkCore.InMemory"], "10.0.15")
+            xml = created.read_text(encoding="utf-8")
+            self.assertIn("<IsTestProject>true</IsTestProject>", xml)
+            self.assertIn("SvcB.Api.csproj", xml)
+            self.assertIn('<Using Include="Xunit" />', xml)
+
+    def test_preflight_default_does_not_inject_transitive_refs(self):
+        from testgen.roslyn_pipeline.preflight import run_preflight
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s = _create_synthetic_solution(root)
+            test_csproj = s["test_csproj"]
+            xml_with_pkgs = test_csproj.read_text(encoding="utf-8").replace(
+                "</Project>",
+                '  <ItemGroup>\n'
+                '    <PackageReference Include="xunit" Version="2.9.2" />\n'
+                '    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />\n'
+                '    <PackageReference Include="Moq" Version="4.20.72" />\n'
+                '    <PackageReference Include="coverlet.collector" Version="6.0.0" />\n'
+                '  </ItemGroup>\n</Project>',
+            )
+            test_csproj.write_text(xml_with_pkgs, encoding="utf-8")
+            before = xml_with_pkgs
+
+            # Seed fake assets & cache so offline check passes with flex mode
+            cache = root / "_cache"
+            libs = {}
+            pkgs = [
+                ("xunit", "2.9.2"),
+                ("xunit.runner.visualstudio", "2.8.2"),
+                ("Moq", "4.20.72"),
+                ("coverlet.collector", "6.0.0"),
+            ]
+            for name, ver in pkgs:
+                (cache / name.lower() / ver).mkdir(parents=True, exist_ok=True)
+                libs[f"{name}/{ver}"] = {"type": "package"}
+            obj_dir = test_csproj.parent / "obj"
+            obj_dir.mkdir(parents=True, exist_ok=True)
+            (obj_dir / "project.assets.json").write_text(
+                json.dumps({"packageFolders": {str(cache): {}}, "libraries": libs}),
+                encoding="utf-8",
+            )
+
+            res = run_preflight(root, test_csproj_hint=test_csproj, strict_locked=False, sync_refs=False, skip_build=True)
+            self.assertEqual(res.added_references, [])
+            self.assertEqual(test_csproj.read_text(encoding="utf-8"), before)
+
+    def test_coverage_falls_back_to_collector_when_msbuild_emits_no_xml(self):
+        from testgen.roslyn_pipeline.coverage import _run_coverlet_test
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_csproj = root / "Sample.UnitTests.csproj"
+            test_csproj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+                '<PackageReference Include="coverlet.msbuild" Version="6.0.4" />'
+                '<PackageReference Include="coverlet.collector" Version="6.0.0" />'
+                '</ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            out_xml = root / "TestResults" / "baseline.cobertura.xml"
+            collector_xml = root / "TestResults" / "_collector_baseline.cobertura" / "abc" / "coverage.cobertura.xml"
+
+            calls = []
+
+            def fake_run(cmd, timeout=None, cwd=None):
+                calls.append(list(cmd))
+                if len(calls) == 1:
+                    # Simulate coverlet.msbuild exiting non-zero without writing XML
+                    return subprocess.CompletedProcess(cmd, 1, "Test summary: total: 10, failed: 1, succeeded: 9", "")
+                # Simulate coverlet.collector writing coverage.cobertura.xml despite 1 failed test
+                collector_xml.parent.mkdir(parents=True, exist_ok=True)
+                collector_xml.write_text(
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<coverage line-rate="0.4" branch-rate="0.5" lines-valid="10" lines-covered="4" branches-valid="2" branches-covered="1">'
+                    '<packages><package name="Demo.BL"><classes>'
+                    '<class name="Demo.BL.Svc" filename="Svc.cs"><lines>'
+                    + "".join(f'<line number="{i}" hits="{1 if i <= 4 else 0}" />' for i in range(1, 11))
+                    + '</lines></class></classes></package></packages></coverage>',
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 1, "Test summary: total: 10, failed: 1, succeeded: 9", "")
+
+            with patch("testgen.roslyn_pipeline.coverage.run_subprocess_safe", side_effect=fake_run):
+                snap = _run_coverlet_test(
+                    test_csproj=test_csproj,
+                    output_xml=out_xml,
+                    include_filter="[Demo.BL]*",
+                    allowed_assemblies={"Demo.BL"},
+                )
+
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(any("XPlat Code Coverage" in a for a in calls[1]))
+            self.assertAlmostEqual(snap.overall_line_rate, 0.4, places=2)
+            self.assertEqual(snap.lines_covered, 4)
+            self.assertEqual(snap.lines_valid, 10)
+
+    def test_existing_failing_test_fixer_guards_and_atomic_rollback(self):
+        from testgen.roslyn_pipeline.test_fixer import (
+            MAX_FIX_PROMPT_CHARS,
+            FailingTestCase,
+            build_fix_prompt,
+            fix_failing_tests,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_csproj = root / "Demo.UnitTests.csproj"
+            test_csproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            test_file = root / "MathTests.cs"
+            original_cs = (
+                "using Xunit;\n"
+                "namespace Demo.UnitTests;\n"
+                "public class MathTests\n"
+                "{\n"
+                "    private readonly int _seed = 2;\n"
+                "\n"
+                "    [Fact]\n"
+                "    public void Add_ReturnsSum()\n"
+                "    {\n"
+                "        Assert.Equal(5, _seed + 2);\n"
+                "    }\n"
+                "\n"
+                "    [Fact]\n"
+                "    public void Sub_StillFails()\n"
+                "    {\n"
+                "        Assert.Equal(9, _seed - 1);\n"
+                "    }\n"
+                "}\n"
+            )
+            test_file.write_text(original_cs, encoding="utf-8")
+
+            env_case = FailingTestCase(
+                full_test_name="Demo.UnitTests.ProfileTests.CreatesMapper",
+                class_fqn="Demo.UnitTests.ProfileTests",
+                method_name="CreatesMapper",
+                error_message="NullReferenceException",
+                stack_trace="at AutoMapper.Licensing.LicenseAccessor..ctor()",
+                test_file=test_file,
+            )
+            fix_case = FailingTestCase(
+                full_test_name="Demo.UnitTests.MathTests.Add_ReturnsSum",
+                class_fqn="Demo.UnitTests.MathTests",
+                method_name="Add_ReturnsSum",
+                error_message="Assert.Equal() Failure: Expected: 5, Actual: 4",
+                test_file=test_file,
+            )
+            rollback_case = FailingTestCase(
+                full_test_name="Demo.UnitTests.MathTests.Sub_StillFails",
+                class_fqn="Demo.UnitTests.MathTests",
+                method_name="Sub_StillFails",
+                error_message="Assert.Equal() Failure: Expected: 9, Actual: 1",
+                test_file=test_file,
+            )
+
+            _sys_p, usr_p = build_fix_prompt(fix_case, "public void Add_ReturnsSum() {}", "private readonly int _seed = 2;")
+            self.assertLessEqual(len(usr_p), MAX_FIX_PROMPT_CHARS)
+
+            mock_client = CustomModelClient(model_name="Qwen", base_url="https://mock/v1/chat/completions", api_key="tok")
+            responses = [
+                # Attempt 1 for Add_ReturnsSum: cheat rejected
+                ModelResponse(content="```csharp\n[Fact]\npublic void Add_ReturnsSum() { Assert.True(true); }\n```", model="Qwen"),
+                # Attempt 2 for Add_ReturnsSum: valid fix
+                ModelResponse(content="```csharp\n[Fact]\npublic void Add_ReturnsSum() { Assert.Equal(4, _seed + 2); }\n```", model="Qwen"),
+                # Attempt 1 & 2 for Sub_StillFails: still fails test -> must rollback
+                ModelResponse(content="```csharp\n[Fact]\npublic void Sub_StillFails() { Assert.Equal(8, _seed - 1); }\n```", model="Qwen"),
+                ModelResponse(content="```csharp\n[Fact]\npublic void Sub_StillFails() { Assert.Equal(7, _seed - 1); }\n```", model="Qwen"),
+            ]
+
+            def fake_build_test(_csproj, _cls, m_name, **_kw):
+                return (True, "PASS") if m_name == "Add_ReturnsSum" else (False, "TEST ERROR: Expected 7 Actual 1")
+
+            with patch.object(mock_client, "generate", side_effect=responses):
+                with patch("testgen.roslyn_pipeline.test_fixer._build_and_test_single", side_effect=fake_build_test):
+                    results = fix_failing_tests(
+                        test_csproj=test_csproj,
+                        model_client=mock_client,
+                        cases=[env_case, fix_case, rollback_case],
+                    )
+
+            self.assertEqual([r.status for r in results], ["SKIPPED", "FIXED", "FAILED"])
+            final_text = test_file.read_text(encoding="utf-8")
+            self.assertIn("Assert.Equal(4, _seed + 2);", final_text)
+            self.assertIn("Assert.Equal(9, _seed - 1);", final_text)  # Rolled back intact!
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,16 +44,23 @@ Configure your LLM endpoint in `.env` (see [`.env.example`](.env.example)).
 
 ## CLI Usage
 
-```powershell
-# Locked enterprise stack (default: exact RIMSPVWebService.UnitTests versions)
-.venv\Scripts\python.exe run_roslyn_pipeline.py "C:\path\to\Solution" --test-csproj "C:\path\to\UnitTests.csproj" --resume
+```cmd
+:: Interactive mode (recommended): enter repo root -> regex scan -> pick existing test .csproj
+:: or create a new offline xUnit .csproj -> auto-builds exact command & parent path
+python.exe run_roslyn_pipeline.py
 
-# Any generic .NET 10 repo (still strictly offline / --no-restore)
-.venv\Scripts\python.exe run_roslyn_pipeline.py "C:\path\to\AnyNet10Repo" --flex-packages --coverage-target 90 --resume
+:: Explicit non-interactive commands
+python.exe run_roslyn_pipeline.py "C:\path\to\Solution" --test-csproj "C:\path\to\UnitTests.csproj" --resume
 
-# Dry run (Phases 1–4 only: pre-flight, Roslyn index, baseline coverage, deterministic scaffolding)
-.venv\Scripts\python.exe run_roslyn_pipeline.py "C:\path\to\Solution" --dry-run
+:: Generic .NET 10 repo (accepts offline cached package versions, still --no-restore)
+python.exe run_roslyn_pipeline.py "C:\path\to\AnyNet10Repo" --flex-packages --coverage-target 90 --resume
+
+:: Dry run (Phases 1–4 only: pre-flight, Roslyn index, baseline coverage, deterministic scaffolding)
+python.exe run_roslyn_pipeline.py "C:\path\to\Solution" --dry-run
 ```
+
+> Pass `--sync-refs` only if you explicitly want missing transitive `<ProjectReference>` entries added to the unit test `.csproj` (disabled by default so sibling plugin/country DLLs aren't copied into `bin\`).
+> Pass `--fix-failing-tests` (and optional `--max-fixes N`) to attempt concise, single-method LLM fixes for pre-existing failing tests with anti-cheat checks and atomic rollback on any build/test failure.
 
 Outputs:
 - `coverage-report.md` & `coverage-report.json` (Overall BL+API line/branch coverage, per-class table, blockers, and exemptions)
