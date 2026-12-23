@@ -1049,6 +1049,19 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("Add_Fail", res.locked_passed)
             self.assertNotIn("Add_Fail", res.removed_failed)
 
+            # Verify `<VerifiedWorkingPattern>` carries learned lessons & rescued example into next iterations
+            _s, usr_p = build_method_prompt(
+                scaffold_header="hdr",
+                work_item=wi,
+                symbol_table={},
+                collisions={},
+                learned_lessons=["Avoided `length ('-1')` @ CommonService.cs:706"],
+                verified_passing_example="[Fact]\npublic void Rescued() { Assert.Equal(1, 1); }",
+            )
+            self.assertIn("<VerifiedWorkingPattern>", usr_p)
+            self.assertIn("CommonService.cs:706", usr_p)
+            self.assertIn("public void Rescued()", usr_p)
+
 
 if __name__ == "__main__":
     unittest.main()

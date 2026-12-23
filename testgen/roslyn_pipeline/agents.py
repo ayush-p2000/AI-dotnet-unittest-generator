@@ -395,6 +395,8 @@ def build_method_prompt(
     repair_feedback: Optional[str] = None,
     delta_only_lines: Optional[List[int]] = None,
     locked_passing_methods: Optional[List[str]] = None,
+    learned_lessons: Optional[List[str]] = None,
+    verified_passing_example: str = "",
 ) -> Tuple[str, str]:
     """
     Task 5.1: Builds a minimal branch-annotated prompt (~2,500–4,000 tokens max)
@@ -472,6 +474,20 @@ def build_method_prompt(
             f"```csharp\n{one_shot}\n```\n</ExistingTestExample>"
         )
 
+    if learned_lessons or verified_passing_example:
+        lp_parts: List[str] = []
+        if learned_lessons:
+            lp_parts.append(
+                "Avoid repeating these ALREADY-SOLVED errors (fixed in a previous sub-iteration):\n- "
+                + "\n- ".join(dict.fromkeys(learned_lessons[-4:]))
+            )
+        if verified_passing_example:
+            lp_parts.append(
+                "USE this verified passing test pattern (copy its exact input formats/DTO setup/mocks):\n"
+                f"```csharp\n{verified_passing_example.strip()[:1600]}\n```"
+            )
+        sections.append("<VerifiedWorkingPattern>\n" + "\n\n".join(lp_parts) + "\n</VerifiedWorkingPattern>")
+
     if repair_feedback:
         sections.append(
             f"<RepairFeedback>\n{repair_feedback}\n"
@@ -514,6 +530,8 @@ class TestGeneratorAgent:
         repair_feedback: Optional[str] = None,
         delta_only_lines: Optional[List[int]] = None,
         locked_passing_methods: Optional[List[str]] = None,
+        learned_lessons: Optional[List[str]] = None,
+        verified_passing_example: str = "",
     ) -> List[Dict[str, Any]]:
         """Calls `CustomModelClient.generate` and parses individual methods via Roslyn AST."""
         sys_prompt, user_prompt = build_method_prompt(
@@ -524,6 +542,8 @@ class TestGeneratorAgent:
             repair_feedback=repair_feedback,
             delta_only_lines=delta_only_lines,
             locked_passing_methods=locked_passing_methods,
+            learned_lessons=learned_lessons,
+            verified_passing_example=verified_passing_example,
         )
 
         resp = self.model_client.generate(
@@ -749,10 +769,10 @@ class BuildAndCoverageAgent:
         collisions: Dict[str, List[str]],
         extra_usings: List[str],
         max_sub_iterations: int = MAX_FIX_SUB_ITERATIONS,
-    ) -> Tuple[bool, Optional[str]]:
+    ) -> Tuple[bool, Optional[str], str]:
         """
         Attempts up to `max_sub_iterations` surgical repair calls on ONE failing/broken test method.
-        Returns `(True, final_method_name)` if compiled & passed; `(False, None)` otherwise (cleanly reverted).
+        Returns `(True, final_method_name, fixed_code)` if compiled & passed; `(False, None, "")` otherwise.
         """
         cur_code = broken_code
         cur_err = initial_error
@@ -781,7 +801,7 @@ class BuildAndCoverageAgent:
                 raise
             except Exception as exc:
                 self.logger.warning(f"[SUB-FIX] `{method_name}` LLM error: {exc}")
-                return False, None
+                return False, None, ""
 
             if not candidate:
                 cur_err = "Previous reply had no valid pure-xUnit [Fact]/[Theory] method with real assertions."
@@ -804,7 +824,7 @@ class BuildAndCoverageAgent:
             test_ok, test_out = self._fast_test_single_no_build(test_fqn, ins_name)
             if test_ok:
                 self.logger.info(f"[SUB-FIX] FIXED & LOCKED `{ins_name}` on sub-attempt {sub_iter}/{max_sub_iterations}.")
-                return True, ins_name
+                return True, ins_name, (candidate.get("full_text") or "")
 
             write_text_resilient(test_file, pre_text, encoding=pre_enc)
             cur_code = candidate.get("full_text") or cur_code
@@ -815,7 +835,7 @@ class BuildAndCoverageAgent:
             if snips:
                 cur_throw = snips
 
-        return False, None
+        return False, None, ""
 
     def process_method(
         self,
@@ -844,6 +864,8 @@ class BuildAndCoverageAgent:
         repair_feedback: Optional[str] = None
         delta_lines: Optional[List[int]] = None
         locked_passing: List[str] = []
+        learned_lessons: List[str] = []
+        verified_passing_example: str = ""
 
         for iteration in range(1, max_iterations + 1):
             result.iterations_used = iteration
@@ -860,6 +882,8 @@ class BuildAndCoverageAgent:
                     repair_feedback=repair_feedback,
                     delta_only_lines=delta_lines,
                     locked_passing_methods=locked_passing,
+                    learned_lessons=learned_lessons,
+                    verified_passing_example=verified_passing_example,
                 )
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
@@ -1016,7 +1040,7 @@ class BuildAndCoverageAgent:
                             continue
                         err_msg = fail_msgs.get(fn, "assertion failure")
                         fn_snip, _ = _extract_throwing_source_snippets({fn: err_msg}, test_file)
-                        fixed_ok, fixed_name = self._repair_single_failing_method(
+                        fixed_ok, fixed_name, fixed_code = self._repair_single_failing_method(
                             test_file=test_file,
                             test_fqn=test_fqn,
                             scaffold_header=scaffold_header,
@@ -1035,6 +1059,12 @@ class BuildAndCoverageAgent:
                             if fn in result.removed_failed:
                                 result.removed_failed.remove(fn)
                             result.locked_passed = list(locked_passing)
+                            # Carry forward the rescued working test & lesson so next iterations don't repeat the same bug!
+                            loc_str = f" @ {loc_by_method[fn]}" if fn in loc_by_method else ""
+                            short_err = " | ".join(ln.strip() for ln in err_msg.splitlines() if ln.strip())[:110]
+                            learned_lessons.append(f"Avoided `{short_err}`{loc_str} by matching the rescued test below.")
+                            if fixed_code and not verified_passing_example:
+                                verified_passing_example = fixed_code
                         else:
                             still_failed.append(fn)
                     still_failed.extend(sorted(failed_now)[MAX_SUB_REPAIRS_PER_ITER:])
