@@ -460,12 +460,12 @@ def run_final_threshold_gate(
 
 
 def get_class_coverage(snapshot: CoverageSnapshot, target_full_name: str) -> Optional[ClassCoverage]:
-    """Looks up `ClassCoverage` for a target full class name (handling generic/nested variants)."""
+    """Looks up `ClassCoverage` for a target full class name (exact/normalized; no ambiguous short-name fallback)."""
     if target_full_name in snapshot.classes:
         return snapshot.classes[target_full_name]
-    short = target_full_name.rsplit(".", 1)[-1]
+    norm = re.sub(r"<[^>]+>", "", target_full_name).strip().lower()
     for k, cc in snapshot.classes.items():
-        if k.lower() == target_full_name.lower() or k.endswith(f".{short}"):
+        if k.lower() == target_full_name.lower() or k.lower() == norm:
             return cc
     return None
 

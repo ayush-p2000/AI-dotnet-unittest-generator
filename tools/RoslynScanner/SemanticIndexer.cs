@@ -911,13 +911,21 @@ namespace RoslynScanner
             var testMeta = RoslynProjectMetadata.Load(testCsprojPath);
             output.TestAssembly = testMeta.AssemblyName;
             output.TargetFramework = testMeta.TargetFramework;
+            var directRefSet = new HashSet<string>(
+                (testMeta.ProjectReferences.Count > 0 ? testMeta.ProjectReferences : GetProjectReferences(testCsprojPath))
+                    .Select(p => Path.GetFullPath(p)),
+                StringComparer.OrdinalIgnoreCase
+            );
 
             foreach (var csproj in projPaths)
             {
                 var projMeta = RoslynProjectMetadata.Load(csproj);
                 string asmName = projMeta.AssemblyName;
                 string projName = projMeta.ProjectName;
-                var (isTarget, role) = ClassifyProjectRole(asmName, csproj);
+                var (roleIsTarget, role) = ClassifyProjectRole(asmName, csproj);
+                // Only scaffold/target projects DIRECTLY referenced by the unit test .csproj;
+                // transitive/plugin projects stay indexed in SymbolTable without breaking compilation (CS0234).
+                bool isTarget = roleIsTarget && directRefSet.Contains(Path.GetFullPath(csproj));
                 var projRefs = projMeta.ProjectReferences.Count > 0 ? projMeta.ProjectReferences : GetProjectReferences(csproj);
 
                 var projParseOpts = CSharpParseOptions.Default
@@ -1308,6 +1316,10 @@ namespace RoslynScanner
             {
                 return "Abstract base class";
             }
+            if (sym.IsGenericType || (clsDecl.TypeParameterList != null && clsDecl.TypeParameterList.Parameters.Count > 0))
+            {
+                return "Open generic type requires closed type arguments";
+            }
             if (sym.DeclaredAccessibility == Accessibility.Private)
             {
                 return "Private nested class";
@@ -1676,24 +1688,31 @@ namespace RoslynScanner
                             {
                                 calledHelpers.Add(im.Name);
                             }
-                            else if (im.ContainingType != null
-                                && !im.ContainingType.ToDisplayString().StartsWith("System.", StringComparison.Ordinal))
+                            else
                             {
-                                if (im.IsStatic && !im.IsExtensionMethod)
+                                string ctNs = im.ContainingType?.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+                                bool isSystemType = ctNs.Equals("System", StringComparison.Ordinal)
+                                    || ctNs.StartsWith("System.", StringComparison.Ordinal);
+                                if (im.ContainingType != null && !isSystemType)
                                 {
-                                    string ctFull = im.ContainingType.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
-                                    if (!BenignStaticTypes.Contains(ctFull)
-                                        && !SymbolEqualityComparer.Default.Equals(im.ContainingType, containingType))
+                                    if (im.IsStatic && !im.IsExtensionMethod)
                                     {
-                                        staticBlockers.Add($"Line {line}: static call `{ctFull}.{im.Name}(...)`");
+                                        string ctFull = im.ContainingType.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+                                        bool isBenign = BenignStaticTypes.Contains(ctFull)
+                                            || ctFull.Equals("Newtonsoft.Json.JsonConvert", StringComparison.Ordinal);
+                                        if (!isBenign
+                                            && !SymbolEqualityComparer.Default.Equals(im.ContainingType, containingType))
+                                        {
+                                            staticBlockers.Add($"Line {line}: static call `{ctFull}.{im.Name}(...)`");
+                                        }
                                     }
-                                }
-                                else if (!SymbolEqualityComparer.Default.Equals(im.ContainingType, containingType))
-                                {
-                                    depMethods.Add($"{im.ContainingType.ToDisplayString(GlobalFormat)}.{im.ToDisplayString(SimpleFormat)}");
-                                    AddRefType(im.ContainingType);
-                                    AddRefType(im.ReturnType);
-                                    foreach (var p in im.Parameters) AddRefType(p.Type);
+                                    else if (!SymbolEqualityComparer.Default.Equals(im.ContainingType, containingType))
+                                    {
+                                        depMethods.Add($"{im.ContainingType.ToDisplayString(GlobalFormat)}.{im.ToDisplayString(SimpleFormat)}");
+                                        AddRefType(im.ContainingType);
+                                        AddRefType(im.ReturnType);
+                                        foreach (var p in im.Parameters) AddRefType(p.Type);
+                                    }
                                 }
                             }
                         }

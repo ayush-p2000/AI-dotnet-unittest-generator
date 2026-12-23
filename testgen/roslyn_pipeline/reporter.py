@@ -157,7 +157,13 @@ def generate_coverage_reports(
         })
 
         if fin_r <= 0.90 and uncov:
-            reasons = cp.get("blockers") or classify_class_blockers(target, uncov)
+            if cp.get("blockers"):
+                reasons = list(cp["blockers"])
+            elif final_snapshot is None and not cp:
+                static_only = [r for r in classify_class_blockers(target, uncov) if r.startswith("Static dependency call")]
+                reasons = static_only if static_only else ["Pending (dry run — not yet executed)"]
+            else:
+                reasons = classify_class_blockers(target, uncov)
             blockers.append({
                 "assembly": asm,
                 "class_name": full_name,
