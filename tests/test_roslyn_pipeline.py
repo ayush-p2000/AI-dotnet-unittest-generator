@@ -852,6 +852,17 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertNotIn("\r\r", test_file.read_bytes().decode("latin1"))
             self.assertLessEqual(len(final_text.splitlines()), len(original_cs.splitlines()))
 
+            # Indentation preservation check: 8-space LLM output must snap back to original 4-space indent
+            from testgen.roslyn_pipeline.test_fixer import _replace_method_lines
+            snapped = _replace_method_lines(
+                original_cs,
+                7,
+                10,
+                "        [Fact]\n        public void Add_ReturnsSum()\n        {\n            Assert.Equal(4, _seed + 2);\n        }",
+            )
+            self.assertIn("\n    [Fact]\n    public void Add_ReturnsSum()\n", snapped)
+            self.assertNotIn("\n        [Fact]", snapped)
+
     def test_agent_auto_fix_slips_and_diagnostic_repair_hints(self):
         from testgen.roslyn_pipeline.agents import (
             _auto_fix_common_syntax_slips,
