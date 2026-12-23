@@ -885,6 +885,31 @@ class TestRoslynPipeline(unittest.TestCase):
         self.assertIn("COLLISION `Order`", hints)
         self.assertEqual(_summarize_cs_errors(errs), "CS0246('OrderRequest'), CS0104('Order')")
 
+        # Verify CS0029 nested DTO lookup via `new TypeName` in broken snippet (no type name in error string!)
+        cs0029_table = {
+            "global::Demo.Header.APIRequesterContext": {
+                "name": "APIRequesterContext",
+                "namespace": "Demo.Header",
+                "kind": "class",
+                "properties": ["string RequestAt { get; set; }"],
+                "fields": [],
+            },
+            "global::Demo.Constants.CommonConstants": {
+                "name": "CommonConstants",
+                "namespace": "Demo.Constants",
+                "kind": "static class",
+                "fields": ['const string AssetClassUt = "UT"'],
+            },
+        }
+        cs0029_hints = _build_diagnostic_symbol_hints(
+            ["CommonService_AutoGenTests.cs(60,30): error CS0029: Cannot implicitly convert type 'System.DateTime' to 'string'"],
+            cs0029_table,
+            {},
+            broken_snippets=["var x = new APIRequesterContext { RequestAt = new DateTime(2025, 1, 1) }; var a = CommonConstants.AssetClassUt;"],
+        )
+        self.assertIn("string RequestAt { get; set; }", cs0029_hints)
+        self.assertIn('const string AssetClassUt = "UT"', cs0029_hints)
+
 
 if __name__ == "__main__":
     unittest.main()

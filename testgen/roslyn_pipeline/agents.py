@@ -34,7 +34,8 @@ from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn, remove_te
 from testgen.roslyn_pipeline.scaffolder import inject_methods_at_anchor
 
 MAX_HELPER_LINES = 80
-MAX_PROMPT_CHARS = 13500  # ~3,500-4,000 tokens target budget
+MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (well under 24K env budget & 262K Qwen hard limit)
+MAX_DEP_TYPES = 48
 MAX_METHOD_ITERATIONS = 3
 COVERAGE_TARGET_RATE = 0.90
 
@@ -111,20 +112,74 @@ def _resolve_missing_usings_from_code(
     return extra_usings
 
 
+def _format_symbol_block(gn: str, info: Dict[str, Any], collisions: Dict[str, List[str]]) -> str:
+    collision_note = " [COLLISION: use global::]" if info.get("name") in collisions else ""
+    lines = [f"// {info.get('kind', 'type')} {gn}{collision_note}"]
+    if info.get("enum_members"):
+        lines.append("  values: " + ", ".join(info["enum_members"][:35]))
+    if info.get("fields"):
+        lines.append("  fields/consts: " + "; ".join(info["fields"][:30]))
+    if info.get("constructors"):
+        lines.append("  ctors: " + " | ".join(info["constructors"][:5]))
+    if info.get("properties"):
+        lines.append("  props: " + "; ".join(info["properties"][:40]))
+    if info.get("methods"):
+        lines.append("  methods: " + "; ".join(info["methods"][:18]))
+    return "\n".join(lines)
+
+
+def _expand_nested_types_bfs(
+    seed_types: Set[str],
+    symbol_table: Dict[str, Dict[str, Any]],
+    max_depth: int = 3,
+    max_types: int = MAX_DEP_TYPES,
+) -> List[str]:
+    """Expands nested DTO/Request/Header/Enum/Constant types recursively via Roslyn `referenced_types`."""
+    visited: Set[str] = set()
+    ordered: List[str] = []
+    queue: List[Tuple[str, int]] = [(gn, 0) for gn in sorted(seed_types)]
+    while queue and len(ordered) < max_types:
+        gn, depth = queue.pop(0)
+        if gn in visited:
+            continue
+        visited.add(gn)
+        info = symbol_table.get(gn)
+        if not info:
+            continue
+        ordered.append(gn)
+        if depth >= max_depth:
+            continue
+        for child_gn in info.get("referenced_types") or []:
+            if child_gn not in visited and child_gn in symbol_table:
+                queue.append((child_gn, depth + 1))
+    return ordered
+
+
 def _build_diagnostic_symbol_hints(
     cs_errors: List[str],
     symbol_table: Dict[str, Dict[str, Any]],
     collisions: Dict[str, List[str]],
+    broken_snippets: Optional[List[str]] = None,
 ) -> str:
-    """Extracts exact Roslyn signatures for types/members mentioned in CS0246/CS0104/CS0117/CS1061/CS1503."""
+    """
+    Extracts exact Roslyn signatures for types/members mentioned in CS errors AND
+    `new TypeName` / `TypeName.Member` tokens inside the broken method code (critical for CS0029!).
+    """
     wanted_names: Set[str] = set()
     for err in cs_errors:
         for m in re.finditer(r"'([A-Za-z_][A-Za-z0-9_.]*)'", err):
             token = m.group(1).rsplit(".", 1)[-1]
             if len(token) >= 2:
                 wanted_names.add(token)
-        # Disambiguate CS0104 explicitly: "'X' is an ambiguous reference between 'A' and 'B'"
+
+    for snip in broken_snippets or []:
+        for m in re.finditer(r"\bnew\s+(?:global::[\w.]+\.)?([A-Z][A-Za-z0-9_]*)\b", snip):
+            wanted_names.add(m.group(1))
+        for m in re.finditer(r"\b([A-Z][A-Za-z0-9_]{2,})\.[A-Z][A-Za-z0-9_]*\b", snip):
+            wanted_names.add(m.group(1))
+
     hints: List[str] = []
+    seen_gn: Set[str] = set()
     for name in sorted(wanted_names):
         if name in collisions:
             hints.append(
@@ -133,19 +188,11 @@ def _build_diagnostic_symbol_hints(
             )
             continue
         for gn, info in symbol_table.items():
-            if info.get("name") == name:
-                parts = [f"{info.get('kind', 'type')} {gn}"]
-                if info.get("enum_members"):
-                    parts.append("  values: " + ", ".join(info["enum_members"][:15]))
-                if info.get("constructors"):
-                    parts.append("  ctors: " + " | ".join(info["constructors"][:3]))
-                if info.get("properties"):
-                    parts.append("  props: " + "; ".join(info["properties"][:20]))
-                if info.get("methods"):
-                    parts.append("  methods: " + "; ".join(info["methods"][:12]))
-                hints.append("\n".join(parts))
+            if info.get("name") == name and gn not in seen_gn:
+                seen_gn.add(gn)
+                hints.append(_format_symbol_block(gn, info, collisions))
                 break
-        if len(hints) >= 8:
+        if len(hints) >= 16:
             break
     return "\n".join(hints)
 
@@ -210,29 +257,18 @@ def _format_dependency_signatures(
             parts.append(f"  - {sig}")
 
     if ref_types:
-        parts.append("\nTouched Types (stripped signatures):")
-        # Prioritize collision types and method-referenced types before alphabetical tail
+        parts.append("\nTouched & Nested Types (exact Roslyn metadata — DO NOT guess property types!):")
+        expanded = _expand_nested_types_bfs(ref_types, symbol_table, max_depth=3, max_types=MAX_DEP_TYPES)
+        # Prioritize collision types first while preserving BFS relevance
         prioritized = sorted(
-            ref_types,
-            key=lambda gn: (0 if (symbol_table.get(gn) or {}).get("name") in collisions else 1, gn),
+            expanded,
+            key=lambda gn: (0 if (symbol_table.get(gn) or {}).get("name") in collisions else 1),
         )
-        for gn in prioritized[:24]:
+        for gn in prioritized:
             info = symbol_table.get(gn)
             if not info:
                 continue
-            collision_note = " [COLLISION: use global::]" if info.get("name") in collisions else ""
-            header = f"// {info.get('kind', 'type')} {gn}{collision_note}"
-            lines = [header]
-            if info.get("enum_members"):
-                parts_m = ", ".join(info["enum_members"][:20])
-                lines.append("  values: " + parts_m)
-            if info.get("constructors"):
-                lines.append("  ctors: " + " | ".join(info["constructors"][:3]))
-            if info.get("properties"):
-                lines.append("  props: " + "; ".join(info["properties"][:25]))
-            if info.get("methods"):
-                lines.append("  methods: " + "; ".join(info["methods"][:12]))
-            parts.append("\n".join(lines))
+            parts.append(_format_symbol_block(gn, info, collisions))
 
     return "\n".join(parts) if parts else "None required."
 
@@ -624,12 +660,14 @@ class BuildAndCoverageAgent:
                         f"[REPAIR] Repairing {len(offending)} broken method(s) ({err_brief})."
                     )
 
-                # Feed back exact CS errors + exact Roslyn symbol hints + broken method source
-                # so the model FIXES the offending methods instead of guessing blindly from scratch!
-                symbol_hints = _build_diagnostic_symbol_hints(cs_errors, symbol_table, collisions)
+                # Feed back exact CS errors + exact Roslyn symbol hints (incl. nested DTOs from broken code!)
+                # + broken method source so the model FIXES the offending methods instead of guessing from scratch!
                 broken_snippets = [
                     injected_src_by_name[n] for n in sorted(offending)[:3] if injected_src_by_name.get(n)
                 ]
+                symbol_hints = _build_diagnostic_symbol_hints(
+                    cs_errors, symbol_table, collisions, broken_snippets=broken_snippets
+                )
                 fb_parts = [
                     f"Compile errors in {', '.join(sorted(offending))}:\n" + "\n".join(cs_errors[:12])
                 ]

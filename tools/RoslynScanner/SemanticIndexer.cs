@@ -139,6 +139,12 @@ namespace RoslynScanner
         [JsonPropertyName("properties")]
         public List<string> Properties { get; set; } = new();
 
+        [JsonPropertyName("fields")]
+        public List<string> Fields { get; set; } = new();
+
+        [JsonPropertyName("referenced_types")]
+        public List<string> ReferencedTypes { get; set; } = new();
+
         [JsonPropertyName("methods")]
         public List<string> Methods { get; set; } = new();
 
@@ -1571,6 +1577,26 @@ namespace RoslynScanner
             return ("concrete", null, false, $"default({t.ToDisplayString(GlobalFormat)})!");
         }
 
+        private static void CollectNestedTypeGlobals(ITypeSymbol? t, HashSet<string> outGlobals)
+        {
+            if (t == null) return;
+            if (t is IArrayTypeSymbol arr) { CollectNestedTypeGlobals(arr.ElementType, outGlobals); return; }
+            if (t is INamedTypeSymbol nt)
+            {
+                if (nt.IsGenericType)
+                {
+                    foreach (var arg in nt.TypeArguments) CollectNestedTypeGlobals(arg, outGlobals);
+                }
+                if (nt.SpecialType != SpecialType.None) return;
+                string ns = nt.ContainingNamespace?.ToDisplayString() ?? string.Empty;
+                if (ns.Equals("System", StringComparison.Ordinal) || ns.StartsWith("System.", StringComparison.Ordinal))
+                {
+                    if (!nt.Name.EndsWith("Exception", StringComparison.Ordinal)) return;
+                }
+                outGlobals.Add(nt.ToDisplayString(GlobalFormat));
+            }
+        }
+
         private static IndexedSymbolSignature BuildSymbolSignature(INamedTypeSymbol sym)
         {
             string kind = sym.TypeKind switch
@@ -1579,7 +1605,7 @@ namespace RoslynScanner
                 TypeKind.Enum => "enum",
                 TypeKind.Struct => sym.IsRecord ? "record struct" : "struct",
                 TypeKind.Delegate => "delegate",
-                _ => sym.IsRecord ? "record" : "class"
+                _ => sym.IsRecord ? "record" : (sym.IsStatic ? "static class" : "class")
             };
 
             var sig = new IndexedSymbolSignature
@@ -1603,22 +1629,52 @@ namespace RoslynScanner
                     .OfType<IFieldSymbol>()
                     .Where(f => f.HasConstantValue)
                     .Select(f => $"{f.Name} = {f.ConstantValue}")
-                    .Take(40)
+                    .Take(50)
                     .ToList();
                 return sig;
             }
 
+            var refGlobals = new HashSet<string>(StringComparer.Ordinal);
+
             foreach (var c in sym.InstanceConstructors.Where(c => c.DeclaredAccessibility == Accessibility.Public).Take(6))
             {
                 sig.Constructors.Add(c.ToDisplayString(SimpleFormat));
+                foreach (var param in c.Parameters) CollectNestedTypeGlobals(param.Type, refGlobals);
             }
-            foreach (var p in sym.GetMembers().OfType<IPropertySymbol>().Where(p => p.DeclaredAccessibility == Accessibility.Public).Take(30))
+
+            // Include inherited base-class public properties (skipping System.Object) so DTOs like
+            // `RISCheckRedeemReq : BaseRequest` never lose base properties such as `RequestHeader`.
+            var seenProps = new HashSet<string>(StringComparer.Ordinal);
+            var seenFields = new HashSet<string>(StringComparer.Ordinal);
+            for (INamedTypeSymbol? cur = sym; cur != null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)
             {
-                string getSet = p.SetMethod != null
-                    ? (p.SetMethod.IsInitOnly ? "{ get; init; }" : "{ get; set; }")
-                    : "{ get; }";
-                sig.Properties.Add($"{p.Type.ToDisplayString(SimpleFormat)} {p.Name} {getSet}");
+                foreach (var p in cur.GetMembers().OfType<IPropertySymbol>()
+                    .Where(p => p.DeclaredAccessibility == Accessibility.Public))
+                {
+                    if (!seenProps.Add(p.Name)) continue;
+                    string getSet = p.SetMethod != null
+                        ? (p.SetMethod.IsInitOnly ? "{ get; init; }" : "{ get; set; }")
+                        : "{ get; }";
+                    sig.Properties.Add($"{p.Type.ToDisplayString(SimpleFormat)} {p.Name} {getSet}");
+                    CollectNestedTypeGlobals(p.Type, refGlobals);
+                    if (sig.Properties.Count >= 40) break;
+                }
+
+                // Capture public `const` / `static readonly` / instance fields (e.g. `CommonConstants.AssetClassUt`)
+                foreach (var f in cur.GetMembers().OfType<IFieldSymbol>()
+                    .Where(f => f.DeclaredAccessibility == Accessibility.Public && !f.IsImplicitlyDeclared))
+                {
+                    if (!seenFields.Add(f.Name)) continue;
+                    string prefix = f.IsConst ? "const " : (f.IsStatic ? (f.IsReadOnly ? "static readonly " : "static ") : "");
+                    string valSuffix = f.HasConstantValue && f.ConstantValue != null
+                        ? (f.ConstantValue is string sv ? $" = \"{sv}\"" : $" = {f.ConstantValue}")
+                        : "";
+                    sig.Fields.Add($"{prefix}{f.Type.ToDisplayString(SimpleFormat)} {f.Name}{valSuffix}");
+                    CollectNestedTypeGlobals(f.Type, refGlobals);
+                    if (sig.Fields.Count >= 40) break;
+                }
             }
+
             foreach (var m in sym.GetMembers().OfType<IMethodSymbol>()
                 .Where(m => m.MethodKind == MethodKind.Ordinary && m.DeclaredAccessibility == Accessibility.Public)
                 .Take(30))
@@ -1626,6 +1682,8 @@ namespace RoslynScanner
                 sig.Methods.Add(m.ToDisplayString(SimpleFormat));
             }
 
+            refGlobals.Remove(sig.GlobalName);
+            sig.ReferencedTypes = refGlobals.OrderBy(x => x, StringComparer.Ordinal).Take(40).ToList();
             return sig;
         }
 
@@ -1642,25 +1700,39 @@ namespace RoslynScanner
             var staticBlockers = new HashSet<string>(StringComparer.Ordinal);
             var branches = new List<BranchChecklistItem>();
 
-            void AddRefType(ITypeSymbol? ts)
+            void AddRefType(ITypeSymbol? ts, int depth = 0)
             {
-                if (ts == null) return;
-                if (ts is IArrayTypeSymbol arr) { AddRefType(arr.ElementType); return; }
+                if (ts == null || depth > 3) return;
+                if (ts is IArrayTypeSymbol arr) { AddRefType(arr.ElementType, depth); return; }
                 if (ts is INamedTypeSymbol nt)
                 {
                     if (nt.SpecialType != SpecialType.None && !nt.IsGenericType) return;
                     if (nt.IsGenericType)
                     {
-                        foreach (var arg in nt.TypeArguments) AddRefType(arg);
+                        foreach (var arg in nt.TypeArguments) AddRefType(arg, depth);
                     }
                     string gn = nt.ToDisplayString(GlobalFormat);
                     string ns = nt.ContainingNamespace?.ToDisplayString() ?? string.Empty;
-                    if (!ns.StartsWith("System", StringComparison.Ordinal) || nt.Name.EndsWith("Exception"))
+                    bool isSys = ns.Equals("System", StringComparison.Ordinal) || ns.StartsWith("System.", StringComparison.Ordinal);
+                    if (!isSys || nt.Name.EndsWith("Exception", StringComparison.Ordinal))
                     {
-                        refTypes.Add(gn);
-                        if (!symbolTable.ContainsKey(gn) && nt.Locations.Any(l => l.IsInSource))
+                        if (!refTypes.Add(gn)) return;
+                        // Index BOTH source types AND metadata-only types (NuGet / precompiled enterprise DTO DLLs!)
+                        if (!symbolTable.ContainsKey(gn))
                         {
                             symbolTable[gn] = BuildSymbolSignature(nt);
+                        }
+                        if (depth < 3 && nt.TypeKind is TypeKind.Class or TypeKind.Struct)
+                        {
+                            for (INamedTypeSymbol? cur = nt; cur != null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)
+                            {
+                                foreach (var prop in cur.GetMembers().OfType<IPropertySymbol>()
+                                    .Where(p => p.DeclaredAccessibility == Accessibility.Public).Take(30))
+                                {
+                                    AddRefType(prop.Type, depth + 1);
+                                }
+                                if (cur.IsStatic) break;
+                            }
                         }
                     }
                 }
