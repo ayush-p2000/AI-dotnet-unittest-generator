@@ -1048,6 +1048,9 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("Add_Pass", res.locked_passed)
             self.assertIn("Add_Fail", res.locked_passed)
             self.assertNotIn("Add_Fail", res.removed_failed)
+            self.assertTrue(agent2.repo_lessons, "Expected repo-wide lesson recorded from sub-fix")
+            self.assertIn("Demo.BL.Calc", agent2.class_lessons)
+            self.assertIn("Add_Fail", agent2.class_verified_examples["Demo.BL.Calc"])
 
             # Verify `<VerifiedWorkingPattern>` carries learned lessons & rescued example into next iterations
             _s, usr_p = build_method_prompt(

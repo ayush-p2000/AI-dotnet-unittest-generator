@@ -741,6 +741,10 @@ class BuildAndCoverageAgent:
         self.test_csproj = Path(test_csproj).resolve()
         self.generator = generator
         self.logger = get_logger()
+        # Cross-method & cross-class memory so solved bugs (like delimiter/mock/null traps) never repeat
+        self.repo_lessons: List[str] = []
+        self.class_lessons: Dict[str, List[str]] = {}
+        self.class_verified_examples: Dict[str, str] = {}
 
     def _fast_build_no_restore(self, timeout_sec: float = 120.0) -> Tuple[bool, str]:
         cmd = [get_dotnet_cmd(), "build", str(self.test_csproj), "--no-restore"]
@@ -861,11 +865,15 @@ class BuildAndCoverageAgent:
             uncovered_lines=list(work_item.uncovered_lines),
         )
 
+        cls_key = target_cls.get("full_name") or target_cls.get("name") or ""
         repair_feedback: Optional[str] = None
         delta_lines: Optional[List[int]] = None
         locked_passing: List[str] = []
-        learned_lessons: List[str] = []
-        verified_passing_example: str = ""
+        # Seed with repo-wide & class-wide lessons learned from earlier methods/files!
+        learned_lessons: List[str] = list(
+            dict.fromkeys(self.repo_lessons[-3:] + self.class_lessons.get(cls_key, [])[-4:])
+        )
+        verified_passing_example: str = self.class_verified_examples.get(cls_key, "")
 
         for iteration in range(1, max_iterations + 1):
             result.iterations_used = iteration
@@ -1059,12 +1067,23 @@ class BuildAndCoverageAgent:
                             if fn in result.removed_failed:
                                 result.removed_failed.remove(fn)
                             result.locked_passed = list(locked_passing)
-                            # Carry forward the rescued working test & lesson so next iterations don't repeat the same bug!
+                            # Carry forward the rescued working test & lesson across iterations, methods, AND other classes!
                             loc_str = f" @ {loc_by_method[fn]}" if fn in loc_by_method else ""
                             short_err = " | ".join(ln.strip() for ln in err_msg.splitlines() if ln.strip())[:110]
-                            learned_lessons.append(f"Avoided `{short_err}`{loc_str} by matching the rescued test below.")
+                            lesson = f"Avoided `{short_err}`{loc_str} by matching the rescued test pattern."
+                            if lesson not in learned_lessons:
+                                learned_lessons.append(lesson)
+                            cls_list = self.class_lessons.setdefault(cls_key, [])
+                            if lesson not in cls_list:
+                                cls_list.append(lesson)
+                                del cls_list[:-8]
+                            if lesson not in self.repo_lessons:
+                                self.repo_lessons.append(lesson)
+                                del self.repo_lessons[:-8]
                             if fixed_code and not verified_passing_example:
                                 verified_passing_example = fixed_code
+                            if fixed_code and cls_key and cls_key not in self.class_verified_examples:
+                                self.class_verified_examples[cls_key] = fixed_code
                         else:
                             still_failed.append(fn)
                     still_failed.extend(sorted(failed_now)[MAX_SUB_REPAIRS_PER_ITER:])
@@ -1090,11 +1109,22 @@ class BuildAndCoverageAgent:
                     post_cc = get_class_coverage(post_snap, target_cls["full_name"])
                     post_rate, post_uncov, post_partials = compute_method_line_coverage(method_info, post_cc)
                     if post_cc is not None and post_cc.lines_valid > 0:
+                        prev_uncov_set = set(result.uncovered_lines)
                         m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
                         work_item.uncovered_lines = m_uncov
                         work_item.partial_branch_lines = m_partials
                         result.final_line_rate = m_rate
                         result.uncovered_lines = m_uncov
+                        if prev_uncov_set and set(m_uncov) == prev_uncov_set:
+                            self.logger.info(
+                                f"[NO-GAIN] Rescued test(s) passed with 0 new lines covered; steering next iteration to {len(m_uncov)} unhit line(s)."
+                            )
+                            stall_note = (
+                                f"Previous rescued test(s) passed with ZERO new lines covered — do NOT repeat the same "
+                                f"early-return/error branch! Choose inputs that execute lines: {', '.join(map(str, m_uncov[:15]))}."
+                            )
+                            if stall_note not in learned_lessons:
+                                learned_lessons.append(stall_note)
                     if m_rate > COVERAGE_TARGET_RATE or not m_uncov:
                         result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
                         self.logger.info(
