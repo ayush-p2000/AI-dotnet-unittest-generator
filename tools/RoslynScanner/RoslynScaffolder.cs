@@ -136,22 +136,28 @@ namespace RoslynScanner
             return type.EndsWith("?", StringComparison.Ordinal) ? type : type + "?";
         }
 
+        private static string NonNullType(string type)
+        {
+            return (type ?? string.Empty).TrimEnd('?');
+        }
+
         private static WiringSpec BuildWiring(IndexedCtorParam p)
         {
             string rawName = RawIdent(p.Name);
             string pName = SafeIdent(p.Name);
             string fieldBase = "_" + CamelCase(p.Name);
             string pType = p.TypeGlobal;
-            string inner = string.IsNullOrWhiteSpace(p.InnerTypeGlobal) ? "object" : p.InnerTypeGlobal;
+            string nonNullType = NonNullType(pType);
+            string inner = NonNullType(string.IsNullOrWhiteSpace(p.InnerTypeGlobal) ? "object" : p.InnerTypeGlobal);
 
             return p.DiKind switch
             {
                 "db_context" => new WiringSpec(
-                    FieldDecls: new List<string> { $"private readonly {pType} {fieldBase};" },
+                    FieldDecls: new List<string> { $"private readonly {nonNullType} {fieldBase};" },
                     CtorInits: new List<string>
                     {
-                        $"var {rawName}Options = new DbContextOptionsBuilder<{pType}>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;",
-                        $"{fieldBase} = new {pType}({rawName}Options);"
+                        $"var {rawName}Options = new DbContextOptionsBuilder<{nonNullType}>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;",
+                        $"{fieldBase} = new {nonNullType}({rawName}Options);"
                     },
                     OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}",
@@ -168,7 +174,7 @@ namespace RoslynScanner
                     FieldDecls: new List<string>
                     {
                         $"private readonly {inner} {fieldBase}Value = new();",
-                        $"private readonly Mock<{pType}> {fieldBase}Mock = new();"
+                        $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();"
                     },
                     CtorInits: new List<string>
                     {
@@ -186,7 +192,7 @@ namespace RoslynScanner
                     DisposeStmt: null
                 ),
                 "logger" => new WiringSpec(
-                    FieldDecls: new List<string> { $"private readonly Mock<{pType}> {fieldBase}Mock = new();" },
+                    FieldDecls: new List<string> { $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();" },
                     CtorInits: new List<string>(),
                     OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}Mock.Object",
@@ -197,7 +203,7 @@ namespace RoslynScanner
                     {
                         "private readonly Mock<global::System.Net.Http.HttpMessageHandler> _httpMessageHandlerMock = new();",
                         "private readonly global::System.Net.Http.HttpClient _httpClient;",
-                        $"private readonly Mock<{pType}> {fieldBase}Mock = new();"
+                        $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();"
                     },
                     CtorInits: new List<string>
                     {
@@ -223,7 +229,7 @@ namespace RoslynScanner
                     DisposeStmt: "_httpClient.Dispose();"
                 ),
                 "interface" or "virtual_abstract" => new WiringSpec(
-                    FieldDecls: new List<string> { $"private readonly Mock<{pType}> {fieldBase}Mock = new();" },
+                    FieldDecls: new List<string> { $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();" },
                     CtorInits: new List<string>(),
                     OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}Mock.Object",
@@ -592,7 +598,10 @@ namespace RoslynScanner
                 .Select(d => $"{d.Id}: {d.GetMessage()}")
                 .ToList();
 
-            File.WriteAllText(filePath, finalText);
+            if (syntaxErrors.Count == 0)
+            {
+                File.WriteAllText(filePath, finalText);
+            }
 
             return new InjectMethodsResult
             {

@@ -1602,7 +1602,8 @@ namespace RoslynScanner
                 {
                     if (!nt.Name.EndsWith("Exception", StringComparison.Ordinal)) return;
                 }
-                outGlobals.Add(nt.ToDisplayString(GlobalFormat));
+                string rawGn = nt.ToDisplayString(GlobalFormat).TrimEnd('?');
+                outGlobals.Add(rawGn);
             }
         }
 
@@ -1720,7 +1721,7 @@ namespace RoslynScanner
                     {
                         foreach (var arg in nt.TypeArguments) AddRefType(arg, depth);
                     }
-                    string gn = nt.ToDisplayString(GlobalFormat);
+                    string gn = nt.ToDisplayString(GlobalFormat).TrimEnd('?');
                     string ns = SafeNamespace(nt.ContainingNamespace);
                     bool isSys = ns.Equals("System", StringComparison.Ordinal) || ns.StartsWith("System.", StringComparison.Ordinal);
                     if (!isSys || nt.Name.EndsWith("Exception", StringComparison.Ordinal))

@@ -140,7 +140,8 @@ def _expand_nested_types_bfs(
     ordered: List[str] = []
     queue: List[Tuple[str, int]] = [(gn, 0) for gn in sorted(seed_types)]
     while queue and len(ordered) < max_types:
-        gn, depth = queue.pop(0)
+        raw_gn, depth = queue.pop(0)
+        gn = (raw_gn or "").rstrip("?")
         if gn in visited:
             continue
         visited.add(gn)
@@ -151,8 +152,9 @@ def _expand_nested_types_bfs(
         if depth >= max_depth:
             continue
         for child_gn in info.get("referenced_types") or []:
-            if child_gn not in visited and child_gn in symbol_table:
-                queue.append((child_gn, depth + 1))
+            clean_child = (child_gn or "").rstrip("?")
+            if clean_child not in visited and clean_child in symbol_table:
+                queue.append((clean_child, depth + 1))
     return ordered
 
 
