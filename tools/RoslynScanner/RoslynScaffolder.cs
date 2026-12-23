@@ -184,6 +184,20 @@ namespace RoslynScanner
                     SutArg: $"{pName} ?? {fieldBase}Mock.Object",
                     DisposeStmt: null
                 ),
+                "options_monitor" => new WiringSpec(
+                    FieldDecls: new List<string>
+                    {
+                        $"private readonly {inner} {fieldBase}Value = new();",
+                        $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();"
+                    },
+                    CtorInits: new List<string>
+                    {
+                        $"{fieldBase}Mock.Setup(x => x.CurrentValue).Returns(() => {fieldBase}Value);"
+                    },
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
+                    SutArg: $"{pName} ?? {fieldBase}Mock.Object",
+                    DisposeStmt: null
+                ),
                 "options" => new WiringSpec(
                     FieldDecls: new List<string> { $"private readonly {inner} {fieldBase}Value = new();" },
                     CtorInits: new List<string>(),

@@ -1486,7 +1486,13 @@ namespace RoslynScanner
                 if (gName is "IOptions" or "IOptionsSnapshot" or "IOptionsMonitor")
                 {
                     string inner = ntOpts.TypeArguments[0].ToDisplayString(GlobalFormat);
-                    return (gName == "IOptionsSnapshot" ? "options_snapshot" : "options", inner, false, null);
+                    string optKind = gName switch
+                    {
+                        "IOptionsSnapshot" => "options_snapshot",
+                        "IOptionsMonitor" => "options_monitor",
+                        _ => "options",
+                    };
+                    return (optKind, inner, gName != "IOptions", null);
                 }
                 if (gName == "ILogger")
                 {
@@ -1534,7 +1540,7 @@ namespace RoslynScanner
                     return ("primitive", null, false, $"new global::System.Collections.Generic.Dictionary<{k}, {v}>()");
                 }
             }
-            if (t is INamedTypeSymbol ntDb && (ntDb.Name.EndsWith("DbContext") || InheritsFrom(ntDb, "DbContext")))
+            if (t is INamedTypeSymbol ntDb && ntDb.TypeKind == TypeKind.Class && !ntDb.IsAbstract && (ntDb.Name.EndsWith("DbContext") || InheritsFrom(ntDb, "DbContext")))
             {
                 return ("db_context", null, false, null);
             }
@@ -1542,9 +1548,15 @@ namespace RoslynScanner
             {
                 return ("interface", null, true, null);
             }
-            if (t.TypeKind == TypeKind.Class && (t.IsAbstract || (!t.IsSealed && t.GetMembers().Any(m => m.IsVirtual))))
+            if (t is INamedTypeSymbol ntCls && ntCls.TypeKind == TypeKind.Class && (ntCls.IsAbstract || (!ntCls.IsSealed && ntCls.GetMembers().Any(m => m.IsVirtual))))
             {
-                return ("virtual_abstract", null, true, null);
+                bool hasMockableParamlessCtor = ntCls.InstanceConstructors.Any(c =>
+                    c.Parameters.Length == 0
+                    && c.DeclaredAccessibility is Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal);
+                if (hasMockableParamlessCtor)
+                {
+                    return ("virtual_abstract", null, true, null);
+                }
             }
             if (t.SpecialType == SpecialType.System_String)
             {
@@ -1554,9 +1566,17 @@ namespace RoslynScanner
             {
                 return ("primitive", null, false, "1");
             }
-            if (t.SpecialType is SpecialType.System_Decimal or SpecialType.System_Double or SpecialType.System_Single)
+            if (t.SpecialType == SpecialType.System_Decimal)
             {
-                return ("primitive", null, false, t.SpecialType == SpecialType.System_Decimal ? "1m" : "1.0");
+                return ("primitive", null, false, "1m");
+            }
+            if (t.SpecialType == SpecialType.System_Single)
+            {
+                return ("primitive", null, false, "1.0f");
+            }
+            if (t.SpecialType == SpecialType.System_Double)
+            {
+                return ("primitive", null, false, "1.0");
             }
             if (t.SpecialType == SpecialType.System_Boolean)
             {

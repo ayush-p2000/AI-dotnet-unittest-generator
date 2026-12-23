@@ -36,7 +36,8 @@ from testgen.roslyn_pipeline.scaffolder import inject_methods_at_anchor
 MAX_HELPER_LINES = 180
 MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (well under 24K env budget & 262K Qwen hard limit)
 MAX_DEP_TYPES = 48
-MAX_METHOD_ITERATIONS = 3
+MAX_METHOD_ITERATIONS = 5
+MAX_CONSECUTIVE_NO_GAIN = 2
 MAX_FIX_SUB_ITERATIONS = 2
 MAX_SUB_REPAIRS_PER_ITER = 4
 COVERAGE_TARGET_RATE = 0.90
@@ -50,8 +51,9 @@ SINGLE_REPAIR_SYSTEM_PROMPT = (
     "- Pure xUnit Assert.* ONLY (no FluentAssertions/.Should()).\n"
     "- NEVER remove assertions or write Assert.True(true).\n"
     "- NEVER call `_sut()` — `_sut` is a FIELD (`_sut.Method(...)`).\n"
+    "- NEVER call `_configData.Add(k, v)` — always use `_configData[k] = v;` to avoid duplicate-key ArgumentException.\n"
     "- Initialize nested DTOs/collections and mock non-null returns so the exception/assertion is fixed.\n"
-    "- On Assert.Equal Expected vs Actual mismatches, check <TargetMethodLogic> and either fix the Arrange input to enter the intended branch OR match the actual returned value."
+    "- On Assert.Equal/Assert.Null/Assert.NotNull mismatches, trace the actual `return` statements in <TargetMethodLogic> and either fix the Arrange input to enter the intended branch OR match the exact returned value."
 )
 
 TEST_GENERATOR_SYSTEM_PROMPT = (
@@ -62,21 +64,24 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "- NEVER emit `namespace`, `using`, `class` declarations, fields, constructors, or `IDisposable`.\n"
     "- NEVER use `FluentAssertions` or `.Should()`.\n"
     "- NEVER call `_sut()` — `_sut` is a FIELD! Use `_sut.MethodName(...)` (or `CreateSut().MethodName(...)`).\n"
+    "- NEVER call `_configData.Add(key, val)` — ALWAYS use indexer assignment `_configData[key] = val;`.\n"
     "- NEVER invent property, method, constructor, or type names not shown in `<DependencySignatures>` or `<TargetMethod>`.\n"
+    "- NEVER invent status/code strings (e.g. \"Passed\", \"Error\", \"Success\", \"0000\") unless that EXACT literal appears in `<TargetMethod>` or helpers.\n"
     "- NEVER mock `DbContext`, `DbSet<T>`, extension methods (`ILogger.Log*`, `IMemoryCache.GetOrCreate*`), or non-virtual concrete methods.\n"
     "\n"
     "MANDATORY RULES:\n"
-    "1. CONCISE HIGH-ACCURACY BATCH: Emit 2–4 focused test methods per call covering the marked uncovered lines (`hits=0`) and branches in `<BranchChecklist>`.\n"
-    "2. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent(expected, actual)`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<OkObjectResult>(...)`, `await Assert.ThrowsAsync<T>(...)`).\n"
-    "3. INITIALIZE NESTED OBJECTS & LISTS: Populate nested request/header/detail DTO properties and collections (never leave them `null` unless specifically testing a null-guard branch) to avoid `NullReferenceException`.\n"
-    "4. MATCH STRING FORMATS & DELIMITERS: When code uses `IndexOf`, `Substring`, `Split`, or `DateTime.Parse`, match the exact format/delimiter shown in `<TargetMethod>`, helpers, or `<ExistingTestExample>` so `Substring` never gets `-1`.\n"
-    "5. MOCK NON-NULL RETURNS: When the method dereferences a mocked dependency's return value (`res.Foo`), configure `.Returns(...)`/`.ReturnsAsync(...)` with an initialized object — never rely on Moq's default `null`.\n"
-    "6. DATES & TIMES: NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or compare `.Date` / `Assert.InRange(...)`.\n"
-    "7. COLLISIONS: Always use `global::Full.Namespace.TypeName` for every type marked `[COLLISION: use global::]`.\n"
-    "8. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
-    "9. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
-    "10. NULLABLE: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests).\n"
-    "11. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
+    "1. TARGET UNCOVERED BLOCKS ONLY: Write 1 focused test method per block in `<UncoveredBlocks>` (2–4 tests total per call). Do NOT write generic happy-path tests for already-covered lines.\n"
+    "2. TRACE ACTUAL RETURNS: Before writing `Assert.Equal`, `Assert.Null`, or `Assert.NotNull`, trace the exact `return` expression(s) and property assignments executed by your Arrange inputs.\n"
+    "3. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent(expected, actual)`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<OkObjectResult>(...)`, `await Assert.ThrowsAsync<T>(...)`).\n"
+    "4. INITIALIZE NESTED OBJECTS & LISTS: Populate nested request/header/detail DTO properties and collections (never leave them `null` unless specifically testing a null-guard branch) to avoid `NullReferenceException`.\n"
+    "5. MATCH STRING FORMATS & DELIMITERS: When code uses `IndexOf`, `Substring`, `Split`, or `DateTime.Parse`, match the exact format/delimiter shown in `<TargetMethod>`, helpers, or `<ExistingTestExample>` so `Substring` never gets `-1`.\n"
+    "6. MOCK NON-NULL RETURNS: When the method dereferences a mocked dependency's return value (`res.Foo`), configure `.Returns(...)`/`.ReturnsAsync(...)` with an initialized object — never rely on Moq's default `null`.\n"
+    "7. DATES & TIMES: NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or compare `.Date` / `Assert.InRange(...)`.\n"
+    "8. COLLISIONS: Always use `global::Full.Namespace.TypeName` for every type marked `[COLLISION: use global::]`.\n"
+    "9. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
+    "10. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
+    "11. NULLABLE: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests).\n"
+    "12. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
 )
 
 
@@ -174,12 +179,61 @@ def _extract_one_shot_existing_test(target_cls: Dict[str, Any], method_name: str
     return ""
 
 
+def _rewrite_config_data_add(code: str) -> str:
+    """Rewrites `_configData.Add(key, value)` -> `_configData[key] = value` safely (balanced parens & strings)."""
+    marker = "_configData.Add("
+    out: List[str] = []
+    pos = 0
+    n = len(code)
+    while pos < n:
+        idx = code.find(marker, pos)
+        if idx < 0:
+            out.append(code[pos:])
+            break
+        out.append(code[pos:idx])
+        arg_start = idx + len(marker)
+        depth = 1
+        comma_idx = -1
+        in_str: Optional[str] = None
+        i = arg_start
+        while i < n and depth > 0:
+            ch = code[i]
+            if in_str is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif ch == "," and depth == 1 and comma_idx < 0:
+                    comma_idx = i
+            i += 1
+        if depth == 0 and comma_idx > arg_start:
+            key_expr = code[arg_start:comma_idx].strip()
+            val_expr = code[comma_idx + 1 : i].strip()
+            out.append(f"_configData[{key_expr}] = {val_expr}")
+            pos = i + 1
+        else:
+            out.append(marker)
+            pos = arg_start
+    return "".join(out)
+
+
 def _auto_fix_common_syntax_slips(method: Dict[str, Any]) -> Dict[str, Any]:
-    """Deterministically repairs trivial weak-model slips (`_sut().` -> `_sut.`) before compiling."""
+    """Deterministically repairs trivial weak-model slips (`_sut().` -> `_sut.`, `_configData.Add` -> indexer)."""
     txt = method.get("full_text") or ""
     if not txt:
         return method
     fixed = re.sub(r"(?<!\w)_sut\s*\(\s*\)\s*\.", "_sut.", txt)
+    fixed = _rewrite_config_data_add(fixed)
     if fixed != txt:
         updated = dict(method)
         updated["full_text"] = fixed
@@ -312,6 +366,39 @@ def _build_diagnostic_symbol_hints(
     return "\n".join(hints)
 
 
+def _build_compile_error_coaching(cs_errors: List[str]) -> str:
+    """Returns concise, universal C# compiler-error coaching hints for weak LLMs."""
+    joined = "\n".join(cs_errors or [])
+    tips: List[str] = []
+    if "CS8175" in joined:
+        tips.append(
+            "- CS8175: `ref struct` (e.g. `Utf8JsonReader`, `ReadOnlySpan<T>`) cannot be used inside a lambda like `Assert.Throws<T>(() => ...)`. "
+            "Use `try { _sut.Read(ref reader, ...); Assert.Fail(\"Expected exception\"); } catch (JsonException) { }` instead."
+        )
+    if "CS0103" in joined:
+        tips.append(
+            "- CS0103: Undeclared identifier — check `<ScaffoldHeader>`! ONLY listed fields exist (no `_writer`, `_options`, `_reader`). "
+            "Declare them as local variables inside the test method, and use `System.Text.Encoding` / `System.IO.MemoryStream` with full namespaces."
+        )
+    if "CS0191" in joined:
+        tips.append(
+            "- CS0191: Cannot assign to a `readonly` field — declare a local variable instead of reassigning a scaffold field."
+        )
+    if "CS0234" in joined or "CS0246" in joined:
+        tips.append(
+            "- CS0234/CS0246: Missing namespace/type — fully qualify BCL types (`System.Text.Encoding`, `System.IO.MemoryStream`, `System.Text.Json.JsonSerializer`) or copy exact `global::` names from `<RoslynSignatures>`."
+        )
+    if "ReadOnlySpan<char>" in joined:
+        tips.append(
+            "- `ReadOnlySpan<char>` error: `new Utf8JsonReader(...)` requires `byte[]` (`System.Text.Encoding.UTF8.GetBytes(json)`), NOT a `string`."
+        )
+    if "Utf8JsonWriter" in joined and "CS1061" in joined:
+        tips.append(
+            "- `Utf8JsonWriter`: construct with `using var ms = new System.IO.MemoryStream(); using var writer = new System.Text.Json.Utf8JsonWriter(ms);`, call `writer.Flush();`, and read `System.Text.Encoding.UTF8.GetString(ms.ToArray())`."
+        )
+    return "\n".join(tips)
+
+
 def _summarize_cs_errors(cs_errors: List[str]) -> str:
     """Returns a compact 1-line error summary like `CS0246x3 ('Foo'), CS1061x2`."""
     counts: Dict[str, int] = {}
@@ -330,6 +417,91 @@ def _summarize_cs_errors(cs_errors: List[str]) -> str:
     if not samples:
         return "compile error"
     return ", ".join(samples)
+
+
+_CF_HEADER_RE = re.compile(
+    r"^(?:if\s*\(|else\s+if\s*\(|else\b|switch\s*\(|case\b|default\s*:|catch\b|finally\b|for\s*\(|foreach\s*\(|while\s*\()"
+)
+
+
+def _extract_uncovered_blocks_with_predicates(
+    source_code: str,
+    start_line: int,
+    uncovered_lines: List[int],
+    max_blocks: int = 8,
+) -> List[str]:
+    """
+    Groups `hits=0` lines into contiguous blocks and extracts the nearest enclosing
+    `if`/`else`/`switch`/`case`/`catch` predicates guarding each block so a weak LLM
+    targets exact uncovered branches instead of duplicating happy-path tests.
+    """
+    if not source_code or not uncovered_lines:
+        return []
+    src_lines = source_code.splitlines()
+    end_line = start_line + len(src_lines) - 1
+    in_span = sorted({ln for ln in uncovered_lines if start_line <= ln <= end_line})
+    if not in_span:
+        return []
+
+    # Group contiguous uncovered lines (allow blank/brace-only separator lines inside one block)
+    blocks: List[List[int]] = []
+    for ln in in_span:
+        if not blocks:
+            blocks.append([ln])
+            continue
+        prev = blocks[-1][-1]
+        if ln == prev + 1:
+            blocks[-1].append(ln)
+            continue
+        between = [src_lines[k - start_line].strip() for k in range(prev + 1, ln)]
+        if len(between) <= 2 and all(b in ("", "{", "}", "break;") for b in between):
+            blocks[-1].append(ln)
+        else:
+            blocks.append([ln])
+
+    # Build enclosing control-flow scope snapshot for every source line via forward brace scan
+    enclosing_at: Dict[int, List[str]] = {}
+    scope_stack: List[Tuple[int, str]] = []
+    depth = 0
+    pending_header = ""
+    for offset, raw in enumerate(src_lines):
+        ln_no = start_line + offset
+        stripped = raw.strip()
+        if _CF_HEADER_RE.match(stripped):
+            pending_header = stripped[:110]
+        active = [h for _, h in scope_stack if h]
+        if _CF_HEADER_RE.match(stripped) and (not active or active[-1] != pending_header):
+            active.append(pending_header)
+        enclosing_at[ln_no] = list(active[-3:])
+
+        opens = stripped.count("{")
+        closes = stripped.count("}")
+        for _ in range(opens):
+            depth += 1
+            scope_stack.append((depth, pending_header))
+            pending_header = ""
+        for _ in range(closes):
+            if scope_stack:
+                scope_stack.pop()
+            depth = max(0, depth - 1)
+        # Clear single-line control header if no brace followed on next line
+        if opens == 0 and stripped.endswith(";"):
+            pending_header = ""
+
+    # Sort largest uncovered blocks first (maximum coverage gain per generated test)
+    blocks.sort(key=len, reverse=True)
+    formatted: List[str] = []
+    for idx, blk in enumerate(blocks[:max_blocks], 1):
+        b_start, b_end = blk[0], blk[-1]
+        label = f"line {b_start}" if b_start == b_end else f"lines {b_start}-{b_end}"
+        guards = enclosing_at.get(b_start, [])
+        if not guards and b_start > start_line:
+            prev_line = src_lines[b_start - start_line - 1].strip()
+            if _CF_HEADER_RE.match(prev_line):
+                guards = [prev_line[:110]]
+        guard_str = " -> ".join(guards) if guards else "(method entry / unconditional block)"
+        formatted.append(f"- Block {idx} ({label}, {len(blk)} unhit): Guarded by: {guard_str}")
+    return formatted
 
 
 def _annotate_source_with_coverage(
@@ -444,6 +616,21 @@ def build_method_prompt(
     ]
     checklist_str = "\n".join(checklist_lines) if checklist_lines else "- Cover standard happy path and edge inputs."
 
+    uncov_blocks = _extract_uncovered_blocks_with_predicates(
+        method.get("source_code", ""),
+        int(method.get("start_line", 1)),
+        uncov,
+    )
+    for h in work_item.attached_private_helpers:
+        h_blocks = _extract_uncovered_blocks_with_predicates(
+            h.get("source_code", ""),
+            int(h.get("start_line", 1)),
+            h.get("uncovered_lines") or [],
+            max_blocks=3,
+        )
+        for hb in h_blocks:
+            uncov_blocks.append(hb.replace("- Block ", f"- Helper `{h.get('name', 'helper')}` Block ", 1))
+
     dep_sigs = _format_dependency_signatures(
         method, work_item.attached_private_helpers, symbol_table, collisions
     )
@@ -463,10 +650,33 @@ def build_method_prompt(
     sections = [
         f"<ScaffoldHeader>\n{scaffold_header}\n</ScaffoldHeader>",
         f"<TargetMethod name=\"{method['name']}\" class=\"{target_cls['global_name']}\">\n```csharp\n{target_block}\n```\n</TargetMethod>",
+    ]
+    m_sig = method.get("signature") or ""
+    if "Utf8JsonReader" in m_sig or "Utf8JsonWriter" in m_sig:
+        sections.append(
+            "<TestingHint>\n"
+            "This method is a `System.Text.Json` converter. Prefer testing via "
+            "`var opts = new System.Text.Json.JsonSerializerOptions { Converters = { _sut } };` with "
+            "`System.Text.Json.JsonSerializer.Deserialize<T>(json, opts)` / `System.Text.Json.JsonSerializer.Serialize(val, opts)`. "
+            "If calling `_sut.Read(ref reader, ...)` directly: pass `System.Text.Encoding.UTF8.GetBytes(json)` (byte[], NOT string), "
+            "**ALWAYS call `reader.Read();` right after `new Utf8JsonReader(bytes)`** (otherwise `TokenType` is `None`!), "
+            "and use `try { ...; Assert.Fail(\"Expected\"); } catch (JsonException) { }` (NEVER `Assert.Throws(() => ...)` — causes CS8175). "
+            "If calling `_sut.Write(writer, ...)`: use `using var ms = new System.IO.MemoryStream(); using var writer = new System.Text.Json.Utf8JsonWriter(ms);` "
+            "then `writer.Flush(); var json = System.Text.Encoding.UTF8.GetString(ms.ToArray());`.\n"
+            "</TestingHint>"
+        )
+    if uncov_blocks:
+        sections.append(
+            "<UncoveredBlocks>\n"
+            "Write EXACTLY 1 targeted test method per block below (do NOT write filler for already-covered lines):\n"
+            + "\n".join(uncov_blocks[:8])
+            + "\n</UncoveredBlocks>"
+        )
+    sections.extend([
         f"<BranchChecklist>\n{checklist_str}\n</BranchChecklist>",
         f"<DependencySignatures>\n{dep_sigs}\n</DependencySignatures>",
         f"<ExistingTestsSummary>\n{existing_str}\n</ExistingTestsSummary>",
-    ]
+    ])
 
     one_shot = _extract_one_shot_existing_test(target_cls, method.get("name", ""))
     if one_shot:
@@ -503,9 +713,11 @@ def build_method_prompt(
     user_prompt = "\n\n".join(sections)
     if len(user_prompt) > MAX_PROMPT_CHARS:
         # Trim dependency signatures first to preserve target method & scaffold header
-        trimmed_deps = dep_sigs[: max(800, len(dep_sigs) - (len(user_prompt) - MAX_PROMPT_CHARS) - 200)]
-        sections[3] = f"<DependencySignatures>\n{trimmed_deps}\n// ... [trimmed for prompt budget]\n</DependencySignatures>"
-        user_prompt = "\n\n".join(sections)
+        dep_idx = next((i for i, s in enumerate(sections) if s.startswith("<DependencySignatures>")), -1)
+        if dep_idx >= 0:
+            trimmed_deps = dep_sigs[: max(800, len(dep_sigs) - (len(user_prompt) - MAX_PROMPT_CHARS) - 200)]
+            sections[dep_idx] = f"<DependencySignatures>\n{trimmed_deps}\n// ... [trimmed for prompt budget]\n</DependencySignatures>"
+            user_prompt = "\n\n".join(sections)
     if len(user_prompt) > MAX_PROMPT_CHARS:
         user_prompt = user_prompt[:MAX_PROMPT_CHARS] + "\n// ... [prompt capped]"
 
@@ -567,6 +779,9 @@ class TestGeneratorAgent:
             if m.get("uses_dbcontext_mock"):
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden DbContext/DbSet Moq setup).")
                 continue
+            if re.search(r"Assert\.True\s*\(\s*true\s*\)", m.get("full_text") or ""):
+                self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (placeholder Assert.True(true)).")
+                continue
             valid_methods.append(_auto_fix_common_syntax_slips(m))
         return valid_methods
 
@@ -586,11 +801,12 @@ class TestGeneratorAgent:
             f"<FailingTest name=\"{method_name}\">\n```csharp\n{broken_code.strip()}\n```\n</FailingTest>",
             f"<Error>\n{error_detail.strip()[:1200]}\n</Error>",
         ]
+        is_assert_mismatch = any(k in (error_detail or "") for k in ("Assert.", "Expected:", "Actual:"))
         if throwing_snippet:
             parts.append(
                 f"<ProductionCodeWhereThrown>\n```csharp\n{throwing_snippet[:2000]}\n```\n</ProductionCodeWhereThrown>"
             )
-        elif target_method_source:
+        if target_method_source and (not throwing_snippet or is_assert_mismatch):
             parts.append(
                 f"<TargetMethodLogic>\n```csharp\n{target_method_source.strip()[:2800]}\n```\n</TargetMethodLogic>"
             )
@@ -881,16 +1097,41 @@ class BuildAndCoverageAgent:
 
         cls_key = target_cls.get("full_name") or target_cls.get("name") or ""
         repair_feedback: Optional[str] = None
-        delta_lines: Optional[List[int]] = None
+        delta_lines: Optional[List[int]] = list(work_item.uncovered_lines) if work_item.uncovered_lines else None
         locked_passing: List[str] = []
+        consecutive_no_gain = 0
+        last_compile_sig = ""
+        consecutive_same_compile = 0
+        last_runtime_fail_sig = ""
+        consecutive_same_runtime_fail = 0
         # Seed with repo-wide & class-wide lessons learned from earlier methods/files!
         learned_lessons: List[str] = list(
             dict.fromkeys(self.repo_lessons[-3:] + self.class_lessons.get(cls_key, [])[-4:])
         )
         verified_passing_example: str = self.class_verified_examples.get(cls_key, "")
 
+        def _commit_lesson(lesson_text: str, example_code: str = "") -> None:
+            nonlocal verified_passing_example
+            if lesson_text:
+                if lesson_text not in learned_lessons:
+                    learned_lessons.append(lesson_text)
+                cls_list = self.class_lessons.setdefault(cls_key, [])
+                if lesson_text not in cls_list:
+                    cls_list.append(lesson_text)
+                    del cls_list[:-8]
+                if lesson_text not in self.repo_lessons:
+                    self.repo_lessons.append(lesson_text)
+                    del self.repo_lessons[:-8]
+            if example_code and not verified_passing_example:
+                verified_passing_example = example_code
+            if example_code and cls_key and cls_key not in self.class_verified_examples:
+                self.class_verified_examples[cls_key] = example_code
+
         for iteration in range(1, max_iterations + 1):
             result.iterations_used = iteration
+            pre_rate = result.final_line_rate
+            pre_uncov_set = set(result.uncovered_lines)
+            pre_batch_locked = list(locked_passing)
             self.logger.info(
                 f"[AGENT 2] `{target_cls['name']}.{method_info['name']}` — Iteration {iteration}/{max_iterations}"
             )
@@ -953,36 +1194,70 @@ class BuildAndCoverageAgent:
                 result.removed_failed.extend(sorted(offending))
                 kept = [n for n in injected_names if n not in offending]
                 err_brief = _summarize_cs_errors(cs_errors)
+                salvage_verified = False
                 if kept:
-                    self.logger.info(
-                        f"[SALVAGE] Kept {len(kept)} error-free method(s), repairing {len(offending)} broken ({err_brief})."
-                    )
-                else:
+                    # Verify kept error-free methods actually compile cleanly, then IMMEDIATELY test & measure them
+                    # (never leave unverified salvaged methods sitting in the file across iterations!).
+                    salvage_ok, _ = self._fast_build_no_restore()
+                    if salvage_ok:
+                        salvage_verified = True
+                        injected_names = kept
+                        consecutive_same_compile = 0
+                        last_compile_sig = ""
+                        self.logger.info(
+                            f"[SALVAGE] Kept {len(kept)} error-free method(s) (removed {len(offending)} broken: {err_brief}); verifying kept tests now..."
+                        )
+                    else:
+                        write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                        offending = set(injected_names)
+                        kept = []
+
+                if not salvage_verified:
                     self.logger.info(
                         f"[REPAIR] Repairing {len(offending)} broken method(s) ({err_brief})."
                     )
+                    if err_brief == last_compile_sig:
+                        consecutive_same_compile += 1
+                    else:
+                        last_compile_sig = err_brief
+                        consecutive_same_compile = 1
 
-                # Feed back exact CS errors + exact Roslyn symbol hints (incl. nested DTOs from broken code!)
-                # + broken method source so the model FIXES the offending methods instead of guessing from scratch!
-                broken_snippets = [
-                    injected_src_by_name[n] for n in sorted(offending)[:3] if injected_src_by_name.get(n)
-                ]
-                symbol_hints = _build_diagnostic_symbol_hints(
-                    cs_errors, symbol_table, collisions, broken_snippets=broken_snippets
-                )
-                fb_parts = [
-                    f"Compile errors in {', '.join(sorted(offending))}:\n" + "\n".join(cs_errors[:12])
-                ]
-                if symbol_hints:
-                    fb_parts.append("EXACT Roslyn Signatures for Error Types:\n" + symbol_hints)
-                if broken_snippets:
-                    fb_parts.append(
-                        "BROKEN Method Code to FIX directly (keep exact logic/scenario, fix ONLY the errors above):\n"
-                        + "\n\n".join(broken_snippets)[:2800]
+                    # Feed back exact CS errors + coaching + Roslyn symbol hints + broken method source
+                    broken_snippets = [
+                        injected_src_by_name[n] for n in sorted(offending)[:3] if injected_src_by_name.get(n)
+                    ]
+                    symbol_hints = _build_diagnostic_symbol_hints(
+                        cs_errors, symbol_table, collisions, broken_snippets=broken_snippets
                     )
-                repair_feedback = "\n\n".join(fb_parts)
-                delta_lines = None
-                continue
+                    coaching = _build_compile_error_coaching(cs_errors)
+                    fb_parts = [
+                        f"Compile errors in {', '.join(sorted(offending))}:\n" + "\n".join(cs_errors[:12])
+                    ]
+                    if coaching:
+                        fb_parts.append("HOW TO FIX THESE COMPILER ERRORS:\n" + coaching)
+                    if consecutive_same_compile >= 2:
+                        fb_parts.append(
+                            f"IMPORTANT: The same error ({err_brief}) repeated {consecutive_same_compile} times! "
+                            "Do NOT reuse the same broken pattern — rewrite using a simpler, direct approach."
+                        )
+                    if symbol_hints:
+                        fb_parts.append("EXACT Roslyn Signatures for Error Types:\n" + symbol_hints)
+                    if broken_snippets:
+                        fb_parts.append(
+                            "BROKEN Method Code to FIX directly (keep exact logic/scenario, fix ONLY the errors above):\n"
+                            + "\n\n".join(broken_snippets)[:2800]
+                        )
+                    repair_feedback = "\n\n".join(fb_parts)
+                    delta_lines = None
+                    if consecutive_same_compile >= 3:
+                        self.logger.warning(
+                            f"[STALL] Same compile error ({err_brief}) repeated 3x; moving to next method."
+                        )
+                        break
+                    continue
+            else:
+                consecutive_same_compile = 0
+                last_compile_sig = ""
 
             # Step B: Cumulative Scoped Test & Coverage Run (configurable deadlock timeout, default 60s)
             scoped_timeout = parse_float_env(["DOTNET_SCOPED_TEST_TIMEOUT"], 60.0)
@@ -1010,14 +1285,16 @@ class BuildAndCoverageAgent:
                 delta_lines = None
                 continue
 
-            # If runner succeeded with zero failed tests, lock all injected methods
+            # If runner succeeded with zero failed tests, lock all injected methods (pending gain check)
             if snap.returncode == 0 and not failed_now:
                 passed_now = set(injected_names)
 
+            batch_newly_locked: List[str] = []
             if passed_now:
                 for p in sorted(passed_now):
                     if p not in locked_passing:
                         locked_passing.append(p)
+                        batch_newly_locked.append(p)
                 result.locked_passed = list(locked_passing)
 
             if failed_now:
@@ -1027,6 +1304,9 @@ class BuildAndCoverageAgent:
             # Evaluate method coverage from cumulative Cobertura XML
             cc = get_class_coverage(snap, target_cls["full_name"])
             m_rate, m_uncov, m_partials = compute_method_line_coverage(method_info, cc)
+            newly_covered = sorted(pre_uncov_set - set(m_uncov)) if pre_uncov_set else []
+            made_gain = bool(newly_covered) or (not pre_uncov_set and m_rate > pre_rate)
+
             work_item.uncovered_lines = m_uncov
             work_item.partial_branch_lines = m_partials
             result.final_line_rate = m_rate
@@ -1036,11 +1316,30 @@ class BuildAndCoverageAgent:
             if not failed_now and m_rate > COVERAGE_TARGET_RATE:
                 result.status = "PASS"
                 self.logger.info(
-                    f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% line coverage."
+                    f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% line coverage "
+                    f"(+{len(newly_covered)} line(s))."
                 )
                 return result
 
             if failed_now:
+                # Detect deterministic scaffold/constructor crash (e.g. Moq cannot proxy a class without a parameterless ctor)
+                # so we never burn [SUB-FIX] LLM calls trying to fix an uneditable test constructor!
+                scaffold_crash = next(
+                    (
+                        msg for msg in fail_msgs.values()
+                        if msg and (
+                            "Can not instantiate proxy of class:" in msg
+                            or "Castle.DynamicProxy.InvalidProxyConstructorArgumentsException" in msg
+                        )
+                    ),
+                    None,
+                )
+                if scaffold_crash:
+                    brief_crash = " | ".join(ln.strip() for ln in scaffold_crash.splitlines() if ln.strip())[:140]
+                    self.logger.warning(f"[SCAFFOLD BLOCKER] Skipping sub-fix retries (test constructor cannot run): {brief_crash}")
+                    result.status = "BLOCKED"
+                    return result
+
                 throwing_snippets, loc_by_method = _extract_throwing_source_snippets(fail_msgs, test_file)
 
                 # Minimal 1-line console summary per failure including exact `File.cs:line` when available
@@ -1054,6 +1353,8 @@ class BuildAndCoverageAgent:
 
                 # Sub-iteration: surgically repair each failing method BEFORE giving up & deleting it!
                 still_failed: List[str] = []
+                pending_lessons: List[Tuple[str, str]] = []
+                rescued_names: List[str] = []
                 if max_sub_iterations > 0:
                     for fn in sorted(failed_now)[:MAX_SUB_REPAIRS_PER_ITER]:
                         broken_src = injected_src_by_name.get(fn, "")
@@ -1079,26 +1380,15 @@ class BuildAndCoverageAgent:
                         if fixed_ok and fixed_name:
                             if fixed_name not in locked_passing:
                                 locked_passing.append(fixed_name)
+                                batch_newly_locked.append(fixed_name)
+                            rescued_names.append(fixed_name)
                             if fn in result.removed_failed:
                                 result.removed_failed.remove(fn)
                             result.locked_passed = list(locked_passing)
-                            # Carry forward the rescued working test & lesson across iterations, methods, AND other classes!
                             loc_str = f" @ {loc_by_method[fn]}" if fn in loc_by_method else ""
                             short_err = " | ".join(ln.strip() for ln in err_msg.splitlines() if ln.strip())[:110]
                             lesson = f"Avoided `{short_err}`{loc_str} by matching the rescued test pattern."
-                            if lesson not in learned_lessons:
-                                learned_lessons.append(lesson)
-                            cls_list = self.class_lessons.setdefault(cls_key, [])
-                            if lesson not in cls_list:
-                                cls_list.append(lesson)
-                                del cls_list[:-8]
-                            if lesson not in self.repo_lessons:
-                                self.repo_lessons.append(lesson)
-                                del self.repo_lessons[:-8]
-                            if fixed_code and not verified_passing_example:
-                                verified_passing_example = fixed_code
-                            if fixed_code and cls_key and cls_key not in self.class_verified_examples:
-                                self.class_verified_examples[cls_key] = fixed_code
+                            pending_lessons.append((lesson, fixed_code))
                         else:
                             still_failed.append(fn)
                     still_failed.extend(sorted(failed_now)[MAX_SUB_REPAIRS_PER_ITER:])
@@ -1111,7 +1401,7 @@ class BuildAndCoverageAgent:
                 )
 
                 if not still_failed:
-                    # Every failing test was rescued! Re-measure coverage immediately so we exit if already >90%.
+                    # Every failing test was rescued! Re-measure coverage immediately so we exit if >90% OR revert if 0-gain.
                     post_snap: CoverageSnapshot = run_scoped_coverage(
                         test_csproj=self.test_csproj,
                         target_assembly=target_cls["assembly"],
@@ -1124,33 +1414,105 @@ class BuildAndCoverageAgent:
                     post_cc = get_class_coverage(post_snap, target_cls["full_name"])
                     post_rate, post_uncov, post_partials = compute_method_line_coverage(method_info, post_cc)
                     if post_cc is not None and post_cc.lines_valid > 0:
-                        prev_uncov_set = set(result.uncovered_lines)
+                        post_newly_covered = sorted(pre_uncov_set - set(post_uncov)) if pre_uncov_set else []
+                        post_made_gain = bool(post_newly_covered) or (not pre_uncov_set and post_rate > pre_rate)
+
+                        if post_rate > COVERAGE_TARGET_RATE:
+                            for l_txt, ex_code in pending_lessons:
+                                _commit_lesson(l_txt, ex_code)
+                            m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
+                            work_item.uncovered_lines = m_uncov
+                            work_item.partial_branch_lines = m_partials
+                            result.final_line_rate = m_rate
+                            result.uncovered_lines = m_uncov
+                            result.status = "PASS"
+                            self.logger.info(
+                                f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% "
+                                f"after sub-iteration (+{len(post_newly_covered)} line(s))."
+                            )
+                            return result
+
+                        if pre_uncov_set and not post_made_gain and batch_newly_locked:
+                            # Revert redundant rescued batch so 0-gain tests never bloat the file or poison examples!
+                            write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                            locked_passing = list(pre_batch_locked)
+                            result.locked_passed = list(pre_batch_locked)
+                            work_item.uncovered_lines = sorted(pre_uncov_set)
+                            result.uncovered_lines = sorted(pre_uncov_set)
+                            result.final_line_rate = pre_rate
+                            consecutive_no_gain += 1
+                            self.logger.info(
+                                f"[NO-GAIN] Reverted {len(batch_newly_locked)} rescued test(s) "
+                                f"(0 new lines covered; {consecutive_no_gain}/{MAX_CONSECUTIVE_NO_GAIN})."
+                            )
+                            stall_note = (
+                                f"Previous batch passed with ZERO new lines covered — do NOT repeat that "
+                                f"early-return/error branch! Target unhit lines: {', '.join(map(str, sorted(pre_uncov_set)[:15]))}."
+                            )
+                            if stall_note not in learned_lessons:
+                                learned_lessons.append(stall_note)
+                            if consecutive_no_gain >= MAX_CONSECUTIVE_NO_GAIN:
+                                break
+                            repair_feedback = None
+                            delta_lines = sorted(pre_uncov_set)
+                            continue
+
+                        consecutive_no_gain = 0
+                        for l_txt, ex_code in pending_lessons:
+                            _commit_lesson(l_txt, ex_code)
                         m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
                         work_item.uncovered_lines = m_uncov
                         work_item.partial_branch_lines = m_partials
                         result.final_line_rate = m_rate
                         result.uncovered_lines = m_uncov
-                        if prev_uncov_set and set(m_uncov) == prev_uncov_set:
-                            self.logger.info(
-                                f"[NO-GAIN] Rescued test(s) passed with 0 new lines covered; steering next iteration to {len(m_uncov)} unhit line(s)."
-                            )
-                            stall_note = (
-                                f"Previous rescued test(s) passed with ZERO new lines covered — do NOT repeat the same "
-                                f"early-return/error branch! Choose inputs that execute lines: {', '.join(map(str, m_uncov[:15]))}."
-                            )
-                            if stall_note not in learned_lessons:
-                                learned_lessons.append(stall_note)
-                    if m_rate > COVERAGE_TARGET_RATE or not m_uncov:
-                        result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
                         self.logger.info(
-                            f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% after sub-iteration."
+                            f"[GAIN ] +{len(post_newly_covered)} new line(s) covered after sub-fix "
+                            f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov)} unhit left)."
                         )
+                    else:
+                        for l_txt, ex_code in pending_lessons:
+                            _commit_lesson(l_txt, ex_code)
+
+                    if not m_uncov:
+                        result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
                         return result
                     repair_feedback = None
                     delta_lines = m_uncov
                     continue
 
+                # Some failures remain unrescued; only commit lessons for genuinely rescued tests
+                if made_gain or rescued_names:
+                    consecutive_no_gain = 0
+                    for l_txt, ex_code in pending_lessons:
+                        _commit_lesson(l_txt, ex_code if made_gain else "")
+                elif pre_uncov_set and batch_newly_locked and not rescued_names:
+                    # Drop zero-gain passing tests from this partial batch too
+                    remove_test_methods_roslyn(test_file, set(batch_newly_locked))
+                    locked_passing = list(pre_batch_locked)
+                    result.locked_passed = list(pre_batch_locked)
+                    self.logger.info(
+                        f"[NO-GAIN] Dropped {len(batch_newly_locked)} 0-gain passing test(s) while repairing failures."
+                    )
+
                 detail = "\n".join(f"- {fn}: {fail_msgs.get(fn, 'assertion failure')}" for fn in still_failed[:5])
+                rt_sig = "|".join(sorted(still_failed[:3])) + ":" + "|".join(
+                    (fail_msgs.get(fn, "")[:60]) for fn in sorted(still_failed[:3])
+                )
+                if not made_gain and rt_sig == last_runtime_fail_sig:
+                    consecutive_same_runtime_fail += 1
+                else:
+                    last_runtime_fail_sig = rt_sig
+                    consecutive_same_runtime_fail = 1
+                if consecutive_same_runtime_fail >= 2 and not made_gain:
+                    self.logger.warning(
+                        f"[STALL] Same failing test(s) ({', '.join(still_failed[:2])}) repeated {consecutive_same_runtime_fail}x with 0 new lines; steering to uncovered lines."
+                    )
+                    consecutive_same_runtime_fail = 0
+                    last_runtime_fail_sig = ""
+                    repair_feedback = None
+                    delta_lines = m_uncov if m_uncov else None
+                    continue
+
                 fail_snippets = [
                     injected_src_by_name[fn] for fn in still_failed[:2] if injected_src_by_name.get(fn)
                 ]
@@ -1167,12 +1529,43 @@ class BuildAndCoverageAgent:
                         "\n\nFAILING Method Code to FIX directly:\n"
                         + "\n\n".join(fail_snippets)[:2000]
                     )
-                delta_lines = None
+                delta_lines = m_uncov if m_uncov else None
             else:
                 # Coverage Delta Path (all tests passed, method line-rate <= 0.90)
+                if pre_uncov_set and not made_gain and batch_newly_locked:
+                    # Revert redundant 0-gain passing batch so test file stays lean and coverage-driven!
+                    write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                    locked_passing = list(pre_batch_locked)
+                    result.locked_passed = list(pre_batch_locked)
+                    work_item.uncovered_lines = sorted(pre_uncov_set)
+                    result.uncovered_lines = sorted(pre_uncov_set)
+                    result.final_line_rate = pre_rate
+                    consecutive_no_gain += 1
+                    self.logger.info(
+                        f"[NO-GAIN] Reverted {len(batch_newly_locked)} redundant test(s) "
+                        f"(0 new lines covered; {consecutive_no_gain}/{MAX_CONSECUTIVE_NO_GAIN})."
+                    )
+                    stall_note = (
+                        f"Previous passing test(s) covered ZERO new lines — do NOT repeat already-covered branches! "
+                        f"Choose inputs targeting unhit lines: {', '.join(map(str, sorted(pre_uncov_set)[:15]))}."
+                    )
+                    if stall_note not in learned_lessons:
+                        learned_lessons.append(stall_note)
+                    if consecutive_no_gain >= MAX_CONSECUTIVE_NO_GAIN:
+                        break
+                    repair_feedback = None
+                    delta_lines = sorted(pre_uncov_set)
+                    continue
+
+                consecutive_no_gain = 0
                 repair_feedback = None
                 delta_lines = m_uncov if m_uncov else None
-                if delta_lines:
+                if newly_covered or m_rate > pre_rate:
+                    self.logger.info(
+                        f"[GAIN ] +{len(newly_covered)} new line(s) covered "
+                        f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov)} unhit left)."
+                    )
+                elif delta_lines:
                     self.logger.info(
                         f"[DELTA] All {len(passed_now)} new test(s) passed & locked "
                         f"(method cov={m_rate*100:.1f}%, {len(delta_lines)} unhit line(s) left)."

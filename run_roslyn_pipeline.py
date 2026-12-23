@@ -277,6 +277,7 @@ def main() -> None:
     parser.add_argument("--report-dir", default=".", help="Output directory for coverage-report.md & .json")
     parser.add_argument("--coverage-target", type=float, default=90.0, help="Target line coverage %% (default: 90)")
     parser.add_argument("--max-classes", type=int, default=0, help="Optional cap on classes processed (0 = all)")
+    parser.add_argument("--class-filter", default=None, help="Optional comma-separated class name filter (substring match)")
     parser.add_argument("--flex-packages", action="store_true", help="Allow any offline cached package versions (for generic .NET 10 repos)")
     parser.add_argument("--sync-refs", action="store_true", help="Explicitly add missing transitive <ProjectReference> entries to the test .csproj")
     parser.add_argument("--fix-failing-tests", action="store_true", help="Attempt concise, atomically rolled-back LLM fixes for pre-existing failing tests")
@@ -335,6 +336,12 @@ def main() -> None:
         duplicate_names = {k for k, v in name_counts.items() if v > 1}
 
         checkpoint = PipelineCheckpoint(Path(args.checkpoint))
+        if args.class_filter:
+            terms = [t.strip().lower() for t in args.class_filter.split(",") if t.strip()]
+            class_queue = [
+                t for t in class_queue
+                if any(term in t["full_name"].lower() or term in t["name"].lower() for term in terms)
+            ]
         if args.max_classes > 0:
             class_queue = class_queue[: args.max_classes]
 

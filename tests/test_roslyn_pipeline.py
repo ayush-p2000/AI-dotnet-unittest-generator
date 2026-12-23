@@ -1065,6 +1065,96 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("CommonService.cs:706", usr_p)
             self.assertIn("public void Rescued()", usr_p)
 
+    def test_rewrite_config_data_add_and_uncovered_blocks(self):
+        from testgen.roslyn_pipeline.agents import (
+            _extract_uncovered_blocks_with_predicates,
+            _rewrite_config_data_add,
+        )
+
+        raw = (
+            '_configData.Add("hostUrl", "https://example.test");\n'
+            '_configData.Add("key,with,comma", Helper(1, 2));\n'
+        )
+        rewritten = _rewrite_config_data_add(raw)
+        self.assertIn('_configData["hostUrl"] = "https://example.test";', rewritten)
+        self.assertIn('_configData["key,with,comma"] = Helper(1, 2);', rewritten)
+        self.assertNotIn("_configData.Add(", rewritten)
+
+        src = (
+            "public string Eval(int x, bool flag)\n"
+            "{\n"
+            "    if (x > 0)\n"
+            "    {\n"
+            "        if (flag)\n"
+            "        {\n"
+            "            return \"yes\";\n"
+            "        }\n"
+            "        else\n"
+            "        {\n"
+            "            var a = 1;\n"
+            "            var b = 2;\n"
+            "            return (a + b).ToString();\n"
+            "        }\n"
+            "    }\n"
+            "    return \"neg\";\n"
+            "}\n"
+        )
+        blocks = _extract_uncovered_blocks_with_predicates(src, start_line=10, uncovered_lines=[20, 21, 22])
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("lines 20-22", blocks[0])
+        self.assertIn("if (x > 0)", blocks[0])
+        self.assertIn("else", blocks[0])
+
+    def test_agent2_reverts_zero_gain_batch_and_stops_early(self):
+        from testgen.roslyn_pipeline.coverage import ClassCoverage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_csproj = root / "Demo.UnitTests.csproj"
+            test_csproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            target_cls = {
+                "assembly": "Demo.BL",
+                "role": "bl",
+                "name": "Svc",
+                "full_name": "Demo.BL.Svc",
+                "global_name": "global::Demo.BL.Svc",
+                "namespace": "Demo.BL",
+                "methods": [],
+                "existing_test_matches": [],
+            }
+            sc = scaffold_target_test_file(test_csproj, target_cls)
+            wi = MethodWorkItem(
+                target_class=target_cls,
+                method={"name": "Run", "start_line": 1, "end_line": 5, "source_code": "public int Run(int x) { return x > 0 ? 1 : 0; }"},
+                uncovered_lines=[3, 4],
+            )
+            mock_client = CustomModelClient(model_name="Qwen", base_url="https://mock/v1/chat/completions", api_key="tok")
+            gen = TestGeneratorAgent(model_client=mock_client)
+            agent2 = BuildAndCoverageAgent(test_csproj=test_csproj, generator=gen)
+
+            # Every batch passes but covers ZERO new lines (still missing lines 3, 4)
+            dup_batch_1 = [{"name": "Run_Dup1", "full_text": "[Fact]\npublic void Run_Dup1() { Assert.Equal(0, 0); }"}]
+            dup_batch_2 = [{"name": "Run_Dup2", "full_text": "[Fact]\npublic void Run_Dup2() { Assert.Equal(0, 0); }"}]
+            dup_batch_3 = [{"name": "Run_Dup3", "full_text": "[Fact]\npublic void Run_Dup3() { Assert.Equal(0, 0); }"}]
+            no_gain_snap = CoverageSnapshot(
+                overall_line_rate=0.5, overall_branch_rate=0.5, lines_valid=4, lines_covered=2,
+                branches_valid=2, branches_covered=1, returncode=0,
+                raw_output="Passed Run_Dup",
+                classes={"Demo.BL.Svc": ClassCoverage("Demo.BL", "Demo.BL.Svc", "Svc.cs", 0.5, 0.5, 4, 2, [3, 4], {}, {1: 1, 2: 1, 3: 0, 4: 0})},
+            )
+            with patch.object(gen, "generate_methods", side_effect=[dup_batch_1, dup_batch_2, dup_batch_3]):
+                with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
+                    with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", return_value=no_gain_snap):
+                        res = agent2.process_method(wi, sc, {}, {}, max_iterations=5)
+
+            # Should stop early after 2 consecutive zero-gain batches and revert BOTH
+            self.assertEqual(res.iterations_used, 2)
+            self.assertEqual(res.locked_passed, [])
+            content = sc["file_path"].read_text(encoding="utf-8")
+            self.assertNotIn("Run_Dup1", content)
+            self.assertNotIn("Run_Dup2", content)
+            self.assertNotIn("Demo.BL.Svc", agent2.class_verified_examples)
+
 
 if __name__ == "__main__":
     unittest.main()
