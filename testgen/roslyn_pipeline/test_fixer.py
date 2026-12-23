@@ -80,10 +80,37 @@ class TestFixResult:
     attempts: int = 0
 
 
+_NOISY_BANNER_PREFIXES = (
+    "test run for ",
+    "vstest version ",
+    "starting test execution",
+    "a total of ",
+    "microsoft (r) test execution",
+    "copyright (c)",
+    "determine projects to restore",
+)
+
+
 def _compact_error(text: str, max_chars: int = 400) -> str:
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    joined = " | ".join(lines[:4])
-    return joined[:max_chars]
+    """Extracts the actual exception/assertion message, skipping VSTest header banners."""
+    raw_lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    useful = [
+        ln for ln in raw_lines
+        if not ln.lower().startswith(_NOISY_BANNER_PREFIXES)
+    ]
+    if not useful:
+        useful = raw_lines
+
+    # Prefer lines carrying the actual error/assertion/stack info
+    key_idx = next(
+        (
+            i for i, ln in enumerate(useful)
+            if any(k in ln for k in ("Error Message:", "Assert.", "Exception", "Expected:", "Actual:", "[FAIL]", "error TESTERROR"))
+        ),
+        None,
+    )
+    picked = useful[key_idx : key_idx + 6] if key_idx is not None else useful[:4]
+    return " | ".join(picked)[:max_chars]
 
 
 def _compact_stack(text: str, max_frames: int = 6, max_chars: int = 500) -> str:

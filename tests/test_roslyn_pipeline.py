@@ -863,6 +863,24 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("\n    [Fact]\n    public void Add_ReturnsSum()\n", snapped)
             self.assertNotIn("\n        [Fact]", snapped)
 
+            # VSTest banner skipping check: real assertion message must be extracted for retry #2
+            from testgen.roslyn_pipeline.test_fixer import _compact_error
+            banner = (
+                "Test run for C:\\proj\\Foo.UnitTests.dll (.NETCoreApp,Version=v10.0)\n"
+                "VSTest version 17.11.1 (x64)\n"
+                "Starting test execution, please wait...\n"
+                "A total of 1 test files matched the specified pattern.\n"
+                "  Failed MyTest [12 ms]\n"
+                "  Error Message:\n"
+                "   Assert.Equal() Failure: Values differ\n"
+                "   Expected: \"OK\"\n"
+                "   Actual:   \"ERR\"\n"
+            )
+            err = _compact_error(banner, 400)
+            self.assertNotIn("Test run for", err)
+            self.assertIn("Assert.Equal()", err)
+            self.assertIn('Expected: "OK"', err)
+
     def test_agent_auto_fix_slips_and_diagnostic_repair_hints(self):
         from testgen.roslyn_pipeline.agents import (
             _auto_fix_common_syntax_slips,
