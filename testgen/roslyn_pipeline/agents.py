@@ -37,7 +37,21 @@ MAX_HELPER_LINES = 180
 MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (well under 24K env budget & 262K Qwen hard limit)
 MAX_DEP_TYPES = 48
 MAX_METHOD_ITERATIONS = 3
+MAX_FIX_SUB_ITERATIONS = 2
+MAX_SUB_REPAIRS_PER_ITER = 4
 COVERAGE_TARGET_RATE = 0.90
+
+SINGLE_REPAIR_SYSTEM_PROMPT = (
+    "Fix ONE failing C# xUnit test method.\n"
+    "Output ONLY the single fixed [Fact] or [Theory] method inside ONE ```csharp ... ``` block.\n"
+    "Rules:\n"
+    "- Keep the EXACT same method name and test attribute.\n"
+    "- NO namespace, using, class declarations, fields, or constructors.\n"
+    "- Pure xUnit Assert.* ONLY (no FluentAssertions/.Should()).\n"
+    "- NEVER remove assertions or write Assert.True(true).\n"
+    "- NEVER call `_sut()` — `_sut` is a FIELD (`_sut.Method(...)`).\n"
+    "- Initialize nested DTOs/collections and mock non-null returns so the exception/assertion is fixed."
+)
 
 TEST_GENERATOR_SYSTEM_PROMPT = (
     "You are an expert C# .NET 10 unit test engineer (Agent 1: TestGeneratorAgent).\n"
@@ -535,6 +549,51 @@ class TestGeneratorAgent:
             valid_methods.append(_auto_fix_common_syntax_slips(m))
         return valid_methods
 
+    def repair_single_test(
+        self,
+        scaffold_header: str,
+        method_name: str,
+        broken_code: str,
+        error_detail: str,
+        throwing_snippet: str = "",
+        symbol_hints: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Runs a tiny, surgical LLM repair call targeting ONE failing/broken `[Fact]`/`[Theory]` method."""
+        parts = [
+            f"<ScaffoldHeader>\n{scaffold_header}\n</ScaffoldHeader>",
+            f"<FailingTest name=\"{method_name}\">\n```csharp\n{broken_code.strip()}\n```\n</FailingTest>",
+            f"<Error>\n{error_detail.strip()[:1200]}\n</Error>",
+        ]
+        if throwing_snippet:
+            parts.append(
+                f"<ProductionCodeWhereThrown>\n```csharp\n{throwing_snippet[:2000]}\n```\n</ProductionCodeWhereThrown>"
+            )
+        if symbol_hints:
+            parts.append(f"<RoslynSignatures>\n{symbol_hints[:2500]}\n</RoslynSignatures>")
+
+        resp = self.model_client.generate(
+            system_prompt=SINGLE_REPAIR_SYSTEM_PROMPT,
+            user_prompt="\n\n".join(parts),
+            response_contract="method_tests",
+        )
+        raw_code = extract_csharp_code(resp.content)
+        if not raw_code.strip():
+            return None
+        parsed = parse_test_methods_roslyn(raw_code)
+        cands = [
+            m for m in (parsed.get("methods") or [])
+            if m.get("has_test_attr") and not m.get("uses_fluent_assertions") and not m.get("uses_dbcontext_mock")
+        ]
+        if not cands:
+            return None
+        picked = next((m for m in cands if m.get("name") == method_name), cands[0])
+        body = picked.get("full_text") or ""
+        if re.search(r"Assert\.True\s*\(\s*true\s*\)", body):
+            return None
+        if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
+            return None
+        return _auto_fix_common_syntax_slips(picked)
+
 
 def _parse_cs_errors_with_lines(build_output: str, test_file: Path) -> Tuple[List[str], List[int]]:
     """Extracts `(error_lines, offending_line_numbers_in_test_file)` from `dotnet build` output."""
@@ -669,6 +728,95 @@ class BuildAndCoverageAgent:
         combined = f"{proc.stdout}\n{proc.stderr}".strip()
         return proc.returncode == 0, combined
 
+    def _fast_test_single_no_build(self, test_fqn: str, method_name: str, timeout_sec: float = 30.0) -> Tuple[bool, str]:
+        """Runs ONE test method without Coverlet overhead for fast sub-iteration verification."""
+        flt = f"FullyQualifiedName~{test_fqn}.{method_name}"
+        cmd = [get_dotnet_cmd(), "test", str(self.test_csproj), "--no-restore", "--no-build", "--filter", flt]
+        proc = run_subprocess_safe(cmd, timeout=timeout_sec)
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        return proc.returncode == 0, combined
+
+    def _repair_single_failing_method(
+        self,
+        test_file: Path,
+        test_fqn: str,
+        scaffold_header: str,
+        method_name: str,
+        broken_code: str,
+        initial_error: str,
+        initial_throwing_snippet: str,
+        symbol_table: Dict[str, Dict[str, Any]],
+        collisions: Dict[str, List[str]],
+        extra_usings: List[str],
+        max_sub_iterations: int = MAX_FIX_SUB_ITERATIONS,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Attempts up to `max_sub_iterations` surgical repair calls on ONE failing/broken test method.
+        Returns `(True, final_method_name)` if compiled & passed; `(False, None)` otherwise (cleanly reverted).
+        """
+        cur_code = broken_code
+        cur_err = initial_error
+        cur_throw = initial_throwing_snippet
+
+        for sub_iter in range(1, max_sub_iterations + 1):
+            self.logger.info(f"[SUB-FIX] `{method_name}` — sub-attempt {sub_iter}/{max_sub_iterations}")
+            pre_bytes = test_file.read_bytes() if test_file.is_file() else b""
+            pre_enc = "utf-8-sig" if pre_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
+            pre_text = pre_bytes.decode(pre_enc, errors="ignore")
+
+            cs_hint_lines = [ln for ln in cur_err.splitlines() if "CS" in ln or "error " in ln]
+            sym_hints = _build_diagnostic_symbol_hints(
+                cs_hint_lines or [cur_err], symbol_table, collisions, broken_snippets=[cur_code]
+            )
+            try:
+                candidate = self.generator.repair_single_test(
+                    scaffold_header=scaffold_header,
+                    method_name=method_name,
+                    broken_code=cur_code,
+                    error_detail=cur_err,
+                    throwing_snippet=cur_throw,
+                    symbol_hints=sym_hints,
+                )
+            except (ModelNotConfiguredError, ModelRateLimitError):
+                raise
+            except Exception as exc:
+                self.logger.warning(f"[SUB-FIX] `{method_name}` LLM error: {exc}")
+                return False, None
+
+            if not candidate:
+                cur_err = "Previous reply had no valid pure-xUnit [Fact]/[Theory] method with real assertions."
+                continue
+
+            inserted = inject_methods_at_anchor(test_file, [candidate], extra_usings=extra_usings)
+            if not inserted:
+                write_text_resilient(test_file, pre_text, encoding=pre_enc)
+                continue
+            ins_name = inserted[0]
+
+            build_ok, build_out = self._fast_build_no_restore()
+            if not build_ok:
+                cs_errs, _ = _parse_cs_errors_with_lines(build_out, test_file)
+                write_text_resilient(test_file, pre_text, encoding=pre_enc)
+                cur_code = candidate.get("full_text") or cur_code
+                cur_err = "Compile errors:\n" + "\n".join(cs_errs[:10])
+                continue
+
+            test_ok, test_out = self._fast_test_single_no_build(test_fqn, ins_name)
+            if test_ok:
+                self.logger.info(f"[SUB-FIX] FIXED & LOCKED `{ins_name}` on sub-attempt {sub_iter}/{max_sub_iterations}.")
+                return True, ins_name
+
+            write_text_resilient(test_file, pre_text, encoding=pre_enc)
+            cur_code = candidate.get("full_text") or cur_code
+            cur_err = "Runtime failure:\n" + " | ".join(
+                ln.strip() for ln in test_out.splitlines() if ln.strip()
+            )[-900:]
+            snips, _ = _extract_throwing_source_snippets({ins_name: test_out}, test_file)
+            if snips:
+                cur_throw = snips
+
+        return False, None
+
     def process_method(
         self,
         work_item: MethodWorkItem,
@@ -676,6 +824,7 @@ class BuildAndCoverageAgent:
         symbol_table: Dict[str, Dict[str, Any]],
         collisions: Dict[str, List[str]],
         max_iterations: int = MAX_METHOD_ITERATIONS,
+        max_sub_iterations: int = MAX_FIX_SUB_ITERATIONS,
     ) -> MethodRunResult:
         """Runs Tasks 5.3 & 5.4 (up to 3 iterations + per-`[Fact]` pass locking + atomic rollback)."""
         test_file: Path = scaffold_info["file_path"]
@@ -856,14 +1005,82 @@ class BuildAndCoverageAgent:
                     self.logger.warning(f"[FAIL ] `{fn}`{loc_tag}: {one_line}")
                 if len(failed_now) > 3:
                     self.logger.warning(f"[FAIL ] ... and {len(failed_now) - 3} more failing test(s).")
-                self.logger.info(f"[LOCK ] Kept {len(passed_now)} passing, repairing {len(failed_now)} failing.")
 
-                detail = "\n".join(f"- {fn}: {fail_msgs.get(fn, 'assertion failure')}" for fn in sorted(failed_now)[:5])
+                # Sub-iteration: surgically repair each failing method BEFORE giving up & deleting it!
+                still_failed: List[str] = []
+                if max_sub_iterations > 0:
+                    for fn in sorted(failed_now)[:MAX_SUB_REPAIRS_PER_ITER]:
+                        broken_src = injected_src_by_name.get(fn, "")
+                        if not broken_src:
+                            still_failed.append(fn)
+                            continue
+                        err_msg = fail_msgs.get(fn, "assertion failure")
+                        fn_snip, _ = _extract_throwing_source_snippets({fn: err_msg}, test_file)
+                        fixed_ok, fixed_name = self._repair_single_failing_method(
+                            test_file=test_file,
+                            test_fqn=test_fqn,
+                            scaffold_header=scaffold_header,
+                            method_name=fn,
+                            broken_code=broken_src,
+                            initial_error=err_msg,
+                            initial_throwing_snippet=fn_snip or throwing_snippets,
+                            symbol_table=symbol_table,
+                            collisions=collisions,
+                            extra_usings=extra_usings,
+                            max_sub_iterations=max_sub_iterations,
+                        )
+                        if fixed_ok and fixed_name:
+                            if fixed_name not in locked_passing:
+                                locked_passing.append(fixed_name)
+                            if fn in result.removed_failed:
+                                result.removed_failed.remove(fn)
+                            result.locked_passed = list(locked_passing)
+                        else:
+                            still_failed.append(fn)
+                    still_failed.extend(sorted(failed_now)[MAX_SUB_REPAIRS_PER_ITER:])
+                else:
+                    still_failed = sorted(failed_now)
+
+                self.logger.info(
+                    f"[LOCK ] Kept {len(locked_passing)} total passing, "
+                    f"{len(still_failed)} still failing after sub-iteration."
+                )
+
+                if not still_failed:
+                    # Every failing test was rescued! Re-measure coverage immediately so we exit if already >90%.
+                    post_snap: CoverageSnapshot = run_scoped_coverage(
+                        test_csproj=self.test_csproj,
+                        target_assembly=target_cls["assembly"],
+                        target_full_class_name=target_cls["full_name"],
+                        existing_test_fqns=existing_fqns,
+                        autogen_test_fqn=test_fqn,
+                        timeout_sec=scoped_timeout,
+                        output_xml=iter_xml,
+                    )
+                    post_cc = get_class_coverage(post_snap, target_cls["full_name"])
+                    post_rate, post_uncov, post_partials = compute_method_line_coverage(method_info, post_cc)
+                    if post_cc is not None and post_cc.lines_valid > 0:
+                        m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
+                        work_item.uncovered_lines = m_uncov
+                        work_item.partial_branch_lines = m_partials
+                        result.final_line_rate = m_rate
+                        result.uncovered_lines = m_uncov
+                    if m_rate > COVERAGE_TARGET_RATE or not m_uncov:
+                        result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+                        self.logger.info(
+                            f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% after sub-iteration."
+                        )
+                        return result
+                    repair_feedback = None
+                    delta_lines = m_uncov
+                    continue
+
+                detail = "\n".join(f"- {fn}: {fail_msgs.get(fn, 'assertion failure')}" for fn in still_failed[:5])
                 fail_snippets = [
-                    injected_src_by_name[fn] for fn in sorted(failed_now)[:2] if injected_src_by_name.get(fn)
+                    injected_src_by_name[fn] for fn in still_failed[:2] if injected_src_by_name.get(fn)
                 ]
                 repair_feedback = (
-                    f"Locked {len(passed_now)} passing test(s). Fix ONLY the failing test(s):\n{detail}"
+                    f"Locked {len(locked_passing)} passing test(s). Fix ONLY the failing test(s):\n{detail}"
                 )
                 if throwing_snippets:
                     repair_feedback += (

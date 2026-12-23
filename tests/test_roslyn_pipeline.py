@@ -566,7 +566,7 @@ class TestRoslynPipeline(unittest.TestCase):
             with patch.object(gen, "generate_methods", side_effect=seq_methods):
                 with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
                     with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", side_effect=[snap1, snap2]):
-                        res = agent2.process_method(wi, sc, {}, {})
+                        res = agent2.process_method(wi, sc, {}, {}, max_sub_iterations=0)
             self.assertEqual(res.status, "PASS")
             self.assertEqual(res.iterations_used, 2)
             self.assertIn("Add_Pass", res.locked_passed)
@@ -974,6 +974,62 @@ class TestRoslynPipeline(unittest.TestCase):
             )
             self.assertIn("SG|ENT-1|20250101", one_shot)
             self.assertIn("CommonServiceTests.cs", one_shot)
+
+    def test_agent2_sub_iteration_repairs_failing_test_and_locks_it(self):
+        from testgen.roslyn_pipeline.coverage import ClassCoverage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_csproj = root / "Demo.UnitTests.csproj"
+            test_csproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            target_cls = {
+                "assembly": "Demo.BL",
+                "role": "bl",
+                "name": "Calc",
+                "full_name": "Demo.BL.Calc",
+                "global_name": "global::Demo.BL.Calc",
+                "namespace": "Demo.BL",
+                "methods": [],
+                "existing_test_matches": [],
+            }
+            sc = scaffold_target_test_file(test_csproj, target_cls)
+            wi = MethodWorkItem(
+                target_class=target_cls,
+                method={"name": "Add", "start_line": 1, "end_line": 4, "source_code": "public int Add(int a) => a;"},
+                uncovered_lines=[2, 3],
+            )
+            mock_client = CustomModelClient(model_name="Qwen", base_url="https://mock/v1/chat/completions", api_key="tok")
+            gen = TestGeneratorAgent(model_client=mock_client)
+            agent2 = BuildAndCoverageAgent(test_csproj=test_csproj, generator=gen)
+
+            batch1 = [
+                {"name": "Add_Pass", "full_text": "[Fact]\npublic void Add_Pass() { Assert.True(true); }"},
+                {"name": "Add_Fail", "full_text": "[Fact]\npublic void Add_Fail() { Assert.Equal(9, 2); }"},
+            ]
+            fixed_single = {"name": "Add_Fail", "full_text": "[Fact]\npublic void Add_Fail() { Assert.Equal(2, 2); }"}
+            snap1 = CoverageSnapshot(
+                overall_line_rate=0.5, overall_branch_rate=0.5, lines_valid=2, lines_covered=1,
+                branches_valid=2, branches_covered=1, returncode=1,
+                raw_output="Passed Add_Pass\nFailed Add_Fail",
+                classes={"Demo.BL.Calc": ClassCoverage("Demo.BL", "Demo.BL.Calc", "Calc.cs", 0.5, 0.5, 2, 1, [3], {}, {2: 1, 3: 0})},
+            )
+            snap2 = CoverageSnapshot(
+                overall_line_rate=1.0, overall_branch_rate=1.0, lines_valid=2, lines_covered=2,
+                branches_valid=2, branches_covered=2, returncode=0,
+                raw_output="Passed Add_Pass\nPassed Add_Fail",
+                classes={"Demo.BL.Calc": ClassCoverage("Demo.BL", "Demo.BL.Calc", "Calc.cs", 1.0, 1.0, 2, 2, [], {}, {2: 1, 3: 1})},
+            )
+            with patch.object(gen, "generate_methods", side_effect=[batch1, []]):
+                with patch.object(gen, "repair_single_test", return_value=fixed_single) as mock_sub:
+                    with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
+                        with patch.object(agent2, "_fast_test_single_no_build", return_value=(True, "Passed")):
+                            with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", side_effect=[snap1, snap2]):
+                                res = agent2.process_method(wi, sc, {}, {}, max_sub_iterations=2)
+
+            self.assertEqual(mock_sub.call_count, 1)
+            self.assertIn("Add_Pass", res.locked_passed)
+            self.assertIn("Add_Fail", res.locked_passed)
+            self.assertNotIn("Add_Fail", res.removed_failed)
 
 
 if __name__ == "__main__":
