@@ -742,10 +742,27 @@ class BuildAndCoverageAgent:
                 return result
 
             if failed_now:
+                # Minimal 1-line console summary per failure so users see exact reason without log noise
+                for fn in sorted(failed_now)[:3]:
+                    raw_msg = fail_msgs.get(fn, "assertion failure")
+                    one_line = " | ".join(ln.strip() for ln in raw_msg.splitlines() if ln.strip())[:140]
+                    self.logger.warning(f"[FAIL ] `{fn}`: {one_line}")
+                if len(failed_now) > 3:
+                    self.logger.warning(f"[FAIL ] ... and {len(failed_now) - 3} more failing test(s).")
+                self.logger.info(f"[LOCK ] Kept {len(passed_now)} passing, repairing {len(failed_now)} failing.")
+
                 detail = "\n".join(f"- {fn}: {fail_msgs.get(fn, 'assertion failure')}" for fn in sorted(failed_now)[:5])
+                fail_snippets = [
+                    injected_src_by_name[fn] for fn in sorted(failed_now)[:2] if injected_src_by_name.get(fn)
+                ]
                 repair_feedback = (
                     f"Locked {len(passed_now)} passing test(s). Fix ONLY the failing test(s):\n{detail}"
                 )
+                if fail_snippets:
+                    repair_feedback += (
+                        "\n\nFAILING Method Code to FIX directly:\n"
+                        + "\n\n".join(fail_snippets)[:2000]
+                    )
                 delta_lines = None
             else:
                 # Coverage Delta Path (all tests passed, method line-rate <= 0.90)
