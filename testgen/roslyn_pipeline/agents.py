@@ -50,7 +50,8 @@ SINGLE_REPAIR_SYSTEM_PROMPT = (
     "- Pure xUnit Assert.* ONLY (no FluentAssertions/.Should()).\n"
     "- NEVER remove assertions or write Assert.True(true).\n"
     "- NEVER call `_sut()` — `_sut` is a FIELD (`_sut.Method(...)`).\n"
-    "- Initialize nested DTOs/collections and mock non-null returns so the exception/assertion is fixed."
+    "- Initialize nested DTOs/collections and mock non-null returns so the exception/assertion is fixed.\n"
+    "- On Assert.Equal Expected vs Actual mismatches, check <TargetMethodLogic> and either fix the Arrange input to enter the intended branch OR match the actual returned value."
 )
 
 TEST_GENERATOR_SYSTEM_PROMPT = (
@@ -577,6 +578,7 @@ class TestGeneratorAgent:
         error_detail: str,
         throwing_snippet: str = "",
         symbol_hints: str = "",
+        target_method_source: str = "",
     ) -> Optional[Dict[str, Any]]:
         """Runs a tiny, surgical LLM repair call targeting ONE failing/broken `[Fact]`/`[Theory]` method."""
         parts = [
@@ -587,6 +589,10 @@ class TestGeneratorAgent:
         if throwing_snippet:
             parts.append(
                 f"<ProductionCodeWhereThrown>\n```csharp\n{throwing_snippet[:2000]}\n```\n</ProductionCodeWhereThrown>"
+            )
+        elif target_method_source:
+            parts.append(
+                f"<TargetMethodLogic>\n```csharp\n{target_method_source.strip()[:2800]}\n```\n</TargetMethodLogic>"
             )
         if symbol_hints:
             parts.append(f"<RoslynSignatures>\n{symbol_hints[:2500]}\n</RoslynSignatures>")
@@ -772,6 +778,7 @@ class BuildAndCoverageAgent:
         symbol_table: Dict[str, Dict[str, Any]],
         collisions: Dict[str, List[str]],
         extra_usings: List[str],
+        target_method_source: str = "",
         max_sub_iterations: int = MAX_FIX_SUB_ITERATIONS,
     ) -> Tuple[bool, Optional[str], str]:
         """
@@ -800,6 +807,7 @@ class BuildAndCoverageAgent:
                     error_detail=cur_err,
                     throwing_snippet=cur_throw,
                     symbol_hints=sym_hints,
+                    target_method_source=target_method_source,
                 )
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
@@ -823,6 +831,7 @@ class BuildAndCoverageAgent:
                 write_text_resilient(test_file, pre_text, encoding=pre_enc)
                 cur_code = candidate.get("full_text") or cur_code
                 cur_err = "Compile errors:\n" + "\n".join(cs_errs[:10])
+                self.logger.warning(f"[SUB-FIX] sub-attempt {sub_iter}/{max_sub_iterations} compile failed ({_summarize_cs_errors(cs_errs)})")
                 continue
 
             test_ok, test_out = self._fast_test_single_no_build(test_fqn, ins_name)
@@ -835,6 +844,11 @@ class BuildAndCoverageAgent:
             cur_err = "Runtime failure:\n" + " | ".join(
                 ln.strip() for ln in test_out.splitlines() if ln.strip()
             )[-900:]
+            brief_rt = next(
+                (ln.strip()[:100] for ln in test_out.splitlines() if any(k in ln for k in ("Assert.", "Expected:", "Actual:", "Exception"))),
+                "assertion/runtime failure",
+            )
+            self.logger.warning(f"[SUB-FIX] sub-attempt {sub_iter}/{max_sub_iterations} failed ({brief_rt})")
             snips, _ = _extract_throwing_source_snippets({ins_name: test_out}, test_file)
             if snips:
                 cur_throw = snips
@@ -1059,6 +1073,7 @@ class BuildAndCoverageAgent:
                             symbol_table=symbol_table,
                             collisions=collisions,
                             extra_usings=extra_usings,
+                            target_method_source=method_info.get("source_code", ""),
                             max_sub_iterations=max_sub_iterations,
                         )
                         if fixed_ok and fixed_name:
