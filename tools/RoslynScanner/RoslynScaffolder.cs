@@ -122,6 +122,11 @@ namespace RoslynScanner
             return string.IsNullOrEmpty(clean) ? "arg" : clean;
         }
 
+        private static string AsNullableType(string type)
+        {
+            return type.EndsWith("?", StringComparison.Ordinal) ? type : type + "?";
+        }
+
         private static WiringSpec BuildWiring(IndexedCtorParam p)
         {
             string rawName = RawIdent(p.Name);
@@ -139,14 +144,14 @@ namespace RoslynScanner
                         $"var {rawName}Options = new DbContextOptionsBuilder<{pType}>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;",
                         $"{fieldBase} = new {pType}({rawName}Options);"
                     },
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}",
                     DisposeStmt: $"{fieldBase}.Dispose();"
                 ),
                 "configuration" => new WiringSpec(
                     FieldDecls: new List<string> { "private readonly Dictionary<string, string?> _configData = new();" },
                     CtorInits: new List<string>(),
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? new ConfigurationBuilder().AddInMemoryCollection(_configData).Build()",
                     DisposeStmt: null
                 ),
@@ -160,21 +165,21 @@ namespace RoslynScanner
                     {
                         $"{fieldBase}Mock.Setup(x => x.Value).Returns(() => {fieldBase}Value);"
                     },
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}Mock.Object",
                     DisposeStmt: null
                 ),
                 "options" => new WiringSpec(
                     FieldDecls: new List<string> { $"private readonly {inner} {fieldBase}Value = new();" },
                     CtorInits: new List<string>(),
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? global::Microsoft.Extensions.Options.Options.Create({fieldBase}Value)",
                     DisposeStmt: null
                 ),
                 "logger" => new WiringSpec(
                     FieldDecls: new List<string> { $"private readonly Mock<{pType}> {fieldBase}Mock = new();" },
                     CtorInits: new List<string>(),
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}Mock.Object",
                     DisposeStmt: null
                 ),
@@ -190,7 +195,7 @@ namespace RoslynScanner
                         "_httpClient = new global::System.Net.Http.HttpClient(_httpMessageHandlerMock.Object) { BaseAddress = new Uri(\"https://localhost/\") };",
                         $"{fieldBase}Mock.Setup(x => x.CreateClient(It.IsAny<string>())).Returns(_httpClient);"
                     },
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}Mock.Object",
                     DisposeStmt: "_httpClient.Dispose();"
                 ),
@@ -204,14 +209,14 @@ namespace RoslynScanner
                     {
                         "_httpClient = new global::System.Net.Http.HttpClient(_httpMessageHandlerMock.Object) { BaseAddress = new Uri(\"https://localhost/\") };"
                     },
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? _httpClient",
                     DisposeStmt: "_httpClient.Dispose();"
                 ),
                 "interface" or "virtual_abstract" => new WiringSpec(
                     FieldDecls: new List<string> { $"private readonly Mock<{pType}> {fieldBase}Mock = new();" },
                     CtorInits: new List<string>(),
-                    OverrideParam: $"{pType}? {pName} = null",
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? {fieldBase}Mock.Object",
                     DisposeStmt: null
                 ),
@@ -450,7 +455,11 @@ namespace RoslynScanner
             var verifyTree = CSharpSyntaxTree.ParseText(fullCode);
             var syntaxErrors = verifyTree.GetDiagnostics()
                 .Where(d => d.Severity == DiagnosticSeverity.Error)
-                .Select(d => $"{d.Id}: {d.GetMessage()}")
+                .Select(d =>
+                {
+                    var line = d.Location.GetLineSpan().StartLinePosition;
+                    return $"Line {line.Line + 1}, column {line.Character + 1}: {d.Id}: {d.GetMessage()}";
+                })
                 .ToList();
 
             string outPath = Path.GetFullPath(spec.OutputPath);

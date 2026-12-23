@@ -65,7 +65,8 @@ def scaffold_target_test_file(
 
     if res.get("syntax_errors"):
         raise RuntimeError(
-            f"Roslyn scaffold produced syntax errors for {test_class_name}: {res['syntax_errors']}"
+            f"Roslyn scaffold produced syntax errors for {test_class_name} at {res.get('output_path') or out_path}: "
+            f"{res['syntax_errors']}"
         )
 
     is_static = bool(target_class.get("is_static"))
