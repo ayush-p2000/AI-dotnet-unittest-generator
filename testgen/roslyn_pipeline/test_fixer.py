@@ -702,18 +702,21 @@ def fix_failing_tests(
             method_text=target_m.get("full_text") or "",
             method_name=case.method_name,
         )
+        from dataclasses import replace as _dc_replace
+        from testgen.roslyn_pipeline.agents import _auto_fix_common_syntax_slips
+
+        cur_case = case
+        cur_method_source = target_m["full_text"]
         retry_err: Optional[str] = None
         fixed = False
         attempts = 0
         last_reason = ""
 
-        from testgen.roslyn_pipeline.agents import _auto_fix_common_syntax_slips
-
         for attempt in range(1, MAX_FIX_RETRIES + 1):
             attempts = attempt
             sys_p, user_p = build_fix_prompt(
-                case=case,
-                method_source=target_m["full_text"],
+                case=cur_case,
+                method_source=cur_method_source,
                 class_header=header,
                 retry_error=retry_err,
                 target_method_logic=target_logic,
@@ -770,9 +773,12 @@ def fix_failing_tests(
                 fixed = True
                 break
 
-            # Roll back before retry or exit
+            # Roll back file on disk, but advance prompt state to the latest attempt + its actual error
+            # so multi-step fixes (e.g. Assert.Single fixed -> Assert.Null vs "0000") finish cleanly!
             write_text_resilient(case.test_file, original_text, encoding=encoding)
-            retry_err = msg
+            cur_method_source = picked["full_text"]
+            cur_case = _dc_replace(case, error_message=msg, stack_trace="")
+            retry_err = None
             last_reason = msg
 
         if fixed:

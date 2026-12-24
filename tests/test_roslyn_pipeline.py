@@ -1325,6 +1325,61 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("PASS (>80%)", md_text)
             self.assertNotIn(">90%", md_text)
 
+    def test_fixer_advances_prompt_to_latest_attempt_on_multi_step_failure(self):
+        from testgen.roslyn_pipeline.test_fixer import FailingTestCase, fix_failing_tests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_csproj = root / "App.UnitTests.csproj"
+            test_csproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            test_file = root / "SvcTests.cs"
+            test_file.write_text(
+                "using Xunit;\n"
+                "public class SvcTests {\n"
+                "    [Fact]\n"
+                "    public void Check_Header() {\n"
+                "        Assert.Single(new int[0]);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            case = FailingTestCase(
+                full_test_name="App.UnitTests.SvcTests.Check_Header",
+                class_fqn="App.UnitTests.SvcTests",
+                method_name="Check_Header",
+                error_message="Assert.Single() Failure: The collection was empty",
+                test_file=test_file,
+                test_line=5,
+            )
+            seen_prompts = []
+
+            def fake_generate(system_prompt, user_prompt, **kwargs):
+                seen_prompts.append(user_prompt)
+                if len(seen_prompts) == 1:
+                    return ModelResponse(
+                        content="```csharp\n[Fact]\npublic void Check_Header() { Assert.Null(\"0000\"); }\n```",
+                        model="mock",
+                    )
+                return ModelResponse(
+                    content="```csharp\n[Fact]\npublic void Check_Header() { Assert.Equal(\"0000\", \"0000\"); }\n```",
+                    model="mock",
+                )
+
+            mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+            with patch.object(mock_client, "generate", side_effect=fake_generate):
+                with patch(
+                    "testgen.roslyn_pipeline.test_fixer._build_and_test_single",
+                    side_effect=[(False, 'TEST ERROR: Assert.Null() Failure | Expected: null | Actual: "0000"'), (True, "PASS")],
+                ):
+                    results = fix_failing_tests(test_csproj, model_client=mock_client, cases=[case])
+
+            self.assertEqual(results[0].status, "FIXED")
+            self.assertEqual(results[0].attempts, 2)
+            # Attempt 2 must see Attempt 1's Assert.Null code AND the new "0000" error (not stale Assert.Single!)
+            self.assertIn('Assert.Null("0000")', seen_prompts[1])
+            self.assertIn('Actual: "0000"', seen_prompts[1])
+            self.assertNotIn("Assert.Single", seen_prompts[1])
+
 
 if __name__ == "__main__":
     unittest.main()
