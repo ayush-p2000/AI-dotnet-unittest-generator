@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from testgen.logger import get_logger
 from testgen.roslyn_pipeline.indexer import (
     inject_methods_roslyn,
     list_test_methods_roslyn,
@@ -29,7 +30,7 @@ def _compute_test_class_and_path(
     cls_name = target_class["name"]
     ns = target_class.get("namespace") or ""
     if cls_name in duplicate_class_names and ns:
-        prefix = re.sub(r"[^A-Za-z0-9_]", "_", ns.split(".")[-1])
+        prefix = re.sub(r"[^A-Za-z0-9_]", "_", ns)
         test_class_name = f"{prefix}_{cls_name}_AutoGenTests"
     else:
         test_class_name = f"{cls_name}_AutoGenTests"
@@ -122,4 +123,9 @@ def inject_methods_at_anchor(
     if not snippets:
         return []
     res = inject_methods_roslyn(test_file, snippets, extra_usings=extra_usings)
+    if res.get("syntax_errors"):
+        get_logger().warning(
+            f"[SCAFFOLD] Skipped injection into {test_file.name}: {res['syntax_errors'][:3]}"
+        )
+        return []
     return list(res.get("inserted_names") or [])

@@ -1586,13 +1586,21 @@ namespace RoslynScanner
             {
                 return ("primitive", null, false, $"default({t.ToDisplayString(GlobalFormat)})");
             }
-            if (t.Name is "Guid")
+            if (norm == "System.Guid")
             {
-                return ("primitive", null, false, "Guid.NewGuid()");
+                return ("primitive", null, false, "global::System.Guid.NewGuid()");
             }
-            if (t.Name is "DateTime")
+            if (norm == "System.DateTime")
             {
-                return ("primitive", null, false, "new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)");
+                return ("primitive", null, false, "new global::System.DateTime(2026, 1, 1, 0, 0, 0, global::System.DateTimeKind.Utc)");
+            }
+            if (norm == "System.DateTimeOffset")
+            {
+                return ("primitive", null, false, "new global::System.DateTimeOffset(2026, 1, 1, 0, 0, 0, global::System.TimeSpan.Zero)");
+            }
+            if (norm == "System.TimeSpan")
+            {
+                return ("primitive", null, false, "global::System.TimeSpan.Zero");
             }
             return ("concrete", null, false, $"default({t.ToDisplayString(GlobalFormat)})!");
         }
@@ -1649,7 +1657,7 @@ namespace RoslynScanner
                 IsAbstract = sym.IsAbstract,
                 IsSealed = sym.IsSealed,
                 IsStatic = sym.IsStatic,
-                IsDbContext = sym.TypeKind == TypeKind.Class && (sym.Name.EndsWith("DbContext") || InheritsFrom(sym, "DbContext")),
+                IsDbContext = sym.TypeKind == TypeKind.Class && !sym.IsAbstract && (sym.Name.EndsWith("DbContext") || InheritsFrom(sym, "DbContext")),
                 IsController = sym.TypeKind == TypeKind.Class && (InheritsFrom(sym, "ControllerBase") || InheritsFrom(sym, "Controller"))
             };
 
@@ -1673,7 +1681,7 @@ namespace RoslynScanner
             }
 
             // Include inherited base-class public properties (skipping System.Object) so DTOs like
-            // `RISCheckRedeemReq : BaseRequest` never lose base properties such as `RequestHeader`.
+            // `DerivedRequest : BaseRequest` never lose base properties such as `RequestHeader`.
             var seenProps = new HashSet<string>(StringComparer.Ordinal);
             var seenFields = new HashSet<string>(StringComparer.Ordinal);
             for (INamedTypeSymbol? cur = sym; cur != null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)

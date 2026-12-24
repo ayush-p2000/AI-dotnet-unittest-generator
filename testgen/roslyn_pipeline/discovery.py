@@ -196,8 +196,8 @@ def discover_repo_projects(root_dir: Path) -> RepoScanResult:
 def derive_solution_root(test_csproj: Path, repo_root: Path) -> Path:
     """
     Derives the logical parent folder for a selected test `.csproj`.
-    E.g. `...\\RIMSPVWebService\\RIMSPVWebService.UnitTests\\RIMSPVWebService.UnitTests.csproj`
-    -> `...\\RIMSPVWebService` (never escaping above `repo_root`).
+    E.g. `...\\FooService\\FooService.UnitTests\\FooService.UnitTests.csproj`
+    -> `...\\FooService` (never escaping above `repo_root`).
     """
     repo_root = Path(repo_root).resolve()
     parent = Path(test_csproj).resolve().parent

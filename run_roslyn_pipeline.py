@@ -347,7 +347,11 @@ def main() -> None:
 
         if not args.dry_run:
             generator = TestGeneratorAgent(model_client=CustomModelClient())
-            critic = BuildAndCoverageAgent(test_csproj=pf.test_csproj, generator=generator)
+            critic = BuildAndCoverageAgent(
+                test_csproj=pf.test_csproj,
+                generator=generator,
+                coverage_target_rate=target_rate,
+            )
 
             for idx, target in enumerate(class_queue, 1):
                 full_name = target["full_name"]
@@ -386,6 +390,7 @@ def main() -> None:
                     test_file=str(cls_res.test_file),
                     uncovered_lines=cls_res.uncovered_lines,
                     blockers=blockers,
+                    min_rate=target_rate,
                 )
         else:
             for target in class_queue:
@@ -414,6 +419,7 @@ def main() -> None:
             final_snapshot=final_snap,
             checkpoint=checkpoint,
             threshold_exit_code=gate_rc,
+            coverage_target=args.coverage_target,
         )
         logger.info(f"[REPORT] md={paths['markdown']} json={paths['json']}")
 

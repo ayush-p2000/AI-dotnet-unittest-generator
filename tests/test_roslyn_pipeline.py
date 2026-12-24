@@ -1254,6 +1254,76 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn('_configData["hostUrl"] = "https://localhost";', updated)
             self.assertNotIn("_configData.Add(", updated)
 
+    def test_general_audit_guards_scaffolder_reporter_and_preflight_flex(self):
+        from testgen.roslyn_pipeline.scaffolder import _compute_test_class_and_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_csproj = root / "App.UnitTests.csproj"
+            test_csproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+
+            # 1. Duplicate class names in different parent namespaces ending in `.Services` stay collision-free
+            cls_a, path_a, _ = _compute_test_class_and_path(
+                test_csproj, {"name": "OrderService", "namespace": "App.ModuleA.Services"}, {"OrderService"}
+            )
+            cls_b, path_b, _ = _compute_test_class_and_path(
+                test_csproj, {"name": "OrderService", "namespace": "App.ModuleB.Services"}, {"OrderService"}
+            )
+            self.assertNotEqual(cls_a, cls_b)
+            self.assertNotEqual(path_a, path_b)
+
+            # 2. inject_methods_at_anchor returns [] when Roslyn reports syntax errors (no ghost locks)
+            target = root / "Dummy_AutoGenTests.cs"
+            target.write_text("public class Dummy_AutoGenTests { // === AGENT_METHODS_ANCHOR ===\n}\n", encoding="utf-8")
+            with patch(
+                "testgen.roslyn_pipeline.scaffolder.inject_methods_roslyn",
+                return_value={"inserted_names": ["Ghost"], "syntax_errors": ["CS1002: ; expected"]},
+            ):
+                self.assertEqual(inject_methods_at_anchor(target, [{"full_text": "[Fact] public void Ghost() { }"}]), [])
+
+            # 3. Flex package verification accepts coverlet.msbuild even when coverlet.collector is absent
+            fake_cache = root / "cache"
+            pkgs = {
+                "xunit": "2.9.3",
+                "xunit.runner.visualstudio": "2.8.2",
+                "Moq": "4.20.72",
+                "coverlet.msbuild": "6.0.4",
+            }
+            assets_libs = {}
+            refs_xml = []
+            for nm, ver in pkgs.items():
+                refs_xml.append(f'<PackageReference Include="{nm}" Version="{ver}" />')
+                assets_libs[f"{nm}/{ver}"] = {"type": "package"}
+                (fake_cache / nm.lower() / ver).mkdir(parents=True, exist_ok=True)
+            test_csproj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>' + "".join(refs_xml) + "</ItemGroup></Project>",
+                encoding="utf-8",
+            )
+            (root / "obj").mkdir(exist_ok=True)
+            (root / "obj" / "project.assets.json").write_text(
+                json.dumps({"packageFolders": {str(fake_cache): {}}, "libraries": assets_libs}),
+                encoding="utf-8",
+            )
+            flex = verify_locked_packages_offline(test_csproj, strict_locked=False)
+            self.assertEqual(flex["coverlet.msbuild"], "6.0.4")
+
+            # 4. Reporter respects custom coverage_target (e.g. 80%)
+            cp = PipelineCheckpoint(root / "state.json")
+            cp.record_class("App.Svc", "App", "bl", 0.5, 0.85, 0.8, 0, 2, str(target), [10], [], min_rate=0.80)
+            self.assertEqual(cp.data["classes"]["App.Svc"]["status"], "PASS")
+            snap = CoverageSnapshot(0.85, 0.80, 20, 17, 10, 8, {}, None)
+            out_paths = generate_coverage_reports(
+                root / "reports",
+                {"target_classes": [{"full_name": "App.Svc", "assembly": "App", "role": "bl", "existing_test_matches": []}], "coverage_assemblies": ["App"], "excluded_assemblies": []},
+                snap,
+                snap,
+                cp,
+                coverage_target=80.0,
+            )
+            md_text = out_paths["markdown"].read_text(encoding="utf-8")
+            self.assertIn("PASS (>80%)", md_text)
+            self.assertNotIn(">90%", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()

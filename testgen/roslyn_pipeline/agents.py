@@ -1,16 +1,16 @@
 """
-Phase 5: Context-Window-Safe Two-Agent Loop (Qwen 122B-A10B)
-============================================================
+Phase 5: Context-Window-Safe Two-Agent Loop
+===========================================
 Reuses the existing UNMODIFIED `CustomModelClient` from `testgen.model_client`.
 
 - Task 5.1: Minimal branch-annotated context slicer (~2,500–4,000 tokens max)
-- Task 5.2: Agent 1 — `TestGeneratorAgent` (pure xUnit + Moq 4.20.72 + EF InMemory,
+- Task 5.2: Agent 1 — `TestGeneratorAgent` (pure xUnit + Moq + EF InMemory,
   STRICTLY forbidding FluentAssertions, wrappers, and DbContext mocks)
 - Task 5.3: Agent 2 — `BuildAndCoverageAgent` with fast `dotnet build --no-restore`
-  compile check, cumulative scoped `dotnet test --no-restore --no-build` (45s timeout),
+  compile check, cumulative scoped `dotnet test --no-restore --no-build`,
   and per-`[Fact]` pass locking & salvaging via Roslyn AST
-- Task 5.4: Up-to-3-iterations repair & coverage delta loop + atomic rollback guard
-- Task 5.5: Class-level >90% verification & top-up pass
+- Task 5.4: Iterative repair, coverage-gain gate & atomic rollback guard
+- Task 5.5: Class-level target verification & top-up pass
 """
 
 import re
@@ -34,7 +34,7 @@ from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn, remove_te
 from testgen.roslyn_pipeline.scaffolder import inject_methods_at_anchor
 
 MAX_HELPER_LINES = 180
-MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (well under 24K env budget & 262K Qwen hard limit)
+MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (conservative budget across OpenAI-compatible models)
 MAX_DEP_TYPES = 48
 MAX_METHOD_ITERATIONS = 5
 MAX_CONSECUTIVE_NO_GAIN = 2
@@ -89,7 +89,7 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
 )
 
 
-_STACK_FRAME_FILE_RE = re.compile(r"\bin\s+([A-Za-z]:\\[^:\r\n]+\.cs):line\s+(\d+)")
+_STACK_FRAME_FILE_RE = re.compile(r"\bin\s+((?:[A-Za-z]:\\|/)[^:\r\n]+\.cs):line\s+(\d+)")
 
 
 def _extract_throwing_source_snippets(
@@ -98,7 +98,7 @@ def _extract_throwing_source_snippets(
     radius: int = 10,
 ) -> Tuple[str, Dict[str, str]]:
     """
-    Reads `±radius` lines around each throwing production `*.cs:line N` frame so Qwen sees the
+    Reads `±radius` lines around each throwing production `*.cs:line N` frame so the LLM sees the
     EXACT null dereference or `Substring(..., -1)` line directly instead of guessing.
     Returns `(combined_snippet_block, {method_name: short_loc_label})`.
     """
@@ -730,7 +730,7 @@ def build_method_prompt(
 
 class TestGeneratorAgent:
     """
-    Agent 1: Uses the EXISTING unmodified `CustomModelClient` (Qwen 122B-A10B config)
+    Agent 1: Uses the EXISTING unmodified `CustomModelClient`
     to generate pure xUnit `[Fact]`/`[Theory]` methods only.
     """
 
@@ -868,11 +868,15 @@ class TestGeneratorAgent:
         if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
             return None
         if picked.get("name") != method_name:
-            picked = dict(picked)
-            picked["full_text"] = re.sub(
-                rf"\b{re.escape(picked['name'])}\b", method_name, picked["full_text"], count=1
-            )
-            picked["name"] = method_name
+            old_nm = picked["name"]
+            decl_pat = re.compile(rf"(\b(?:void|Task(?:<[^>]+>)?|ValueTask(?:<[^>]+>)?)\s+){re.escape(old_nm)}(\s*\()")
+            updated_txt, count = decl_pat.subn(rf"\1{method_name}\2", picked["full_text"], count=1)
+            if count == 1:
+                picked = dict(picked)
+                picked["full_text"] = updated_txt
+                picked["name"] = method_name
+            else:
+                return None
         return _auto_fix_common_syntax_slips(picked)
 
 
@@ -998,9 +1002,15 @@ class BuildAndCoverageAgent:
     per-`[Fact]` pass locking, atomic Roslyn rollback, and class-level >90% top-up.
     """
 
-    def __init__(self, test_csproj: Path, generator: TestGeneratorAgent):
+    def __init__(
+        self,
+        test_csproj: Path,
+        generator: TestGeneratorAgent,
+        coverage_target_rate: float = COVERAGE_TARGET_RATE,
+    ):
         self.test_csproj = Path(test_csproj).resolve()
         self.generator = generator
+        self.coverage_target_rate = float(coverage_target_rate)
         self.logger = get_logger()
         # Cross-method & cross-class memory so solved bugs (like delimiter/mock/null traps) never repeat
         self.repo_lessons: List[str] = []
@@ -1074,7 +1084,11 @@ class BuildAndCoverageAgent:
                 cur_err = "Previous reply had no valid pure-xUnit [Fact]/[Theory] method with real assertions."
                 continue
 
-            inserted = inject_methods_at_anchor(test_file, [candidate], extra_usings=extra_usings)
+            cand_usings = list(dict.fromkeys(
+                list(extra_usings)
+                + _resolve_missing_usings_from_code([candidate], [], symbol_table, collisions)
+            ))
+            inserted = inject_methods_at_anchor(test_file, [candidate], extra_usings=cand_usings)
             if not inserted:
                 write_text_resilient(test_file, pre_text, encoding=pre_enc)
                 continue
@@ -1166,6 +1180,13 @@ class BuildAndCoverageAgent:
             if example_code and cls_key and cls_key not in self.class_verified_examples:
                 self.class_verified_examples[cls_key] = example_code
 
+        # Track exact file snapshot from the start / last verified clean build so rollback
+        # NEVER deletes `CreateSut`, `Dispose`, or earlier methods' passing tests.
+        init_bytes = test_file.read_bytes() if test_file.is_file() else b""
+        init_enc = "utf-8-sig" if init_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
+        last_clean_enc = init_enc
+        last_clean_text = init_bytes.decode(init_enc, errors="ignore")
+
         for iteration in range(1, max_iterations + 1):
             result.iterations_used = iteration
             pre_rate = result.final_line_rate
@@ -1212,8 +1233,17 @@ class BuildAndCoverageAgent:
             pre_inject_enc = "utf-8-sig" if pre_inject_bom else "utf-8"
             pre_inject_text = pre_inject_bytes.decode(pre_inject_enc, errors="ignore")
 
-            injected_names = inject_methods_at_anchor(test_file, generated_methods, extra_usings=extra_usings)
-            injected_src_by_name = {m["name"]: (m.get("full_text") or "") for m in generated_methods}
+            valid_for_inject = [m for m in generated_methods if m.get("full_text")]
+            injected_names = inject_methods_at_anchor(test_file, valid_for_inject, extra_usings=extra_usings)
+            if not injected_names:
+                self.logger.warning(f"[SALVAGE] Roslyn rejected injected batch for `{method_info['name']}` (syntax error); retrying.")
+                repair_feedback = "Previous C# methods had syntax errors and could not be inserted. Return clean, complete [Fact]/[Theory] methods."
+                continue
+            # Zip against `valid_for_inject` so deduplicated names (e.g. `Foo_2`) keep their exact source code!
+            injected_src_by_name = {
+                ins_name: (m.get("full_text") or "")
+                for ins_name, m in zip(injected_names, valid_for_inject)
+            }
 
             # Step A: Fast Compile Check (`dotnet build --no-restore`)
             build_ok, build_out = self._fast_build_no_restore()
@@ -1351,8 +1381,8 @@ class BuildAndCoverageAgent:
             result.final_line_rate = m_rate
             result.uncovered_lines = m_uncov
 
-            # Immediate Success Exit: build ok, tests pass, method line-rate > 0.90
-            if not failed_now and m_rate > COVERAGE_TARGET_RATE:
+            # Immediate Success Exit: build ok, tests pass, method line-rate > target
+            if not failed_now and m_rate > self.coverage_target_rate:
                 result.status = "PASS"
                 self.logger.info(
                     f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% line coverage "
@@ -1456,7 +1486,7 @@ class BuildAndCoverageAgent:
                         post_newly_covered = sorted(pre_uncov_set - set(post_uncov)) if pre_uncov_set else []
                         post_made_gain = bool(post_newly_covered) or (not pre_uncov_set and post_rate > pre_rate)
 
-                        if post_rate > COVERAGE_TARGET_RATE:
+                        if post_rate > self.coverage_target_rate:
                             for l_txt, ex_code in pending_lessons:
                                 _commit_lesson(l_txt, ex_code)
                             m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
@@ -1504,6 +1534,9 @@ class BuildAndCoverageAgent:
                         work_item.partial_branch_lines = m_partials
                         result.final_line_rate = m_rate
                         result.uncovered_lines = m_uncov
+                        cur_bytes = test_file.read_bytes() if test_file.is_file() else b""
+                        last_clean_enc = "utf-8-sig" if cur_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
+                        last_clean_text = cur_bytes.decode(last_clean_enc, errors="ignore")
                         self.logger.info(
                             f"[GAIN ] +{len(post_newly_covered)} new line(s) covered after sub-fix "
                             f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov)} unhit left)."
@@ -1513,7 +1546,7 @@ class BuildAndCoverageAgent:
                             _commit_lesson(l_txt, ex_code)
 
                     if not m_uncov:
-                        result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+                        result.status = "PASS" if m_rate > self.coverage_target_rate else "BELOW_TARGET"
                         return result
                     repair_feedback = None
                     delta_lines = m_uncov
@@ -1597,6 +1630,9 @@ class BuildAndCoverageAgent:
                     continue
 
                 consecutive_no_gain = 0
+                cur_bytes = test_file.read_bytes() if test_file.is_file() else b""
+                last_clean_enc = "utf-8-sig" if cur_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
+                last_clean_text = cur_bytes.decode(last_clean_enc, errors="ignore")
                 repair_feedback = None
                 delta_lines = m_uncov if m_uncov else None
                 if newly_covered or m_rate > pre_rate:
@@ -1610,25 +1646,17 @@ class BuildAndCoverageAgent:
                         f"(method cov={m_rate*100:.1f}%, {len(delta_lines)} unhit line(s) left)."
                     )
                 if not delta_lines:
-                    result.status = "PASS" if m_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+                    result.status = "PASS" if m_rate > self.coverage_target_rate else "BELOW_TARGET"
                     return result
 
-        # Atomic Rollback Guard: confirm final file still compiles cleanly
+        # Atomic Rollback Guard: restore exact last verified clean snapshot (preserves CreateSut, Dispose, & earlier methods!)
         build_ok, _ = self._fast_build_no_restore()
         if not build_ok:
-            self.logger.warning(f"[ROLLBACK] Final build broken after 3 iterations on `{method_info['name']}`; ensuring clean compile.")
-            if result.locked_passed:
-                # Keep only previously verified passing methods
-                parsed = parse_test_methods_roslyn(test_file.read_text(encoding="utf-8-sig", errors="ignore"))
-                keep_set = set(result.locked_passed)
-                extra = {
-                    m["name"] for m in (parsed.get("methods") or [])
-                    if m["name"] not in keep_set and not m["name"].startswith("Constructor_When")
-                }
-                if extra:
-                    remove_test_methods_roslyn(test_file, extra)
+            self.logger.warning(f"[ROLLBACK] Final build broken after iterations on `{method_info['name']}`; restoring last clean file snapshot.")
+            if last_clean_text:
+                write_text_resilient(test_file, last_clean_text, encoding=last_clean_enc)
 
-        result.status = "PASS" if result.final_line_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+        result.status = "PASS" if result.final_line_rate > self.coverage_target_rate else "BELOW_TARGET"
         return result
 
     def process_class(
@@ -1667,8 +1695,14 @@ class BuildAndCoverageAgent:
             )
             cls_res.method_results.append(m_res)
             cls_res.new_tests_added += len(m_res.locked_passed)
+            if m_res.status == "BLOCKED":
+                self.logger.warning(
+                    f"[SCAFFOLD BLOCKER] Skipping remaining methods in `{target_class['name']}` (test constructor cannot run)."
+                )
+                cls_res.status = "BLOCKED"
+                return cls_res
 
-        # Task 5.5: Class-level >90% verification & top-up pass
+        # Task 5.5: Class-level target verification & top-up pass
         scoped_timeout = parse_float_env(["DOTNET_SCOPED_TEST_TIMEOUT"], 60.0)
         cls_snap = run_scoped_coverage(
             test_csproj=self.test_csproj,
@@ -1684,7 +1718,7 @@ class BuildAndCoverageAgent:
             cls_res.final_branch_rate = cls_snap.overall_branch_rate
             cls_res.uncovered_lines = cc.uncovered_lines
 
-        if cls_res.final_line_rate <= COVERAGE_TARGET_RATE and work_items:
+        if cls_res.final_line_rate <= self.coverage_target_rate and work_items:
             # Select top 1-2 methods with most remaining unhit lines (skipping pure static blockers)
             top_candidates = [
                 wi for wi in work_items
@@ -1695,7 +1729,7 @@ class BuildAndCoverageAgent:
                 cls_res.top_up_executed = True
                 self.logger.info(
                     f"[TOP-UP] Pushing `{target_class['name']}.{wi.method['name']}` "
-                    f"({len(wi.uncovered_lines)} unhit lines left) toward >90%..."
+                    f"({len(wi.uncovered_lines)} unhit lines left) toward >{self.coverage_target_rate*100:.0f}%..."
                 )
                 extra_res = self.process_method(
                     work_item=wi,
@@ -1721,5 +1755,5 @@ class BuildAndCoverageAgent:
                 cls_res.final_branch_rate = cls_snap2.overall_branch_rate
                 cls_res.uncovered_lines = cc2.uncovered_lines
 
-        cls_res.status = "PASS" if cls_res.final_line_rate > COVERAGE_TARGET_RATE else "BELOW_TARGET"
+        cls_res.status = "PASS" if cls_res.final_line_rate > self.coverage_target_rate else "BELOW_TARGET"
         return cls_res

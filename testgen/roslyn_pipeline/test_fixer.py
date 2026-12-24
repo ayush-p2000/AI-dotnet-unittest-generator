@@ -60,7 +60,7 @@ _ENV_BLOCKER_PATTERNS = (
     re.compile(r"Could not load file or assembly", re.IGNORECASE),
 )
 
-_STACK_FILE_LINE_RE = re.compile(r"\bin\s+([A-Za-z]:\\[^:\r\n]+\.cs):line\s+(\d+)")
+_STACK_FILE_LINE_RE = re.compile(r"\bin\s+((?:[A-Za-z]:\\|/)[^:\r\n]+\.cs):line\s+(\d+)")
 _CONSOLE_FAIL_RE = re.compile(r"^\s*([A-Za-z_][\w.]+)\.([A-Za-z_][\w`]+)(?:\([^)]*\))?\s+\[FAIL\]\s*$")
 _TESTERROR_RE = re.compile(
     r"error\s+TESTERROR:\s*([A-Za-z_][\w.]+)\.([A-Za-z_][\w`]+)(?:\([^)]*\))?\s*(?:\([^)]*\))?:\s*(.*)"
@@ -375,13 +375,17 @@ def _find_target_method_source(
     if not test_csproj:
         return ""
     m_call = re.search(r"_sut\s*\.\s*([A-Z][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(", method_text or "")
-    called_name = m_call.group(1) if m_call else (method_name.split("_", 1)[0] if "_" in method_name else "")
-    if not called_name:
-        return ""
+    called_name = m_call.group(1) if m_call else ""
 
     short_cls = class_fqn.rsplit(".", 1)[-1]
     target_cls_name = re.sub(r"(?:_AutoGenTests|AdditionalTests|Tests?)$", "", short_cls)
-    if not target_cls_name:
+    if not called_name and target_cls_name:
+        m_static = re.search(rf"\b{re.escape(target_cls_name)}\s*\.\s*([A-Z][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(", method_text or "")
+        if m_static:
+            called_name = m_static.group(1)
+    if not called_name and "_" in method_name:
+        called_name = method_name.split("_", 1)[0]
+    if not called_name or not target_cls_name:
         return ""
 
     # Search sibling project directories referenced by test_csproj
@@ -425,12 +429,26 @@ def _restore_missing_test_attrs(original_method_text: str, candidate: Dict) -> D
     if candidate.get("has_test_attr"):
         return candidate
     orig_attrs: List[str] = []
+    bracket_depth = 0
+    attr_buf: List[str] = []
     for raw_ln in (original_method_text or "").splitlines():
         st = raw_ln.strip()
-        if not st:
+        if not st or st.startswith("//"):
             continue
-        if st.startswith("[") and st.endswith("]"):
-            orig_attrs.append(st)
+        if bracket_depth > 0:
+            attr_buf.append(st)
+            bracket_depth += st.count("[") - st.count("]")
+            if bracket_depth <= 0:
+                orig_attrs.append("\n".join(attr_buf))
+                attr_buf = []
+                bracket_depth = 0
+        elif st.startswith("["):
+            bracket_depth = st.count("[") - st.count("]")
+            if bracket_depth <= 0:
+                orig_attrs.append(st)
+                bracket_depth = 0
+            else:
+                attr_buf = [st]
         elif orig_attrs:
             break
     if not orig_attrs:
@@ -669,12 +687,15 @@ def fix_failing_tests(
             picked = _restore_missing_test_attrs(target_m["full_text"], picked)
             # Auto-heal trivial weak-model slips (`_sut().`, `_configData.Add(k, v)`)
             picked = _auto_fix_common_syntax_slips(picked)
-            # If the model returned 1 method and slightly altered its name, restore original name
+            # If the model returned 1 method and slightly altered its name, restore original declaration name safely
             if len(cands) == 1 and picked.get("name") and picked.get("name") != case.method_name:
                 old_nm = picked["name"]
-                picked = dict(picked)
-                picked["full_text"] = re.sub(rf"\b{re.escape(old_nm)}\b", case.method_name, picked["full_text"], count=1)
-                picked["name"] = case.method_name
+                decl_pat = re.compile(rf"(\b(?:void|Task(?:<[^>]+>)?|ValueTask(?:<[^>]+>)?)\s+){re.escape(old_nm)}(\s*\()")
+                updated_txt, count = decl_pat.subn(rf"\1{case.method_name}\2", picked["full_text"], count=1)
+                if count == 1:
+                    picked = dict(picked)
+                    picked["full_text"] = updated_txt
+                    picked["name"] = case.method_name
 
             val_err = _validate_fixed_method(case.method_name, picked)
             if val_err:

@@ -63,6 +63,7 @@ class PipelineCheckpoint:
         test_file: str,
         uncovered_lines: List[int],
         blockers: List[str],
+        min_rate: float = 0.90,
     ) -> None:
         self.data["classes"][full_class_name] = {
             "assembly": assembly,
@@ -75,7 +76,7 @@ class PipelineCheckpoint:
             "test_file": test_file,
             "uncovered_lines": uncovered_lines,
             "blockers": blockers,
-            "status": "PASS" if final_line_rate > 0.90 else "BELOW_TARGET",
+            "status": "PASS" if final_line_rate > min_rate else "BELOW_TARGET",
             "done": True,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -102,7 +103,7 @@ def classify_class_blockers(target_class: Dict[str, Any], uncovered_lines: List[
             reasons.append(f"Static dependency call ({sb})")
 
     if not reasons:
-        reasons.append("Max 3 retries exhausted (check unmockable concrete/sealed dependencies or complex branch guards)")
+        reasons.append("Max iterations exhausted (check unmockable concrete/sealed dependencies, static calls, or complex branch guards)")
     return list(dict.fromkeys(reasons))[:10]
 
 
@@ -113,17 +114,20 @@ def generate_coverage_reports(
     final_snapshot: Optional[CoverageSnapshot],
     checkpoint: PipelineCheckpoint,
     threshold_exit_code: Optional[int] = None,
+    coverage_target: float = COVERAGE_GATE_PCT,
 ) -> Dict[str, Path]:
     """Generates both `coverage-report.json` and `coverage-report.md`."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    target_rate = float(coverage_target) / 100.0
+    target_label = f"{coverage_target:g}%"
 
     final_snap = final_snapshot or baseline_snapshot
     base_line_pct = round(baseline_snapshot.overall_line_rate * 100.0, 2)
     base_branch_pct = round(baseline_snapshot.overall_branch_rate * 100.0, 2)
     final_line_pct = round(final_snap.overall_line_rate * 100.0, 2)
     final_branch_pct = round(final_snap.overall_branch_rate * 100.0, 2)
-    gate_passed = final_snap.overall_line_rate > 0.90
+    gate_passed = final_snap.overall_line_rate > target_rate
 
     rows: List[Dict[str, Any]] = []
     blockers: List[Dict[str, Any]] = []
@@ -143,7 +147,7 @@ def generate_coverage_reports(
 
         existing_cnt = sum(len(m.get("test_methods") or []) for m in (target.get("existing_test_matches") or []))
         new_cnt = int(cp.get("new_tests_added", 0))
-        status = "PASS (>90%)" if fin_r > 0.90 else "BELOW 90%"
+        status = f"PASS (>{target_label})" if fin_r > target_rate else f"BELOW {target_label}"
 
         rows.append({
             "assembly": asm,
@@ -156,7 +160,7 @@ def generate_coverage_reports(
             "status": status,
         })
 
-        if fin_r <= 0.90 and uncov:
+        if fin_r <= target_rate and uncov:
             if cp.get("blockers"):
                 reasons = list(cp["blockers"])
             elif final_snapshot is None and not cp:
@@ -186,7 +190,7 @@ def generate_coverage_reports(
             "line_delta_pct": round(final_line_pct - base_line_pct, 2),
             "baseline_branch_pct": base_branch_pct,
             "final_branch_pct": final_branch_pct,
-            "gate_status": "PASS (>90%)" if gate_passed else "BELOW 90%",
+            "gate_status": f"PASS (>{target_label})" if gate_passed else f"BELOW {target_label}",
             "threshold_exit_code": threshold_exit_code,
         },
         "classes": rows,
@@ -208,7 +212,7 @@ def generate_coverage_reports(
         "",
         "## Per-Class Breakdown",
         "",
-        "| Assembly | Class | Baseline Line % | Final Line % | Existing Tests | New Tests Added | >90% Gate |",
+        f"| Assembly | Class | Baseline Line % | Final Line % | Existing Tests | New Tests Added | >{target_label} Gate |",
         "|---|---|---:|---:|---:|---:|---|",
     ]
     for r in rows:
@@ -224,7 +228,7 @@ def generate_coverage_reports(
             for rc in b["root_causes"]:
                 md.append(f"  - Root cause: {rc}")
     else:
-        md.append("No blockers — all targeted BL & API classes exceeded the >90% line coverage target.")
+        md.append(f"No blockers — all targeted BL & API classes exceeded the >{target_label} line coverage target.")
 
     md.extend(["", "## Exemptions (Skipped Boilerplate / Inaccessible Internal Types)", ""])
     exemptions = report_data["exemptions"]

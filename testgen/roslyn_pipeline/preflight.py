@@ -21,7 +21,7 @@ from testgen.dotnet import get_dotnet_cmd, run_subprocess_safe, write_text_resil
 from testgen.logger import get_logger
 from testgen.model_client import parse_float_env
 
-# Locked Test Stack from RIMSPVWebService.UnitTests.csproj (no auto-detection needed)
+# Optional strict baseline package pin set (use --flex-packages for any .NET 10 repo)
 LOCKED_TEST_PACKAGES: Dict[str, str] = {
     "xunit": "2.9.2",
     "xunit.runner.visualstudio": "2.8.2",
@@ -270,8 +270,20 @@ def verify_locked_packages_offline(
         )
 
     check_items = required.items() if strict_locked else [
-        (k, "") for k in ("xunit", "xunit.runner.visualstudio", "Moq", "coverlet.collector")
+        (k, "") for k in ("xunit", "xunit.runner.visualstudio", "Moq")
     ]
+    if not strict_locked:
+        # Accept either coverlet.collector OR coverlet.msbuild in flex mode
+        has_collector_ref = "coverlet.collector" in csproj_pkgs
+        has_msbuild_ref = "coverlet.msbuild" in csproj_pkgs
+        if has_collector_ref:
+            check_items.append(("coverlet.collector", ""))
+        elif has_msbuild_ref:
+            check_items.append(("coverlet.msbuild", ""))
+        else:
+            missing_issues.append(
+                f"No coverage collector referenced in `{test_csproj.name}` (need `coverlet.collector` or `coverlet.msbuild`)."
+            )
 
     for pkg_name, req_ver in check_items:
         pkg_l = pkg_name.lower()
