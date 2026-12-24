@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 from testgen.author import extract_csharp_code
 from testgen.dotnet import get_dotnet_cmd, run_subprocess_safe, write_text_resilient
-from testgen.logger import get_logger
+from testgen.logger import get_logger, log_model_interaction
 from testgen.model_client import CustomModelClient, ModelRateLimitError
 from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn
 
@@ -804,25 +804,64 @@ def fix_failing_tests(
                 retry_error=retry_err,
                 target_method_logic=target_logic,
             )
+            target_label = f"{case.class_fqn.rsplit('.', 1)[-1]}.{case.method_name}"
+            attempt_label = f"{attempt}/{MAX_FIX_RETRIES}"
             try:
                 resp = client.generate(system_prompt=sys_p, user_prompt=user_p, response_contract="method_tests")
             except ModelRateLimitError:
+                log_model_interaction(
+                    agent="FIXER",
+                    target=target_label,
+                    system_prompt=sys_p,
+                    user_prompt=user_p,
+                    raw_response="",
+                    outcome="error:rate_limit",
+                    attempt=attempt_label,
+                    error="ModelRateLimitError",
+                )
                 write_text_resilient(case.test_file, original_text, encoding=encoding)
                 raise
             except Exception as exc:
+                log_model_interaction(
+                    agent="FIXER",
+                    target=target_label,
+                    system_prompt=sys_p,
+                    user_prompt=user_p,
+                    raw_response="",
+                    outcome="error:exception",
+                    attempt=attempt_label,
+                    error=str(exc),
+                )
                 last_reason = f"LLM error: {exc}"
                 break
 
-            code = _restore_redacted_csharp_tokens(extract_csharp_code(resp.content))
+            raw_content = resp.content or ""
+            code = _restore_redacted_csharp_tokens(extract_csharp_code(raw_content))
             cand_parsed = parse_test_methods_roslyn(code) if code.strip() else {"methods": []}
             cands = cand_parsed.get("methods") or []
             if not cands:
+                outcome_f = "empty:blank_content" if not raw_content.strip() else ("empty:no_code_block" if not code.strip() else "empty:roslyn_0_methods")
+                log_model_interaction(
+                    agent="FIXER",
+                    target=target_label,
+                    system_prompt=sys_p,
+                    user_prompt=user_p,
+                    raw_response=raw_content,
+                    outcome=outcome_f,
+                    model=resp.model,
+                    elapsed_sec=resp.elapsed_sec,
+                    finish_reason=resp.finish_reason,
+                    usage=resp.usage,
+                    attempt=attempt_label,
+                )
                 retry_err = f"Expected 1 method named `{case.method_name}`, got 0 valid C# methods."
                 last_reason = retry_err
                 continue
 
-            # If multiple methods returned (e.g. helper + test), pick the matching test method instead of aborting
-            picked = next((m for m in cands if m.get("name") == case.method_name), cands[0])
+            # If multiple methods returned (e.g. helper + test), prefer matching name, then test-attributed method
+            picked = next((m for m in cands if m.get("name") == case.method_name), None) or next(
+                (m for m in cands if m.get("has_test_attr")), cands[0]
+            )
             # Auto-restore omitted [Fact]/[Theory]/[InlineData] attributes from original method
             picked = _restore_missing_test_attrs(target_m["full_text"], picked)
             # Auto-heal trivial weak-model slips (`_sut().`, `_configData.Add(k, v)`)
@@ -839,6 +878,19 @@ def fix_failing_tests(
 
             val_err = _validate_fixed_method(case.method_name, picked, original_source=target_m["full_text"])
             if val_err:
+                log_model_interaction(
+                    agent="FIXER",
+                    target=target_label,
+                    system_prompt=sys_p,
+                    user_prompt=user_p,
+                    raw_response=raw_content,
+                    outcome=f"rejected:{val_err}",
+                    model=resp.model,
+                    elapsed_sec=resp.elapsed_sec,
+                    finish_reason=resp.finish_reason,
+                    usage=resp.usage,
+                    attempt=attempt_label,
+                )
                 retry_err = f"Validation rejected output: {val_err}. Keep `{case.method_name}`, its attributes, and real assertions."
                 last_reason = val_err
                 continue
@@ -851,6 +903,19 @@ def fix_failing_tests(
             )
             write_text_resilient(case.test_file, patched, encoding=encoding)
             ok, msg = _build_and_test_single(test_csproj, case.class_fqn, case.method_name)
+            log_model_interaction(
+                agent="FIXER",
+                target=target_label,
+                system_prompt=sys_p,
+                user_prompt=user_p,
+                raw_response=raw_content,
+                outcome="ok:fixed" if ok else f"failed_verify:{msg[:160]}",
+                model=resp.model,
+                elapsed_sec=resp.elapsed_sec,
+                finish_reason=resp.finish_reason,
+                usage=resp.usage,
+                attempt=attempt_label,
+            )
             if ok:
                 logger.info(f"[FIXER] [{idx}/{len(failing)}] FIXED `{case.method_name}` (attempt {attempt}/{MAX_FIX_RETRIES})")
                 fixed = True

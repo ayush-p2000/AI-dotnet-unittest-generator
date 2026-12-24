@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from testgen.author import extract_csharp_code
 from testgen.dotnet import get_dotnet_cmd, run_subprocess_safe, write_text_resilient
-from testgen.logger import get_logger
+from testgen.logger import get_logger, log_model_interaction
 from testgen.model_client import CustomModelClient, ModelNotConfiguredError, ModelRateLimitError, parse_float_env
 from testgen.roslyn_pipeline.coverage import (
     CoverageSnapshot,
@@ -38,6 +38,7 @@ MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (conservative budget across OpenAI-com
 MAX_DEP_TYPES = 48
 MAX_METHOD_ITERATIONS = 5
 MAX_CONSECUTIVE_NO_GAIN = 2
+MAX_CONSECUTIVE_EMPTY = 2
 MAX_FIX_SUB_ITERATIONS = 2
 MAX_SUB_REPAIRS_PER_ITER = 4
 COVERAGE_TARGET_RATE = 0.90
@@ -841,6 +842,7 @@ class TestGeneratorAgent:
         learned_lessons: Optional[List[str]] = None,
         verified_passing_example: str = "",
         blocker_code_snippets: str = "",
+        iteration_label: str = "",
     ) -> List[Dict[str, Any]]:
         """Calls `CustomModelClient.generate` and parses individual methods via Roslyn AST."""
         sys_prompt, user_prompt = build_method_prompt(
@@ -855,39 +857,114 @@ class TestGeneratorAgent:
             verified_passing_example=verified_passing_example,
             blocker_code_snippets=blocker_code_snippets,
         )
+        cls_name = work_item.target_class.get("name") or ""
+        m_name = work_item.method.get("name") or ""
+        target_label = f"{cls_name}.{m_name}" if cls_name else m_name
 
-        resp = self.model_client.generate(
-            system_prompt=sys_prompt,
-            user_prompt=user_prompt,
-            response_contract="method_tests",
-        )
-        raw_code = _restore_redacted_csharp_tokens(extract_csharp_code(resp.content))
+        try:
+            resp = self.model_client.generate(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                response_contract="method_tests",
+            )
+        except Exception as exc:
+            log_model_interaction(
+                agent="AGENT_1",
+                target=target_label,
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                raw_response="",
+                outcome="error:exception",
+                attempt=iteration_label,
+                error=str(exc),
+            )
+            raise
+
+        raw_content = resp.content or ""
+        raw_code = _restore_redacted_csharp_tokens(extract_csharp_code(raw_content))
         if not raw_code.strip():
+            outcome = "empty:blank_content" if not raw_content.strip() else "empty:no_code_block"
+            log_model_interaction(
+                agent="AGENT_1",
+                target=target_label,
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                raw_response=raw_content,
+                outcome=outcome,
+                model=resp.model,
+                elapsed_sec=resp.elapsed_sec,
+                finish_reason=resp.finish_reason,
+                usage=resp.usage,
+                attempt=iteration_label,
+            )
+            preview = re.sub(r"\s+", " ", raw_content.strip())[:160]
+            self.logger.warning(
+                f"[AGENT 1] `{target_label}` returned 0 valid methods "
+                f"({outcome} | elapsed={resp.elapsed_sec:.1f}s | finish={resp.finish_reason} | "
+                f"usage={resp.usage} | chars={len(raw_content)} | preview={preview!r})"
+            )
             return []
 
         method_src = work_item.method.get("source_code") or ""
         parsed = parse_test_methods_roslyn(raw_code)
+        parsed_methods = parsed.get("methods") or []
         valid_methods: List[Dict[str, Any]] = []
-        for m in parsed.get("methods") or []:
+        reject_tags: List[str] = []
+        for m in parsed_methods:
             if not m.get("has_test_attr"):
+                reject_tags.append("no_test_attr")
                 continue
             if m.get("uses_fluent_assertions"):
+                reject_tags.append("fluent")
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden FluentAssertions/.Should() usage).")
                 continue
             if m.get("uses_dbcontext_mock"):
+                reject_tags.append("dbcontext")
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden DbContext/DbSet Moq setup).")
                 continue
             m_text = m.get("full_text") or ""
             if _TRIVIAL_ASSERT_RE.search(m_text):
+                reject_tags.append("trivial_assert")
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (trivial placeholder assertion).")
                 continue
             dodge_hit = _detect_crash_dodge(m_text, target_source=method_src)
             if dodge_hit:
+                reject_tags.append(f"crash_dodge:{dodge_hit}")
                 self.logger.warning(
                     f"[AGENT 1] Rejected `{m['name']}` (crash-dodging {dodge_hit})."
                 )
                 continue
             valid_methods.append(_auto_fix_common_syntax_slips(m))
+
+        if not parsed_methods:
+            outcome = "empty:roslyn_0_methods"
+        elif not valid_methods:
+            outcome = f"empty:all_rejected({','.join(dict.fromkeys(reject_tags))})"
+        elif reject_tags:
+            outcome = f"ok:{len(valid_methods)}(rejected:{len(reject_tags)})"
+        else:
+            outcome = f"ok:{len(valid_methods)}"
+
+        log_model_interaction(
+            agent="AGENT_1",
+            target=target_label,
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+            raw_response=raw_content,
+            outcome=outcome,
+            model=resp.model,
+            elapsed_sec=resp.elapsed_sec,
+            finish_reason=resp.finish_reason,
+            usage=resp.usage,
+            attempt=iteration_label,
+        )
+        if not valid_methods:
+            preview = re.sub(r"\s+", " ", raw_content.strip())[:160]
+            self.logger.warning(
+                f"[AGENT 1] `{target_label}` returned 0 valid methods "
+                f"({outcome} | elapsed={resp.elapsed_sec:.1f}s | finish={resp.finish_reason} | "
+                f"usage={resp.usage} | chars={len(raw_content)} | preview={preview!r})"
+            )
         return valid_methods
 
     def repair_single_test(
@@ -936,13 +1013,46 @@ class TestGeneratorAgent:
         if symbol_hints:
             parts.append(f"<RoslynSignatures>\n{symbol_hints[:2500]}\n</RoslynSignatures>")
 
-        resp = self.model_client.generate(
-            system_prompt=SINGLE_REPAIR_SYSTEM_PROMPT,
-            user_prompt="\n\n".join(parts),
-            response_contract="method_tests",
-        )
-        raw_code = _restore_redacted_csharp_tokens(extract_csharp_code(resp.content))
+        user_prompt_str = "\n\n".join(parts)
+        try:
+            resp = self.model_client.generate(
+                system_prompt=SINGLE_REPAIR_SYSTEM_PROMPT,
+                user_prompt=user_prompt_str,
+                response_contract="method_tests",
+            )
+        except Exception as exc:
+            log_model_interaction(
+                agent="SUB_FIX",
+                target=method_name,
+                system_prompt=SINGLE_REPAIR_SYSTEM_PROMPT,
+                user_prompt=user_prompt_str,
+                raw_response="",
+                outcome="error:exception",
+                error=str(exc),
+            )
+            raise
+
+        raw_content = resp.content or ""
+        raw_code = _restore_redacted_csharp_tokens(extract_csharp_code(raw_content))
+
+        def _record_sub_fix(outcome_str: str) -> None:
+            log_model_interaction(
+                agent="SUB_FIX",
+                target=method_name,
+                system_prompt=SINGLE_REPAIR_SYSTEM_PROMPT,
+                user_prompt=user_prompt_str,
+                raw_response=raw_content,
+                outcome=outcome_str,
+                model=resp.model,
+                elapsed_sec=resp.elapsed_sec,
+                finish_reason=resp.finish_reason,
+                usage=resp.usage,
+            )
+
         if not raw_code.strip():
+            outcome_s = "empty:blank_content" if not raw_content.strip() else "empty:no_code_block"
+            _record_sub_fix(outcome_s)
+            self.logger.warning(f"[SUB-FIX] `{method_name}` returned empty response ({outcome_s} | elapsed={resp.elapsed_sec:.1f}s | finish={resp.finish_reason}).")
             return None
         parsed = parse_test_methods_roslyn(raw_code)
         cands = [
@@ -950,8 +1060,12 @@ class TestGeneratorAgent:
             if not m.get("uses_fluent_assertions") and not m.get("uses_dbcontext_mock")
         ]
         if not cands:
+            _record_sub_fix("empty:roslyn_0_methods")
+            self.logger.warning(f"[SUB-FIX] `{method_name}` returned 0 parseable methods (elapsed={resp.elapsed_sec:.1f}s | finish={resp.finish_reason}).")
             return None
-        picked = next((m for m in cands if m.get("name") == method_name), cands[0])
+        picked = next((m for m in cands if m.get("name") == method_name), None) or next(
+            (m for m in cands if m.get("has_test_attr")), cands[0]
+        )
         # Auto-restore missing [Fact]/[Theory] attributes from original broken_code if omitted by weak model
         if not picked.get("has_test_attr"):
             orig_attrs = [
@@ -963,18 +1077,22 @@ class TestGeneratorAgent:
                 picked["full_text"] = "\n".join(orig_attrs) + "\n" + (picked.get("full_text") or "").lstrip()
                 picked["has_test_attr"] = True
             else:
+                _record_sub_fix("rejected:missing_test_attr")
                 return None
         body = picked.get("full_text") or ""
         if _TRIVIAL_ASSERT_RE.search(body):
+            _record_sub_fix("rejected:trivial_assert")
             if reject_reason_out is not None:
                 reject_reason_out.append("Placeholder assertions like `Assert.True(true)` or `Assert.True(1 == 1)` are forbidden; keep real assertions.")
             return None
         if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Any)?(?:Async)?\s*<)", body):
+            _record_sub_fix("rejected:assertions_removed")
             if reject_reason_out is not None:
                 reject_reason_out.append("Assertions were removed; keep real xUnit `Assert.*` checks.")
             return None
         dodge_hit = _detect_crash_dodge(body, target_source=target_method_source, original_test_source=broken_code or "")
         if dodge_hit:
+            _record_sub_fix(f"rejected:crash_dodge({dodge_hit})")
             if reject_reason_out is not None:
                 reject_reason_out.append(
                     f"Do NOT dodge the crash with `{dodge_hit}`! "
@@ -990,7 +1108,9 @@ class TestGeneratorAgent:
                 picked["full_text"] = updated_txt
                 picked["name"] = method_name
             else:
+                _record_sub_fix(f"rejected:renamed_to_{old_nm}")
                 return None
+        _record_sub_fix(f"ok:{picked['name']}")
         return _auto_fix_common_syntax_slips(picked)
 
 
@@ -1290,6 +1410,7 @@ class BuildAndCoverageAgent:
         delta_lines: Optional[List[int]] = list(work_item.uncovered_lines) if work_item.uncovered_lines else None
         locked_passing: List[str] = []
         consecutive_no_gain = 0
+        consecutive_empty = 0
         last_compile_sig = ""
         consecutive_same_compile = 0
         last_runtime_fail_sig = ""
@@ -1359,6 +1480,7 @@ class BuildAndCoverageAgent:
                     learned_lessons=learned_lessons,
                     verified_passing_example=verified_passing_example,
                     blocker_code_snippets=blocker_snippets,
+                    iteration_label=f"{iteration}/{max_iterations}",
                 )
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
@@ -1368,8 +1490,16 @@ class BuildAndCoverageAgent:
                 continue
 
             if not generated_methods:
-                repair_feedback = "No valid pure-xUnit `[Fact]`/`[Theory]` methods were returned. Return ONLY valid methods without FluentAssertions or DbContext mocks."
+                consecutive_empty += 1
+                if consecutive_empty >= MAX_CONSECUTIVE_EMPTY:
+                    self.logger.warning(
+                        f"[SKIP ] `{target_cls['name']}.{method_info['name']}` — "
+                        f"{consecutive_empty} consecutive empty/unparseable Agent 1 responses; moving to next method."
+                    )
+                    break
+                repair_feedback = "No valid pure-xUnit `[Fact]`/`[Theory]` methods were returned. Return ONLY valid `[Fact]`/`[Theory]` methods inside ONE ```csharp ... ``` block without FluentAssertions, DbContext mocks, or `...` placeholders."
                 continue
+            consecutive_empty = 0
 
             # Resolve exact non-colliding namespaces from method refs AND generated test code
             extra_usings = _resolve_missing_usings_from_code(

@@ -1527,6 +1527,64 @@ class TestRoslynPipeline(unittest.TestCase):
             cand = {"name": "T", "has_test_attr": True, "uses_fluent_assertions": False, "full_text": body}
             self.assertIsNotNone(_validate_fixed_method("T", cand, original_source=orig), body)
 
+    def test_interaction_log_and_consecutive_empty_breaker(self):
+        import testgen.logger as tg_log
+        from testgen.logger import get_current_interaction_log_file, setup_logger
+
+        orig_logs_dir = tg_log._active_logs_dir
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td)
+            try:
+                setup_logger(session_name="roslyn_test", custom_log_dir=log_dir)
+                ilog = get_current_interaction_log_file()
+                self.assertIsNotNone(ilog)
+                self.assertIn("_interactions_", ilog.name)
+
+                mock_client = CustomModelClient(model_name="mock-m", base_url="https://mock/v1/chat/completions", api_key="SUPER_SECRET_KEY_123")
+                gen = TestGeneratorAgent(model_client=mock_client)
+                target_cls = {
+                    "global_name": "global::Demo.Svc",
+                    "full_name": "Demo.Svc",
+                    "name": "Svc",
+                    "existing_test_matches": [],
+                }
+                wi = MethodWorkItem(
+                    target_class=target_cls,
+                    method={"name": "Run", "start_line": 1, "end_line": 5, "source_code": "public void Run() {}"},
+                    uncovered_lines=[2, 3],
+                )
+                test_file = log_dir / "Svc_AutoGenTests.cs"
+                test_file.write_text("public class Svc_AutoGenTests { }\n", encoding="utf-8")
+                scaffold_info = {"file_path": test_file, "test_class_fqn": "Demo.Svc_AutoGenTests", "scaffold_header": "hdr"}
+
+                agent2 = BuildAndCoverageAgent(
+                    test_csproj=log_dir / "Demo.UnitTests.csproj",
+                    generator=gen,
+                )
+                with (
+                    patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")),
+                    patch.object(
+                        mock_client,
+                        "generate",
+                        return_value=ModelResponse(content="no code fence here", model="mock-m", finish_reason="length", usage={"completion_tokens": 9000}, elapsed_sec=101.2),
+                    ),
+                ):
+                    res = agent2.process_method(wi, scaffold_info, {}, {}, max_iterations=5)
+
+                # Stops after 2 consecutive empty/unparseable responses instead of burning all 5
+                self.assertEqual(res.iterations_used, 2)
+                ilog_text = ilog.read_text(encoding="utf-8")
+                self.assertIn("AGENT=AGENT_1 TARGET=Svc.Run ATTEMPT=1/5", ilog_text)
+                self.assertIn("FINISH_REASON=length", ilog_text)
+                self.assertIn("OUTCOME=empty:roslyn_0_methods", ilog_text)
+                self.assertIn("MODEL RESPONSE", ilog_text)
+                self.assertIn("no code fence here", ilog_text)
+                self.assertNotIn("SUPER_SECRET_KEY_123", ilog_text)
+            finally:
+                # Release temp log file handle before TemporaryDirectory cleanup on Windows
+                tg_log._active_logs_dir = orig_logs_dir
+                setup_logger(session_name="testgen")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
 
 _logger: Optional[logging.Logger] = None
 _log_file_path: Optional[Path] = None
+_interaction_log_file_path: Optional[Path] = None
 _audit_dir: Optional[Path] = None
 _active_logs_dir: Optional[Path] = None
 _current_session_name: str = "testgen"
@@ -93,7 +94,7 @@ def setup_logger(
     custom_log_dir: Optional[Path] = None,
 ) -> logging.Logger:
     """Initializes the compact console + timestamped file logger."""
-    global _logger, _log_file_path, _current_session_name, _active_logs_dir
+    global _logger, _log_file_path, _interaction_log_file_path, _current_session_name, _active_logs_dir
 
     _current_session_name = session_name
     if custom_log_dir is not None and _is_dir_writable(custom_log_dir):
@@ -103,6 +104,7 @@ def setup_logger(
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     sanitized_session = re.sub(r'[\\/\s]+', "_", session_name)
     _log_file_path = logs_dir / f"{sanitized_session}_{timestamp}.log"
+    _interaction_log_file_path = logs_dir / f"{sanitized_session}_interactions_{timestamp}.log"
 
     logger = logging.getLogger("testgen")
     logger.setLevel(log_level)
@@ -132,7 +134,10 @@ def setup_logger(
 
     _logger = logger
     audit_dir = get_audit_directory(sanitized_session)
-    logger.info(f"session={session_name} log={_log_file_path} audit={audit_dir}")
+    logger.info(
+        f"session={session_name} log={_log_file_path} "
+        f"interactions={_interaction_log_file_path} audit={audit_dir}"
+    )
     return logger
 
 
@@ -145,6 +150,63 @@ def get_logger() -> logging.Logger:
 
 def get_current_log_file() -> Optional[Path]:
     return _log_file_path
+
+
+def get_current_interaction_log_file() -> Optional[Path]:
+    return _interaction_log_file_path
+
+
+def log_model_interaction(
+    agent: str,
+    target: str,
+    system_prompt: str,
+    user_prompt: str,
+    raw_response: str,
+    outcome: str,
+    model: str = "",
+    elapsed_sec: float = 0.0,
+    finish_reason: Optional[str] = None,
+    usage: Optional[Dict[str, Optional[int]]] = None,
+    attempt: str = "",
+    error: str = "",
+) -> Optional[Path]:
+    """
+    Appends a full, human-readable model <-> agent interaction record to a dedicated
+    `*_interactions_*.log` file beside the main session log (never logs API keys/headers).
+    """
+    global _interaction_log_file_path
+    try:
+        if _interaction_log_file_path is None:
+            logs_dir = get_logs_directory()
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            sanitized_session = re.sub(r'[\\/\s]+', "_", _current_session_name)
+            _interaction_log_file_path = logs_dir / f"{sanitized_session}_interactions_{timestamp}.log"
+        _interaction_log_file_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        usage_str = json.dumps(usage, sort_keys=True) if usage is not None else "null"
+        header = (
+            f"{'=' * 80}\n"
+            f"[{ts}] AGENT={agent} TARGET={target}"
+            + (f" ATTEMPT={attempt}" if attempt else "")
+            + "\n"
+            f"MODEL={model or 'unknown'} ELAPSED={elapsed_sec:.2f}s "
+            f"FINISH_REASON={finish_reason or 'null'} USAGE={usage_str}\n"
+            f"PROMPT_CHARS={len(system_prompt or '') + len(user_prompt or '')} "
+            f"RESPONSE_CHARS={len(raw_response or '')} OUTCOME={outcome}\n"
+        )
+        if error:
+            header += f"ERROR={error}\n"
+        entry = (
+            header
+            + f"{'-' * 34} SYSTEM PROMPT {'-' * 33}\n{(system_prompt or '').rstrip()}\n"
+            + f"{'-' * 35} USER PROMPT {'-' * 34}\n{(user_prompt or '').rstrip()}\n"
+            + f"{'-' * 34} MODEL RESPONSE {'-' * 32}\n{(raw_response or '').rstrip()}\n\n"
+        )
+        with _interaction_log_file_path.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(entry)
+        return _interaction_log_file_path
+    except Exception:
+        return None
 
 
 def format_line_ranges(lines: List[int]) -> str:
