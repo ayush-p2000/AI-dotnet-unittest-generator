@@ -72,6 +72,7 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "- NEVER call `_configData.Add(key, val)` — ALWAYS use indexer assignment `_configData[key] = val;`.\n"
     "- NEVER invent property, method, constructor, or type names not shown in `<DependencySignatures>` or `<TargetMethod>`.\n"
     "- NEVER invent status/code strings (e.g. \"Passed\", \"Error\", \"Success\", \"0000\") unless that EXACT literal appears in `<TargetMethod>` or helpers.\n"
+    "- NEVER dodge a runtime crash by wrapping the call in `Assert.Throws<ArgumentOutOfRangeException>`, `Assert.Throws<NullReferenceException>`, or `Assert.Throws<IndexOutOfRangeException>` (unless `<TargetMethod>` explicitly throws that exception)!\n"
     "- NEVER mock `DbContext`, `DbSet<T>`, extension methods (`ILogger.Log*`, `IMemoryCache.GetOrCreate*`), or non-virtual concrete methods.\n"
     "\n"
     "MANDATORY RULES:\n"
@@ -92,8 +93,16 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
 
 _STACK_FRAME_FILE_RE = re.compile(r"\bin\s+((?:[A-Za-z]:\\|/)[^:\r\n]+\.cs):line\s+(\d+)")
 _CRASH_DODGE_THROWS_RE = re.compile(
-    r"Assert\.Throws(?:Async)?<\s*(?:global::)?(?:System\.)?(?:ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException)\b"
+    r"Assert\.Throws(?:Async)?<\s*(?:global::)?(?:System\.)?(ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException)\b"
 )
+_REDACTED_GLOBAL_RE = re.compile(r"\bglobal\s*<IP_ADDRESS>\s*(?=[A-Za-z_])")
+
+
+def _restore_redacted_csharp_tokens(code: str) -> str:
+    """Restores C# `global::` alias qualifiers rewritten to `<IP_ADDRESS>` by IPv6/DLP-scrubbing gateways."""
+    if not code or "<IP_ADDRESS>" not in code:
+        return code
+    return _REDACTED_GLOBAL_RE.sub("global::", code)
 
 
 def _extract_throwing_source_snippets(
@@ -783,10 +792,11 @@ class TestGeneratorAgent:
             user_prompt=user_prompt,
             response_contract="method_tests",
         )
-        raw_code = extract_csharp_code(resp.content)
+        raw_code = _restore_redacted_csharp_tokens(extract_csharp_code(resp.content))
         if not raw_code.strip():
             return []
 
+        method_src = work_item.method.get("source_code") or ""
         parsed = parse_test_methods_roslyn(raw_code)
         valid_methods: List[Dict[str, Any]] = []
         for m in parsed.get("methods") or []:
@@ -798,9 +808,18 @@ class TestGeneratorAgent:
             if m.get("uses_dbcontext_mock"):
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden DbContext/DbSet Moq setup).")
                 continue
-            if re.search(r"Assert\.True\s*\(\s*true\s*\)", m.get("full_text") or ""):
+            m_text = m.get("full_text") or ""
+            if re.search(r"Assert\.True\s*\(\s*true\s*\)", m_text):
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (placeholder Assert.True(true)).")
                 continue
+            crash_m = _CRASH_DODGE_THROWS_RE.search(m_text)
+            if crash_m:
+                exc_name = crash_m.group(1)
+                if not re.search(rf"\bthrow\s+new\s+(?:global::)?(?:System\.)?{re.escape(exc_name)}\b", method_src):
+                    self.logger.warning(
+                        f"[AGENT 1] Rejected `{m['name']}` (crash-dodging Assert.Throws<{exc_name}>)."
+                    )
+                    continue
             valid_methods.append(_auto_fix_common_syntax_slips(m))
         return valid_methods
 
@@ -855,7 +874,7 @@ class TestGeneratorAgent:
             user_prompt="\n\n".join(parts),
             response_contract="method_tests",
         )
-        raw_code = extract_csharp_code(resp.content)
+        raw_code = _restore_redacted_csharp_tokens(extract_csharp_code(resp.content))
         if not raw_code.strip():
             return None
         parsed = parse_test_methods_roslyn(raw_code)

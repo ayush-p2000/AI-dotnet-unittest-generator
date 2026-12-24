@@ -1440,6 +1440,58 @@ class TestRoslynPipeline(unittest.TestCase):
         self.assertIn("<KnownRuntimePitfalls>", prompt)
         self.assertIn("IndexOf('_')", prompt)
 
+    def test_restore_redacted_global_and_agent1_crash_dodge_filter(self):
+        from testgen.roslyn_pipeline.agents import _restore_redacted_csharp_tokens
+
+        self.assertEqual(
+            _restore_redacted_csharp_tokens(
+                'var r = new global<IP_ADDRESS> Demo.Api.Req(); var s = "keep <IP_ADDRESS> here"; var t = global<IP_ADDRESS>System.Guid.Empty;'
+            ),
+            'var r = new global::Demo.Api.Req(); var s = "keep <IP_ADDRESS> here"; var t = global::System.Guid.Empty;',
+        )
+
+        mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+        gen = TestGeneratorAgent(model_client=mock_client)
+        target_cls = {"global_name": "global::Demo.Svc", "name": "Svc", "existing_test_matches": []}
+
+        # Rejects crash-dodging Assert.Throws<NullReferenceException> during generate_methods,
+        # while restoring global<IP_ADDRESS> on the valid method
+        wi_normal = MethodWorkItem(target_class=target_cls, method={"name": "Calc", "start_line": 1, "end_line": 5, "source_code": "public int Calc(string s) => s.Length;"})
+        with patch.object(
+            mock_client,
+            "generate",
+            return_value=ModelResponse(
+                content=(
+                    "```csharp\n"
+                    "[Fact]\n"
+                    "public void Calc_Dodge() { Assert.Throws<NullReferenceException>(() => _sut.Calc(null!)); }\n"
+                    "[Fact]\n"
+                    "public void Calc_Valid() { var x = new global<IP_ADDRESS> System.Text.StringBuilder(); Assert.NotNull(x); }\n"
+                    "```"
+                ),
+                model="mock",
+            ),
+        ):
+            methods = gen.generate_methods("hdr", wi_normal, {}, {})
+        self.assertEqual([m["name"] for m in methods], ["Calc_Valid"])
+        self.assertIn("global::System.Text.StringBuilder", methods[0]["full_text"])
+
+        # Allows Assert.Throws<ArgumentOutOfRangeException> when target method explicitly throws it
+        wi_explicit = MethodWorkItem(
+            target_class=target_cls,
+            method={"name": "Calc", "start_line": 1, "end_line": 5, "source_code": "public int Calc(int i) { if (i < 0) throw new ArgumentOutOfRangeException(nameof(i)); return i; }"},
+        )
+        with patch.object(
+            mock_client,
+            "generate",
+            return_value=ModelResponse(
+                content="```csharp\n[Fact]\npublic void Calc_Neg() { Assert.Throws<ArgumentOutOfRangeException>(() => _sut.Calc(-1)); }\n```",
+                model="mock",
+            ),
+        ):
+            methods_explicit = gen.generate_methods("hdr", wi_explicit, {}, {})
+        self.assertEqual([m["name"] for m in methods_explicit], ["Calc_Neg"])
+
 
 if __name__ == "__main__":
     unittest.main()

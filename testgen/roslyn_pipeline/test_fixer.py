@@ -708,7 +708,7 @@ def fix_failing_tests(
             method_name=case.method_name,
         )
         from dataclasses import replace as _dc_replace
-        from testgen.roslyn_pipeline.agents import _auto_fix_common_syntax_slips
+        from testgen.roslyn_pipeline.agents import _auto_fix_common_syntax_slips, _restore_redacted_csharp_tokens
 
         cur_case = case
         cur_method_source = target_m["full_text"]
@@ -735,7 +735,7 @@ def fix_failing_tests(
                 last_reason = f"LLM error: {exc}"
                 break
 
-            code = extract_csharp_code(resp.content)
+            code = _restore_redacted_csharp_tokens(extract_csharp_code(resp.content))
             cand_parsed = parse_test_methods_roslyn(code) if code.strip() else {"methods": []}
             cands = cand_parsed.get("methods") or []
             if not cands:
