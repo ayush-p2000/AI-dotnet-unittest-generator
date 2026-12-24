@@ -2039,7 +2039,7 @@ namespace RoslynScanner
                 var span = m.GetLocation().GetLineSpan();
                 bool usesFluent = text.Contains(".Should(", StringComparison.Ordinal)
                     || text.Contains("FluentAssertions", StringComparison.Ordinal);
-                bool usesDbMock = Regex.IsMatch(text, @"Mock<\s*[\w.]*DbContext\s*>")
+                bool usesDbMock = Regex.IsMatch(text, @"Mock<\s*[\w.:]*DbContext\s*>")
                     || Regex.IsMatch(text, @"\.Setup\([^)]*DbSet");
 
                 result.Methods.Add(new ParsedTestMethod

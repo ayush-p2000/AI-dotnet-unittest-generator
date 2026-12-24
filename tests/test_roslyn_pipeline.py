@@ -1191,6 +1191,7 @@ class TestRoslynPipeline(unittest.TestCase):
             (src_dir / "Demo.BL.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
             (src_dir / "CommonService.cs").write_text(
                 "public class CommonService {\n"
+                "    public string CheckRedeem(string a, string b, string c) { return \"THREE\"; }\n"
                 "    public string CheckRedeem(string code) { return code.Contains('|') ? \"OK\" : \"\"; }\n"
                 "}\n",
                 encoding="utf-8",

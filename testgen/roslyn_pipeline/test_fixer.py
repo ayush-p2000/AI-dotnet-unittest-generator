@@ -362,6 +362,51 @@ def _build_common_trap_hints(error_text: str, stack_text: str) -> str:
     return "\n".join(tips)
 
 
+def _count_call_args(text: str, open_paren_idx: int) -> Optional[int]:
+    """Counts top-level comma-separated arguments starting at `(` (balanced parens/brackets/strings)."""
+    n = len(text)
+    if open_paren_idx < 0 or open_paren_idx >= n or text[open_paren_idx] != "(":
+        return None
+    depth = 1
+    in_str: Optional[str] = None
+    has_token = False
+    commas = 0
+    i = open_paren_idx + 1
+    while i < n and depth > 0:
+        ch = text[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+                has_token = True
+            elif ch in ("(", "[", "{"):
+                depth += 1
+                has_token = True
+            elif ch in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    return (commas + 1) if has_token else 0
+            elif ch == "," and depth == 1:
+                commas += 1
+            elif not ch.isspace():
+                has_token = True
+        i += 1
+    return None
+
+
+def _count_signature_params(method_full_text: str, method_name: str) -> Optional[int]:
+    """Counts formal parameters of a parsed C# method declaration."""
+    m = re.search(rf"\b{re.escape(method_name)}\s*(?:<[^>]+>)?\s*\(", method_full_text or "")
+    if not m:
+        return None
+    return _count_call_args(method_full_text, m.end() - 1)
+
+
 def _find_target_method_source(
     test_csproj: Optional[Path],
     class_fqn: str,
@@ -369,13 +414,14 @@ def _find_target_method_source(
     method_name: str,
 ) -> str:
     """
-    Finds the production method source code called via `_sut.<Method>(...)` (useful on
-    assertion failures like `Assert.Single()` where stack traces have NO production frame).
+    Finds the production method source code called via `_sut.<Method>(...)` (or static call),
+    following transitive `<ProjectReference>` links and matching overload arity when possible.
     """
     if not test_csproj:
         return ""
     m_call = re.search(r"_sut\s*\.\s*([A-Z][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(", method_text or "")
     called_name = m_call.group(1) if m_call else ""
+    call_arity: Optional[int] = _count_call_args(method_text or "", m_call.end() - 1) if m_call else None
 
     short_cls = class_fqn.rsplit(".", 1)[-1]
     target_cls_name = re.sub(r"(?:_AutoGenTests|AdditionalTests|Tests?)$", "", short_cls)
@@ -383,30 +429,31 @@ def _find_target_method_source(
         m_static = re.search(rf"\b{re.escape(target_cls_name)}\s*\.\s*([A-Z][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(", method_text or "")
         if m_static:
             called_name = m_static.group(1)
+            call_arity = _count_call_args(method_text or "", m_static.end() - 1)
     if not called_name and "_" in method_name:
         called_name = method_name.split("_", 1)[0]
     if not called_name or not target_cls_name:
         return ""
 
-    # Search sibling project directories referenced by test_csproj
+    # Follow transitive `<ProjectReference>` links so projects #7+ in multi-project solutions are included
     proj_dir = Path(test_csproj).resolve().parent
     search_roots: List[Path] = []
     try:
-        import xml.etree.ElementTree as _ET
-        doc = _ET.parse(test_csproj)
-        for pr in doc.getroot().iter():
-            if pr.tag.endswith("ProjectReference"):
-                inc = pr.attrib.get("Include", "").replace("\\", "/")
-                if inc:
-                    cand_dir = (proj_dir / inc).resolve().parent
-                    if cand_dir.is_dir():
-                        search_roots.append(cand_dir)
+        from testgen.roslyn_pipeline.preflight import (
+            _read_csproj_project_references,
+            collect_transitive_project_references,
+        )
+        direct_refs = _read_csproj_project_references(Path(test_csproj).resolve())
+        for ref_csproj in collect_transitive_project_references(direct_refs):
+            cand_dir = ref_csproj.parent
+            if cand_dir.is_dir() and cand_dir not in search_roots:
+                search_roots.append(cand_dir)
     except Exception:
         pass
     if not search_roots and proj_dir.parent.is_dir():
         search_roots.append(proj_dir.parent)
 
-    for root_dir in search_roots[:6]:
+    for root_dir in search_roots[:25]:
         for src_file in root_dir.rglob(f"{target_cls_name}.cs"):
             try:
                 src_text = src_file.read_text(encoding="utf-8-sig", errors="ignore")
@@ -415,8 +462,14 @@ def _find_target_method_source(
             parsed = parse_test_methods_roslyn(src_text)
             matches = [m for m in (parsed.get("methods") or []) if m.get("name") == called_name]
             if matches:
-                # Prefer overload whose body best fits context
                 picked = matches[0]
+                if call_arity is not None and len(matches) > 1:
+                    exact_match = next(
+                        (m for m in matches if _count_signature_params(m.get("full_text") or "", called_name) == call_arity),
+                        None,
+                    )
+                    if exact_match is not None:
+                        picked = exact_match
                 return f"// {src_file.name}: {called_name}\n" + (picked.get("full_text") or "").strip()[:MAX_TARGET_LOGIC_CHARS]
     return ""
 
@@ -542,7 +595,8 @@ def _build_and_test_single(
         errs = [ln.strip() for ln in b_out.splitlines() if ": error " in ln]
         return False, "BUILD ERROR: " + (" | ".join(errs[:5]) or b_out[-400:])
 
-    test_filter = f"FullyQualifiedName~{class_fqn}.{method_name}"
+    # Match exact [Fact] FQN OR [Theory] display cases (`Method(...)`) without prefix-colliding `Method_2` / `Method_Extra`
+    test_filter = f"FullyQualifiedName={class_fqn}.{method_name}|FullyQualifiedName~{class_fqn}.{method_name}\\("
     test_proc = run_subprocess_safe(
         [dotnet, "test", str(test_csproj), "--no-restore", "--no-build", "--filter", test_filter],
         timeout=test_timeout,

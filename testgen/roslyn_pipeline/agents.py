@@ -1025,7 +1025,8 @@ class BuildAndCoverageAgent:
 
     def _fast_test_single_no_build(self, test_fqn: str, method_name: str, timeout_sec: float = 30.0) -> Tuple[bool, str]:
         """Runs ONE test method without Coverlet overhead for fast sub-iteration verification."""
-        flt = f"FullyQualifiedName~{test_fqn}.{method_name}"
+        # Match exact [Fact] FQN OR [Theory] display cases (`Method(...)`) without prefix-colliding `Method_2`
+        flt = f"FullyQualifiedName={test_fqn}.{method_name}|FullyQualifiedName~{test_fqn}.{method_name}\\("
         cmd = [get_dotnet_cmd(), "test", str(self.test_csproj), "--no-restore", "--no-build", "--filter", flt]
         proc = run_subprocess_safe(cmd, timeout=timeout_sec)
         combined = f"{proc.stdout}\n{proc.stderr}".strip()
