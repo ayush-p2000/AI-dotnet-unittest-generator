@@ -516,7 +516,8 @@ namespace RoslynScanner
         {
             string filePath = Path.GetFullPath(spec.TestFile);
             string src = File.ReadAllText(filePath);
-            var tree = CSharpSyntaxTree.ParseText(src);
+            var parseOpts = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
+            var tree = CSharpSyntaxTree.ParseText(src, parseOpts);
             var root = tree.GetCompilationUnitRoot();
 
             var existingNames = root.DescendantNodes()
@@ -550,7 +551,7 @@ namespace RoslynScanner
             {
                 if (string.IsNullOrWhiteSpace(snippet)) continue;
                 string wrapped = "public class __H {\n" + snippet.Trim() + "\n}";
-                var mTree = CSharpSyntaxTree.ParseText(wrapped);
+                var mTree = CSharpSyntaxTree.ParseText(wrapped, parseOpts);
                 var parsedMethods = mTree.GetCompilationUnitRoot()
                     .DescendantNodes()
                     .OfType<MethodDeclarationSyntax>()
@@ -606,10 +607,19 @@ namespace RoslynScanner
                 "#nullable enable\n\n";
 
             string finalText = header + updatedRoot.ToFullString() + "\n";
-            var verifyTree = CSharpSyntaxTree.ParseText(finalText);
+            var finalLines = finalText.Split('\n');
+            var verifyTree = CSharpSyntaxTree.ParseText(finalText, parseOpts);
             var syntaxErrors = verifyTree.GetDiagnostics()
                 .Where(d => d.Severity == DiagnosticSeverity.Error)
-                .Select(d => $"{d.Id}: {d.GetMessage()}")
+                .Select(d =>
+                {
+                    int ln = d.Location.GetLineSpan().StartLinePosition.Line;
+                    string codeLine = ln >= 0 && ln < finalLines.Length ? finalLines[ln].Trim() : string.Empty;
+                    if (codeLine.Length > 100) codeLine = codeLine.Substring(0, 100) + "...";
+                    return string.IsNullOrEmpty(codeLine)
+                        ? $"Line {ln + 1}: {d.Id}: {d.GetMessage()}"
+                        : $"Line {ln + 1} (`{codeLine}`): {d.Id}: {d.GetMessage()}";
+                })
                 .ToList();
 
             if (syntaxErrors.Count == 0)
