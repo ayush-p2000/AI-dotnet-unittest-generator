@@ -1581,9 +1581,45 @@ class TestRoslynPipeline(unittest.TestCase):
                 self.assertIn("no code fence here", ilog_text)
                 self.assertNotIn("SUPER_SECRET_KEY_123", ilog_text)
             finally:
-                # Release temp log file handle before TemporaryDirectory cleanup on Windows
+                # Restore default logger dir outside temp dir
                 tg_log._active_logs_dir = orig_logs_dir
                 setup_logger(session_name="testgen")
+
+    def test_no_think_output_now_and_same_class_called_methods(self):
+        target_cls = {
+            "global_name": "global::Demo.OrderSvc",
+            "full_name": "Demo.OrderSvc",
+            "name": "OrderSvc",
+            "existing_test_matches": [],
+            "methods": [
+                {
+                    "name": "Outer",
+                    "start_line": 10,
+                    "end_line": 14,
+                    "source_code": "public string Outer(string id) => FetchRemote(id);",
+                },
+                {
+                    "name": "FetchRemote",
+                    "start_line": 30,
+                    "end_line": 34,
+                    "source_code": "public string FetchRemote(string id) => id.Substring(0, id.IndexOf('_'));",
+                },
+                {
+                    "name": "UnusedMethod",
+                    "start_line": 50,
+                    "end_line": 52,
+                    "source_code": "public void UnusedMethod() {}",
+                },
+            ],
+        }
+        wi = MethodWorkItem(target_class=target_cls, method=target_cls["methods"][0], uncovered_lines=[12])
+        sys_p, user_p = build_method_prompt("hdr", wi, {}, {})
+        self.assertTrue(sys_p.startswith("/no_think"))
+        self.assertIn("VERY FIRST character with ```csharp", sys_p)
+        self.assertTrue(user_p.rstrip().endswith("</OutputNow>"))
+        self.assertIn("<SameClassCalledMethods>", user_p)
+        self.assertIn("IndexOf('_')", user_p)
+        self.assertNotIn("UnusedMethod", user_p)
 
 
 if __name__ == "__main__":

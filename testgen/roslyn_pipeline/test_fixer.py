@@ -34,6 +34,9 @@ MAX_TARGET_LOGIC_CHARS = 2800
 MAX_FIX_RETRIES = 3
 
 FIXER_SYSTEM_PROMPT = (
+    "/no_think\n"
+    "CRITICAL: Start your VERY FIRST character with ```csharp followed immediately by `[Fact]` or `[Theory]`. "
+    "Output ZERO planning, reasoning, analysis, or commentary before or after the code block.\n"
     "Fix ONE failing C# xUnit test method.\n"
     "Output ONLY the fixed [Fact] or [Theory] method inside ONE ```csharp ... ``` block.\n"
     "Rules:\n"
@@ -538,9 +541,16 @@ def build_fix_prompt(
     if retry_error:
         sections.append(f"<RetryError>\n{retry_error.strip()[:900]}\n</RetryError>")
 
+    output_now_tail = (
+        "\n\n<OutputNow>\n"
+        "Start IMMEDIATELY with ```csharp on character 1 (NO planning, reasoning, or prose before the code block).\n"
+        "</OutputNow>"
+    )
+    budget = MAX_FIX_PROMPT_CHARS - len(output_now_tail)
     user_prompt = "\n\n".join(sections)
-    if len(user_prompt) > MAX_FIX_PROMPT_CHARS:
-        user_prompt = user_prompt[:MAX_FIX_PROMPT_CHARS]
+    if len(user_prompt) > budget:
+        user_prompt = user_prompt[:budget]
+    user_prompt += output_now_tail
     return FIXER_SYSTEM_PROMPT, user_prompt
 
 

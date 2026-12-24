@@ -44,6 +44,9 @@ MAX_SUB_REPAIRS_PER_ITER = 4
 COVERAGE_TARGET_RATE = 0.90
 
 SINGLE_REPAIR_SYSTEM_PROMPT = (
+    "/no_think\n"
+    "CRITICAL: Start your VERY FIRST character with ```csharp followed immediately by `[Fact]` or `[Theory]`. "
+    "Output ZERO planning, reasoning, analysis, or commentary before or after the code block.\n"
     "Fix ONE failing C# xUnit test method.\n"
     "Output ONLY the single fixed [Fact] or [Theory] method inside ONE ```csharp ... ``` block.\n"
     "Rules:\n"
@@ -63,6 +66,9 @@ SINGLE_REPAIR_SYSTEM_PROMPT = (
 )
 
 TEST_GENERATOR_SYSTEM_PROMPT = (
+    "/no_think\n"
+    "CRITICAL: Start your VERY FIRST character with ```csharp followed immediately by `[Fact]` or `[Theory]`. "
+    "Output ZERO planning, reasoning, analysis, or \"Hmm\" prose before or after the code block.\n"
     "You are an expert C# .NET 10 unit test engineer (Agent 1: TestGeneratorAgent).\n"
     "Output ONLY valid C# xUnit [Fact] or [Theory] ([InlineData]) test methods inside ONE ```csharp ... ``` code block.\n"
     "\n"
@@ -647,6 +653,44 @@ def _format_dependency_signatures(
     return "\n".join(parts) if parts else "None required."
 
 
+def _extract_called_same_class_methods(
+    target_cls: Dict[str, Any],
+    method: Dict[str, Any],
+    already_attached_names: Set[str],
+    max_methods: int = 2,
+    max_lines_each: int = 40,
+    max_total_chars: int = 1800,
+) -> str:
+    """Attaches non-private same-class methods called directly by `method` so the LLM never guesses their behavior."""
+    src = method.get("source_code") or ""
+    cur_name = method.get("name") or ""
+    if not src:
+        return ""
+    blocks: List[str] = []
+    used = 0
+    seen: Set[str] = set()
+    for other in target_cls.get("methods") or []:
+        oname = other.get("name") or ""
+        if not oname or oname == cur_name or oname in already_attached_names or oname in seen:
+            continue
+        if not re.search(rf"(?:(?<![\w.])|\bthis\.){re.escape(oname)}\s*(?:<[^>]+>)?\s*\(", src):
+            continue
+        o_src = (other.get("source_code") or "").strip()
+        if not o_src:
+            continue
+        o_lines = o_src.splitlines()
+        if len(o_lines) > max_lines_each:
+            o_src = "\n".join(o_lines[:max_lines_each]) + "\n// ... [truncated]"
+        if used + len(o_src) > max_total_chars:
+            break
+        blocks.append(f"// Same-class method `{oname}` (line {other.get('start_line', '?')}):\n{o_src}")
+        used += len(o_src)
+        seen.add(oname)
+        if len(blocks) >= max_methods:
+            break
+    return "\n\n".join(blocks)
+
+
 def build_method_prompt(
     scaffold_header: str,
     work_item: MethodWorkItem,
@@ -773,6 +817,16 @@ def build_method_prompt(
             f"```csharp\n{one_shot}\n```\n</ExistingTestExample>"
         )
 
+    attached_names = {h.get("name") or "" for h in work_item.attached_private_helpers}
+    same_cls_called = _extract_called_same_class_methods(target_cls, method, attached_names)
+    if same_cls_called:
+        sections.append(
+            "<SameClassCalledMethods>\n"
+            "Non-private same-class method(s) called by `<TargetMethod>` — use their ACTUAL preconditions/behavior (do NOT assume they are private or mockable):\n"
+            f"```csharp\n{same_cls_called}\n```\n"
+            "</SameClassCalledMethods>"
+        )
+
     if blocker_code_snippets:
         sections.append(
             "<KnownRuntimePitfalls>\n"
@@ -806,16 +860,23 @@ def build_method_prompt(
             "Write ONLY additional `[Fact]`/`[Theory]` methods that execute these remaining unhit lines.\n</CoverageDelta>"
         )
 
+    output_now_tail = (
+        "\n\n<OutputNow>\n"
+        "Start IMMEDIATELY with ```csharp on character 1 (NO planning, reasoning, or prose before the code block).\n"
+        "</OutputNow>"
+    )
+    budget = MAX_PROMPT_CHARS - len(output_now_tail)
     user_prompt = "\n\n".join(sections)
-    if len(user_prompt) > MAX_PROMPT_CHARS:
+    if len(user_prompt) > budget:
         # Trim dependency signatures first to preserve target method & scaffold header
         dep_idx = next((i for i, s in enumerate(sections) if s.startswith("<DependencySignatures>")), -1)
         if dep_idx >= 0:
-            trimmed_deps = dep_sigs[: max(800, len(dep_sigs) - (len(user_prompt) - MAX_PROMPT_CHARS) - 200)]
+            trimmed_deps = dep_sigs[: max(800, len(dep_sigs) - (len(user_prompt) - budget) - 200)]
             sections[dep_idx] = f"<DependencySignatures>\n{trimmed_deps}\n// ... [trimmed for prompt budget]\n</DependencySignatures>"
             user_prompt = "\n\n".join(sections)
-    if len(user_prompt) > MAX_PROMPT_CHARS:
-        user_prompt = user_prompt[:MAX_PROMPT_CHARS] + "\n// ... [prompt capped]"
+    if len(user_prompt) > budget:
+        user_prompt = user_prompt[:budget] + "\n// ... [prompt capped]"
+    user_prompt += output_now_tail
 
     return TEST_GENERATOR_SYSTEM_PROMPT, user_prompt
 
@@ -1012,6 +1073,11 @@ class TestGeneratorAgent:
             )
         if symbol_hints:
             parts.append(f"<RoslynSignatures>\n{symbol_hints[:2500]}\n</RoslynSignatures>")
+        parts.append(
+            "<OutputNow>\n"
+            "Start IMMEDIATELY with ```csharp on character 1 (NO planning, reasoning, or prose before the code block).\n"
+            "</OutputNow>"
+        )
 
         user_prompt_str = "\n\n".join(parts)
         try:
