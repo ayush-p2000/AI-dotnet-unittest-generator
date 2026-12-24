@@ -1389,6 +1389,57 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn('Actual: "0000"', seen_prompts[1])
             self.assertNotIn("Assert.Single", seen_prompts[1])
 
+    def test_anti_crash_dodge_and_known_runtime_pitfalls(self):
+        from testgen.roslyn_pipeline.test_fixer import _validate_fixed_method
+
+        # 1. test_fixer rejects turning a normal test into Assert.Throws<NullReferenceException>
+        orig_normal = '[Fact]\npublic void Calc() { Assert.Equal(1, _sut.Run("a")); }'
+        dodged = {
+            "name": "Calc",
+            "has_test_attr": True,
+            "uses_fluent_assertions": False,
+            "full_text": '[Fact]\npublic void Calc() { Assert.Throws<ArgumentOutOfRangeException>(() => _sut.Run("a")); }',
+        }
+        self.assertIsNotNone(_validate_fixed_method("Calc", dodged, original_source=orig_normal))
+        # Allowed when original test already asserted Assert.Throws
+        orig_throws = '[Fact]\npublic void Calc() { Assert.Throws<ArgumentOutOfRangeException>(() => _sut.Run("")); }'
+        self.assertIsNone(_validate_fixed_method("Calc", dodged, original_source=orig_throws))
+
+        # 2. repair_single_test rejects crash-dodging Assert.Throws and surfaces explicit reason
+        mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+        gen = TestGeneratorAgent(model_client=mock_client)
+        reasons = []
+        with patch.object(
+            mock_client,
+            "generate",
+            return_value=ModelResponse(
+                content='```csharp\n[Fact]\npublic void Run_Test() { Assert.Throws<ArgumentOutOfRangeException>(() => _sut.Run("bad")); }\n```',
+                model="mock",
+            ),
+        ):
+            res = gen.repair_single_test(
+                scaffold_header="hdr",
+                method_name="Run_Test",
+                broken_code='[Fact]\npublic void Run_Test() { Assert.NotNull(_sut.Run("bad")); }',
+                error_detail="ArgumentOutOfRangeException: length ('-1')",
+                reject_reason_out=reasons,
+            )
+        self.assertIsNone(res)
+        self.assertTrue(reasons and "Do NOT dodge" in reasons[0])
+
+        # 3. build_method_prompt carries <KnownRuntimePitfalls> into subsequent iterations/methods
+        target_cls = {"global_name": "global::Demo.Svc", "name": "Svc", "existing_test_matches": []}
+        wi = MethodWorkItem(target_class=target_cls, method={"name": "Run", "start_line": 1, "end_line": 5, "source_code": "public void Run() {}"})
+        _s, prompt = build_method_prompt(
+            scaffold_header="hdr",
+            work_item=wi,
+            symbol_table={},
+            collisions={},
+            blocker_code_snippets=">>> 706: var v = sessionId.Substring(0, sessionId.IndexOf('_'));",
+        )
+        self.assertIn("<KnownRuntimePitfalls>", prompt)
+        self.assertIn("IndexOf('_')", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,7 @@ SINGLE_REPAIR_SYSTEM_PROMPT = (
     "- NO namespace, using, class declarations, fields, or constructors.\n"
     "- Pure xUnit Assert.* ONLY (no FluentAssertions/.Should()).\n"
     "- NEVER remove assertions or write Assert.True(true).\n"
+    "- NEVER dodge a runtime crash by wrapping the call in `Assert.Throws<ArgumentOutOfRangeException>`, `Assert.Throws<NullReferenceException>`, or `Assert.Throws<IndexOutOfRangeException>`, or by switching inputs to `null`/empty early returns! Fix the Arrange input using `<ProductionCodeWhereThrown>` so execution PASSES that line and enters the intended branch.\n"
     "- NEVER call `_sut()` — `_sut` is a FIELD (`_sut.Method(...)`).\n"
     "- NEVER call `_configData.Add(k, v)` — always use `_configData[k] = v;` to avoid duplicate-key ArgumentException.\n"
     "- AVOID `ArgumentOutOfRangeException` / `length ('-1')`: when production code calls `IndexOf`/`Substring`/`Split`/`Remove`, format string inputs with the EXACT delimiter, prefix, and minimum length shown in production code.\n"
@@ -90,6 +91,9 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
 
 
 _STACK_FRAME_FILE_RE = re.compile(r"\bin\s+((?:[A-Za-z]:\\|/)[^:\r\n]+\.cs):line\s+(\d+)")
+_CRASH_DODGE_THROWS_RE = re.compile(
+    r"Assert\.Throws(?:Async)?<\s*(?:global::)?(?:System\.)?(?:ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException)\b"
+)
 
 
 def _extract_throwing_source_snippets(
@@ -574,6 +578,7 @@ def build_method_prompt(
     locked_passing_methods: Optional[List[str]] = None,
     learned_lessons: Optional[List[str]] = None,
     verified_passing_example: str = "",
+    blocker_code_snippets: str = "",
 ) -> Tuple[str, str]:
     """
     Task 5.1: Builds a minimal branch-annotated prompt (~2,500–4,000 tokens max)
@@ -689,6 +694,14 @@ def build_method_prompt(
             f"```csharp\n{one_shot}\n```\n</ExistingTestExample>"
         )
 
+    if blocker_code_snippets:
+        sections.append(
+            "<KnownRuntimePitfalls>\n"
+            "Previous test runs threw inside these helper/production lines — craft Arrange inputs that satisfy their exact format/preconditions so execution passes them (do NOT dodge with Assert.Throws or null/empty early returns):\n"
+            f"```csharp\n{blocker_code_snippets.strip()[:1600]}\n```\n"
+            "</KnownRuntimePitfalls>"
+        )
+
     if learned_lessons or verified_passing_example:
         lp_parts: List[str] = []
         if learned_lessons:
@@ -749,6 +762,7 @@ class TestGeneratorAgent:
         locked_passing_methods: Optional[List[str]] = None,
         learned_lessons: Optional[List[str]] = None,
         verified_passing_example: str = "",
+        blocker_code_snippets: str = "",
     ) -> List[Dict[str, Any]]:
         """Calls `CustomModelClient.generate` and parses individual methods via Roslyn AST."""
         sys_prompt, user_prompt = build_method_prompt(
@@ -761,6 +775,7 @@ class TestGeneratorAgent:
             locked_passing_methods=locked_passing_methods,
             learned_lessons=learned_lessons,
             verified_passing_example=verified_passing_example,
+            blocker_code_snippets=blocker_code_snippets,
         )
 
         resp = self.model_client.generate(
@@ -798,6 +813,7 @@ class TestGeneratorAgent:
         throwing_snippet: str = "",
         symbol_hints: str = "",
         target_method_source: str = "",
+        reject_reason_out: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Runs a tiny, surgical LLM repair call targeting ONE failing/broken `[Fact]`/`[Theory]` method."""
         parts = [
@@ -864,8 +880,19 @@ class TestGeneratorAgent:
                 return None
         body = picked.get("full_text") or ""
         if re.search(r"Assert\.True\s*\(\s*true\s*\)", body):
+            if reject_reason_out is not None:
+                reject_reason_out.append("Placeholder `Assert.True(true)` is forbidden; keep real assertions.")
             return None
         if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
+            if reject_reason_out is not None:
+                reject_reason_out.append("Assertions were removed; keep real xUnit `Assert.*` checks.")
+            return None
+        if "Assert.Throws" not in (broken_code or "") and _CRASH_DODGE_THROWS_RE.search(body):
+            if reject_reason_out is not None:
+                reject_reason_out.append(
+                    "Do NOT dodge the crash by wrapping in `Assert.Throws<ArgumentOutOfRangeException/NullReferenceException/IndexOutOfRangeException>`! "
+                    "Fix the Arrange input using `<ProductionCodeWhereThrown>` so execution passes that line into the intended branch."
+                )
             return None
         if picked.get("name") != method_name:
             old_nm = picked["name"]
@@ -1016,6 +1043,7 @@ class BuildAndCoverageAgent:
         self.repo_lessons: List[str] = []
         self.class_lessons: Dict[str, List[str]] = {}
         self.class_verified_examples: Dict[str, str] = {}
+        self.class_blocker_snippets: Dict[str, str] = {}
 
     def _fast_build_no_restore(self, timeout_sec: float = 120.0) -> Tuple[bool, str]:
         cmd = [get_dotnet_cmd(), "build", str(self.test_csproj), "--no-restore"]
@@ -1065,6 +1093,7 @@ class BuildAndCoverageAgent:
             sym_hints = _build_diagnostic_symbol_hints(
                 cs_hint_lines or [cur_err], symbol_table, collisions, broken_snippets=[cur_code]
             )
+            reject_reasons: List[str] = []
             try:
                 candidate = self.generator.repair_single_test(
                     scaffold_header=scaffold_header,
@@ -1074,6 +1103,7 @@ class BuildAndCoverageAgent:
                     throwing_snippet=cur_throw,
                     symbol_hints=sym_hints,
                     target_method_source=target_method_source,
+                    reject_reason_out=reject_reasons,
                 )
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
@@ -1082,7 +1112,11 @@ class BuildAndCoverageAgent:
                 return False, None, ""
 
             if not candidate:
-                cur_err = "Previous reply had no valid pure-xUnit [Fact]/[Theory] method with real assertions."
+                cur_err = (
+                    reject_reasons[0]
+                    if reject_reasons
+                    else "Previous reply had no valid pure-xUnit [Fact]/[Theory] method with real assertions."
+                )
                 continue
 
             cand_usings = list(dict.fromkeys(
@@ -1178,6 +1212,20 @@ class BuildAndCoverageAgent:
             dict.fromkeys(self.repo_lessons[-3:] + self.class_lessons.get(cls_key, [])[-4:])
         )
         verified_passing_example: str = self.class_verified_examples.get(cls_key, "")
+        blocker_snippets: str = self.class_blocker_snippets.get(cls_key, "")
+
+        def _remember_blocker_snippet(snippet_text: str) -> None:
+            nonlocal blocker_snippets
+            clean = (snippet_text or "").strip()
+            if not clean:
+                return
+            header = clean.splitlines()[0].strip()
+            if header and header in blocker_snippets:
+                return
+            combined = f"{blocker_snippets}\n\n{clean}".strip() if blocker_snippets else clean
+            blocker_snippets = combined[-1600:]
+            if cls_key:
+                self.class_blocker_snippets[cls_key] = blocker_snippets
 
         def _commit_lesson(lesson_text: str, example_code: str = "") -> None:
             nonlocal verified_passing_example
@@ -1223,6 +1271,7 @@ class BuildAndCoverageAgent:
                     locked_passing_methods=locked_passing,
                     learned_lessons=learned_lessons,
                     verified_passing_example=verified_passing_example,
+                    blocker_code_snippets=blocker_snippets,
                 )
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
@@ -1436,6 +1485,9 @@ class BuildAndCoverageAgent:
                     return result
 
                 throwing_snippets, loc_by_method = _extract_throwing_source_snippets(fail_msgs, test_file)
+                if throwing_snippets:
+                    # Persist throwing helper/production lines across retries, [NO-GAIN] reverts, AND later methods in the class!
+                    _remember_blocker_snippet(throwing_snippets)
 
                 # Minimal 1-line console summary per failure including exact `File.cs:line` when available
                 for fn in sorted(failed_now)[:3]:

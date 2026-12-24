@@ -41,6 +41,7 @@ FIXER_SYSTEM_PROMPT = (
     "- NO namespace, using, class, fields, or constructor.\n"
     "- Use xUnit Assert.* ONLY (no FluentAssertions / .Should()).\n"
     "- NEVER remove assertions or use Assert.True(true).\n"
+    "- NEVER dodge a runtime crash by wrapping the call in `Assert.Throws<ArgumentOutOfRangeException>`, `Assert.Throws<NullReferenceException>`, or `Assert.Throws<IndexOutOfRangeException>`! Fix the Arrange input so execution passes `<ProductionCode>`.\n"
     "- NEVER call `_sut()` — `_sut` is a FIELD (`_sut.Method(...)`).\n"
     "- NEVER call `_configData.Add(k, v)` — ALWAYS use `_configData[k] = v;` to avoid duplicate-key ArgumentException.\n"
     "- AVOID `ArgumentOutOfRangeException` / `length ('-1')`: when production code uses `IndexOf`/`Substring`/`Split`/`Remove`, match the EXACT delimiter, separator, and minimum length shown in `<ProductionCode>` or `<TargetMethodLogic>`.\n"
@@ -543,7 +544,7 @@ def build_fix_prompt(
     return FIXER_SYSTEM_PROMPT, user_prompt
 
 
-def _validate_fixed_method(original_name: str, candidate: Dict) -> Optional[str]:
+def _validate_fixed_method(original_name: str, candidate: Dict, original_source: str = "") -> Optional[str]:
     """Anti-cheat & quality validation so weak models can't weaken tests."""
     if not candidate.get("has_test_attr"):
         return "missing [Fact]/[Theory] attribute"
@@ -556,6 +557,10 @@ def _validate_fixed_method(original_name: str, candidate: Dict) -> Optional[str]
         return "trivial `Assert.True(true)` rejected"
     if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
         return "assertions removed"
+    if original_source and "Assert.Throws" not in original_source:
+        from testgen.roslyn_pipeline.agents import _CRASH_DODGE_THROWS_RE
+        if _CRASH_DODGE_THROWS_RE.search(body):
+            return "crash-dodging `Assert.Throws` rejected — fix the Arrange input instead"
     return None
 
 
@@ -754,7 +759,7 @@ def fix_failing_tests(
                     picked["full_text"] = updated_txt
                     picked["name"] = case.method_name
 
-            val_err = _validate_fixed_method(case.method_name, picked)
+            val_err = _validate_fixed_method(case.method_name, picked, original_source=target_m["full_text"])
             if val_err:
                 retry_err = f"Validation rejected output: {val_err}. Keep `{case.method_name}`, its attributes, and real assertions."
                 last_reason = val_err
