@@ -1492,6 +1492,41 @@ class TestRoslynPipeline(unittest.TestCase):
             methods_explicit = gen.generate_methods("hdr", wi_explicit, {}, {})
         self.assertEqual([m["name"] for m in methods_explicit], ["Calc_Neg"])
 
+    def test_pentest_hardening_fixes(self):
+        from testgen.roslyn_pipeline.agents import _restore_redacted_csharp_tokens, _rewrite_config_data_add
+        from testgen.roslyn_pipeline.test_fixer import _apply_automapper_null_logger_fix, _validate_fixed_method
+
+        # 1. Case-insensitive DLP global<ip_address> restoration
+        self.assertEqual(
+            _restore_redacted_csharp_tokens("var x = new global<ip_address> Demo.Item();"),
+            "var x = new global::Demo.Item();",
+        )
+
+        # 2. _rewrite_config_data_add ignores other identifiers, member accesses, and string literals
+        self.assertEqual(_rewrite_config_data_add('my_configData.Add("k", "v");'), 'my_configData.Add("k", "v");')
+        self.assertEqual(_rewrite_config_data_add('other._configData.Add("k", "v");'), 'other._configData.Add("k", "v");')
+        self.assertEqual(_rewrite_config_data_add('var s = "_configData.Add(a, b)";'), 'var s = "_configData.Add(a, b)";')
+        self.assertEqual(_rewrite_config_data_add('_configData.Add("a,b", @"c)d");'), '_configData["a,b"] = @"c)d";')
+
+        # 3. AutoMapper v15+ null logger fast-path handles braces, CreateMap<A, B>(), and multiline lambdas
+        ml = "var cfg = new MapperConfiguration(c =>\n{\n    c.CreateMap<A, B>();\n}, null);"
+        fixed_am = _apply_automapper_null_logger_fix(ml)
+        self.assertIsNotNone(fixed_am)
+        self.assertIn("NullLoggerFactory.Instance", fixed_am)
+        expr_am = "var cfg = new MapperConfiguration(c => c.CreateMap<A, B>(), null);"
+        self.assertIn("NullLoggerFactory.Instance", _apply_automapper_null_logger_fix(expr_am) or "")
+
+        # 4. Crash-dodge bypasses blocked in _validate_fixed_method
+        orig = '[Fact]\npublic void T() { Assert.Equal("ok", _sut.Run("a_b")); }'
+        for body in (
+            '[Fact]\npublic void T() { Assert.ThrowsAny<Exception>(() => _sut.Run("a")); }',
+            '[Fact]\npublic void T() { try { _sut.Run("a"); } catch (NullReferenceException) { } }',
+            '[Fact]\npublic void T() { var ex = Record.Exception(() => _sut.Run("a")); Assert.IsType<ArgumentOutOfRangeException>(ex); }',
+            '[Fact]\npublic void T() { _sut.Run("a_b"); Assert.True(1 == 1); }',
+        ):
+            cand = {"name": "T", "has_test_attr": True, "uses_fluent_assertions": False, "full_text": body}
+            self.assertIsNotNone(_validate_fixed_method("T", cand, original_source=orig), body)
+
 
 if __name__ == "__main__":
     unittest.main()

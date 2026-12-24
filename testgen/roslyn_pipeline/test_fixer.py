@@ -552,15 +552,16 @@ def _validate_fixed_method(original_name: str, candidate: Dict, original_source:
         return f"method renamed from `{original_name}` to `{candidate.get('name')}`"
     if candidate.get("uses_fluent_assertions"):
         return "forbidden FluentAssertions/.Should() usage"
+    from testgen.roslyn_pipeline.agents import _TRIVIAL_ASSERT_RE, _detect_crash_dodge
     body = candidate.get("full_text") or ""
-    if re.search(r"Assert\.True\s*\(\s*true\s*\)", body):
-        return "trivial `Assert.True(true)` rejected"
-    if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
+    if _TRIVIAL_ASSERT_RE.search(body):
+        return "trivial placeholder assertion rejected"
+    if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Any)?(?:Async)?\s*<)", body):
         return "assertions removed"
-    if original_source and "Assert.Throws" not in original_source:
-        from testgen.roslyn_pipeline.agents import _CRASH_DODGE_THROWS_RE
-        if _CRASH_DODGE_THROWS_RE.search(body):
-            return "crash-dodging `Assert.Throws` rejected — fix the Arrange input instead"
+    if original_source:
+        dodge_hit = _detect_crash_dodge(body, original_test_source=original_source)
+        if dodge_hit:
+            return f"crash-dodging `{dodge_hit}` rejected — fix the Arrange input instead"
     return None
 
 
@@ -615,17 +616,94 @@ def _build_and_test_single(
 def _apply_automapper_null_logger_fix(method_text: str) -> Optional[str]:
     """
     Deterministic fast-path for AutoMapper v15+ `LicenseAccessor..ctor` NullReferenceException:
-    upgrades explicit `, null)` inside `MapperConfiguration(...)` to pass
+    uses balanced-paren scanning (supports nested braces/parens/multiline lambdas) to upgrade
+    an explicit `null` 2nd arg in `MapperConfiguration(cfg => { ... }, null)` to
     `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance`.
     """
-    if "MapperConfiguration(" not in method_text:
+    if "MapperConfiguration" not in method_text:
         return None
-    updated = re.sub(
-        r"(MapperConfiguration\s*\([^;{}]*?),\s*null\s*\)",
-        r"\1, global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance)",
-        method_text,
-    )
-    return updated if updated != method_text else None
+    replacement = "global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance"
+    out: List[str] = []
+    pos = 0
+    n = len(method_text)
+    changed = False
+
+    for m in re.finditer(r"\bMapperConfiguration\s*\(", method_text):
+        if m.start() < pos:
+            continue
+        open_idx = m.end() - 1
+        depth = 1
+        brace_depth = 0
+        bracket_depth = 0
+        commas: List[int] = []
+        i = open_idx + 1
+        while i < n and depth > 0:
+            ch = method_text[i]
+            nxt = method_text[i + 1] if i + 1 < n else ""
+            if ch == "/" and nxt == "/":
+                nl = method_text.find("\n", i + 2)
+                i = n if nl < 0 else nl
+                continue
+            if ch == "/" and nxt == "*":
+                end = method_text.find("*/", i + 2)
+                i = n if end < 0 else end + 2
+                continue
+            if ch == "@" and nxt == '"':
+                i += 2
+                while i < n:
+                    if method_text[i] == '"':
+                        if i + 1 < n and method_text[i + 1] == '"':
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                i += 1
+                while i < n:
+                    if method_text[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if method_text[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]" and bracket_depth > 0:
+                bracket_depth -= 1
+            elif ch == "," and depth == 1 and brace_depth == 0 and bracket_depth == 0:
+                commas.append(i)
+            i += 1
+
+        if depth == 0 and commas:
+            last_comma = commas[-1]
+            raw_arg2 = method_text[last_comma + 1 : i]
+            if raw_arg2.strip() == "null":
+                lead_ws = raw_arg2[: len(raw_arg2) - len(raw_arg2.lstrip())]
+                trail_ws = raw_arg2[len(raw_arg2.rstrip()) :]
+                out.append(method_text[pos : last_comma + 1])
+                out.append(f"{lead_ws}{replacement}{trail_ws}")
+                pos = i
+                changed = True
+
+    if not changed:
+        return None
+    out.append(method_text[pos:])
+    return "".join(out)
 
 
 def fix_failing_tests(

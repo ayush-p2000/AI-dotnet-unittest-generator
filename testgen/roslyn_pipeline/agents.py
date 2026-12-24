@@ -92,15 +92,51 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
 
 
 _STACK_FRAME_FILE_RE = re.compile(r"\bin\s+((?:[A-Za-z]:\\|/)[^:\r\n]+\.cs):line\s+(\d+)")
+_CRASH_EXC_NAMES = r"(?:ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException)"
 _CRASH_DODGE_THROWS_RE = re.compile(
-    r"Assert\.Throws(?:Async)?<\s*(?:global::)?(?:System\.)?(ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException)\b"
+    rf"Assert\.Throws(?:Any)?(?:Async)?<\s*(?:global::)?(?:System\.)?({_CRASH_EXC_NAMES}|Exception)\b"
 )
-_REDACTED_GLOBAL_RE = re.compile(r"\bglobal\s*<IP_ADDRESS>\s*(?=[A-Za-z_])")
+_CRASH_DODGE_CATCH_RE = re.compile(
+    rf"\bcatch\s*\(\s*(?:global::)?(?:System\.)?({_CRASH_EXC_NAMES})\b"
+)
+_CRASH_DODGE_RECORD_RE = re.compile(
+    rf"\bRecord\.Exception(?:Async)?\b[\s\S]{{0,300}}?\bAssert\.IsType<\s*(?:global::)?(?:System\.)?({_CRASH_EXC_NAMES}|Exception)\b"
+)
+_TRIVIAL_ASSERT_RE = re.compile(
+    r"Assert\.True\s*\(\s*(?:true|(\d+)\s*==\s*\1)\s*\)"
+)
+_REDACTED_GLOBAL_RE = re.compile(r"\bglobal\s*<IP_ADDRESS>\s*(?=[A-Za-z_])", re.IGNORECASE)
+
+
+def _detect_crash_dodge(body: str, target_source: str = "", original_test_source: str = "") -> Optional[str]:
+    """
+    Detects crash-dodging wrappers (`Assert.Throws`/`ThrowsAny`, `try/catch`, or
+    `Record.Exception` + `Assert.IsType`) for runtime crashes unless already tested
+    in `original_test_source` or explicitly thrown in `target_source`.
+    """
+    if original_test_source and any(
+        k in original_test_source for k in ("Assert.Throws", "Record.Exception", "catch (", "catch(")
+    ):
+        return None
+    for pat, label in (
+        (_CRASH_DODGE_THROWS_RE, "Assert.Throws"),
+        (_CRASH_DODGE_CATCH_RE, "try/catch"),
+        (_CRASH_DODGE_RECORD_RE, "Record.Exception"),
+    ):
+        m = pat.search(body or "")
+        if not m:
+            continue
+        exc_name = m.group(1)
+        if target_source and exc_name != "Exception":
+            if re.search(rf"\bthrow\s+new\s+(?:global::)?(?:System\.)?{re.escape(exc_name)}\b", target_source):
+                continue
+        return f"{label}<{exc_name}>"
+    return None
 
 
 def _restore_redacted_csharp_tokens(code: str) -> str:
     """Restores C# `global::` alias qualifiers rewritten to `<IP_ADDRESS>` by IPv6/DLP-scrubbing gateways."""
-    if not code or "<IP_ADDRESS>" not in code:
+    if not code or "<ip_address>" not in code.lower():
         return code
     return _REDACTED_GLOBAL_RE.sub("global::", code)
 
@@ -197,50 +233,83 @@ def _extract_one_shot_existing_test(target_cls: Dict[str, Any], method_name: str
 
 
 def _rewrite_config_data_add(code: str) -> str:
-    """Rewrites `_configData.Add(key, value)` -> `_configData[key] = value` safely (balanced parens & strings)."""
+    """Rewrites standalone `_configData.Add(key, value)` -> `_configData[key] = value` safely (skips strings/comments/other objects)."""
     marker = "_configData.Add("
+    if marker not in code:
+        return code
     out: List[str] = []
-    pos = 0
+    i = 0
     n = len(code)
-    while pos < n:
-        idx = code.find(marker, pos)
-        if idx < 0:
-            out.append(code[pos:])
-            break
-        out.append(code[pos:idx])
-        arg_start = idx + len(marker)
-        depth = 1
-        comma_idx = -1
-        in_str: Optional[str] = None
-        i = arg_start
-        while i < n and depth > 0:
-            ch = code[i]
-            if in_str is not None:
-                if ch == "\\" and i + 1 < n:
-                    i += 2
+
+    def _consume_string_or_comment(idx: int) -> Optional[int]:
+        ch = code[idx]
+        nxt = code[idx + 1] if idx + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            nl = code.find("\n", idx + 2)
+            return n if nl < 0 else nl
+        if ch == "/" and nxt == "*":
+            end = code.find("*/", idx + 2)
+            return n if end < 0 else end + 2
+        if ch == "@" and nxt == '"':
+            j = idx + 2
+            while j < n:
+                if code[j] == '"':
+                    if j + 1 < n and code[j + 1] == '"':
+                        j += 2
+                        continue
+                    return j + 1
+                j += 1
+            return n
+        if ch in ('"', "'"):
+            j = idx + 1
+            while j < n:
+                if code[j] == "\\" and j + 1 < n:
+                    j += 2
                     continue
-                if ch == in_str:
-                    in_str = None
-            else:
-                if ch in ('"', "'"):
-                    in_str = ch
-                elif ch == "(":
+                if code[j] == ch:
+                    return j + 1
+                j += 1
+            return n
+        return None
+
+    while i < n:
+        skipped = _consume_string_or_comment(i)
+        if skipped is not None:
+            out.append(code[i:skipped])
+            i = skipped
+            continue
+        prev = code[i - 1] if i > 0 else ""
+        if (
+            code.startswith(marker, i)
+            and not (prev.isalnum() or prev in ("_", "."))
+        ):
+            arg_start = i + len(marker)
+            depth = 1
+            comma_idx = -1
+            j = arg_start
+            while j < n and depth > 0:
+                inner_skip = _consume_string_or_comment(j)
+                if inner_skip is not None:
+                    j = inner_skip
+                    continue
+                c = code[j]
+                if c == "(":
                     depth += 1
-                elif ch == ")":
+                elif c == ")":
                     depth -= 1
                     if depth == 0:
                         break
-                elif ch == "," and depth == 1 and comma_idx < 0:
-                    comma_idx = i
-            i += 1
-        if depth == 0 and comma_idx > arg_start:
-            key_expr = code[arg_start:comma_idx].strip()
-            val_expr = code[comma_idx + 1 : i].strip()
-            out.append(f"_configData[{key_expr}] = {val_expr}")
-            pos = i + 1
-        else:
-            out.append(marker)
-            pos = arg_start
+                elif c == "," and depth == 1 and comma_idx < 0:
+                    comma_idx = j
+                j += 1
+            if depth == 0 and comma_idx > arg_start:
+                key_expr = code[arg_start:comma_idx].strip()
+                val_expr = code[comma_idx + 1 : j].strip()
+                out.append(f"_configData[{key_expr}] = {val_expr}")
+                i = j + 1
+                continue
+        out.append(code[i])
+        i += 1
     return "".join(out)
 
 
@@ -809,17 +878,15 @@ class TestGeneratorAgent:
                 self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (forbidden DbContext/DbSet Moq setup).")
                 continue
             m_text = m.get("full_text") or ""
-            if re.search(r"Assert\.True\s*\(\s*true\s*\)", m_text):
-                self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (placeholder Assert.True(true)).")
+            if _TRIVIAL_ASSERT_RE.search(m_text):
+                self.logger.warning(f"[AGENT 1] Rejected `{m['name']}` (trivial placeholder assertion).")
                 continue
-            crash_m = _CRASH_DODGE_THROWS_RE.search(m_text)
-            if crash_m:
-                exc_name = crash_m.group(1)
-                if not re.search(rf"\bthrow\s+new\s+(?:global::)?(?:System\.)?{re.escape(exc_name)}\b", method_src):
-                    self.logger.warning(
-                        f"[AGENT 1] Rejected `{m['name']}` (crash-dodging Assert.Throws<{exc_name}>)."
-                    )
-                    continue
+            dodge_hit = _detect_crash_dodge(m_text, target_source=method_src)
+            if dodge_hit:
+                self.logger.warning(
+                    f"[AGENT 1] Rejected `{m['name']}` (crash-dodging {dodge_hit})."
+                )
+                continue
             valid_methods.append(_auto_fix_common_syntax_slips(m))
         return valid_methods
 
@@ -898,18 +965,19 @@ class TestGeneratorAgent:
             else:
                 return None
         body = picked.get("full_text") or ""
-        if re.search(r"Assert\.True\s*\(\s*true\s*\)", body):
+        if _TRIVIAL_ASSERT_RE.search(body):
             if reject_reason_out is not None:
-                reject_reason_out.append("Placeholder `Assert.True(true)` is forbidden; keep real assertions.")
+                reject_reason_out.append("Placeholder assertions like `Assert.True(true)` or `Assert.True(1 == 1)` are forbidden; keep real assertions.")
             return None
-        if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
+        if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Any)?(?:Async)?\s*<)", body):
             if reject_reason_out is not None:
                 reject_reason_out.append("Assertions were removed; keep real xUnit `Assert.*` checks.")
             return None
-        if "Assert.Throws" not in (broken_code or "") and _CRASH_DODGE_THROWS_RE.search(body):
+        dodge_hit = _detect_crash_dodge(body, target_source=target_method_source, original_test_source=broken_code or "")
+        if dodge_hit:
             if reject_reason_out is not None:
                 reject_reason_out.append(
-                    "Do NOT dodge the crash by wrapping in `Assert.Throws<ArgumentOutOfRangeException/NullReferenceException/IndexOutOfRangeException>`! "
+                    f"Do NOT dodge the crash with `{dodge_hit}`! "
                     "Fix the Arrange input using `<ProductionCodeWhereThrown>` so execution passes that line into the intended branch."
                 )
             return None
