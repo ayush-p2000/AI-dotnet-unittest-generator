@@ -1280,7 +1280,16 @@ class TestRoslynPipeline(unittest.TestCase):
                 "testgen.roslyn_pipeline.scaffolder.inject_methods_roslyn",
                 return_value={"inserted_names": ["Ghost"], "syntax_errors": ["CS1002: ; expected"]},
             ):
-                self.assertEqual(inject_methods_at_anchor(target, [{"full_text": "[Fact] public void Ghost() { }"}]), [])
+                captured_errs = []
+                self.assertEqual(
+                    inject_methods_at_anchor(
+                        target,
+                        [{"full_text": "[Fact] public void Ghost() { }"}],
+                        syntax_errors_out=captured_errs,
+                    ),
+                    [],
+                )
+                self.assertEqual(captured_errs, ["CS1002: ; expected"])
 
             # 3. Flex package verification accepts coverlet.msbuild even when coverlet.collector is absent
             fake_cache = root / "cache"

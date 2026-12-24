@@ -112,10 +112,12 @@ def inject_methods_at_anchor(
     test_file: Path,
     methods: List[Dict[str, Any]],
     extra_usings: Optional[List[str]] = None,
+    syntax_errors_out: Optional[List[str]] = None,
 ) -> List[str]:
     """
     Injects Roslyn-parsed `[Fact]`/`[Theory]` method blocks above `// === AGENT_METHODS_ANCHOR ===`
     and inserts any missing dependency `using` directives via **Roslyn AST (`SyntaxFactory`)**.
+    If Roslyn reports syntax errors, appends them to `syntax_errors_out` (when provided) and returns `[]`.
     """
     if not methods:
         return []
@@ -124,6 +126,8 @@ def inject_methods_at_anchor(
         return []
     res = inject_methods_roslyn(test_file, snippets, extra_usings=extra_usings)
     if res.get("syntax_errors"):
+        if syntax_errors_out is not None:
+            syntax_errors_out.extend(res["syntax_errors"])
         get_logger().warning(
             f"[SCAFFOLD] Skipped injection into {test_file.name}: {res['syntax_errors'][:3]}"
         )

@@ -1089,9 +1089,24 @@ class BuildAndCoverageAgent:
                 list(extra_usings)
                 + _resolve_missing_usings_from_code([candidate], [], symbol_table, collisions)
             ))
-            inserted = inject_methods_at_anchor(test_file, [candidate], extra_usings=cand_usings)
+            inj_errs: List[str] = []
+            inserted = inject_methods_at_anchor(
+                test_file,
+                [candidate],
+                extra_usings=cand_usings,
+                syntax_errors_out=inj_errs,
+            )
             if not inserted:
                 write_text_resilient(test_file, pre_text, encoding=pre_enc)
+                cur_code = candidate.get("full_text") or cur_code
+                if inj_errs:
+                    cur_err = (
+                        "C# syntax errors prevented insertion:\n"
+                        + "\n".join(inj_errs[:6])
+                        + "\nFix every syntax error above (every `new Type` requires `()`, `[]`, or `{ ... }`; end statements with `;`; balance braces)."
+                    )
+                else:
+                    cur_err = "Previous reply could not be inserted as a valid C# test method. Return clean, complete syntax."
                 continue
             ins_name = inserted[0]
 
@@ -1235,10 +1250,20 @@ class BuildAndCoverageAgent:
             pre_inject_text = pre_inject_bytes.decode(pre_inject_enc, errors="ignore")
 
             valid_for_inject = [m for m in generated_methods if m.get("full_text")]
-            injected_names = inject_methods_at_anchor(test_file, valid_for_inject, extra_usings=extra_usings)
+            inj_errs: List[str] = []
+            injected_names = inject_methods_at_anchor(
+                test_file,
+                valid_for_inject,
+                extra_usings=extra_usings,
+                syntax_errors_out=inj_errs,
+            )
             if not injected_names:
                 self.logger.warning(f"[SALVAGE] Roslyn rejected injected batch for `{method_info['name']}` (syntax error); retrying.")
-                repair_feedback = "Previous C# methods had syntax errors and could not be inserted. Return clean, complete [Fact]/[Theory] methods."
+                err_detail = ("\n" + "\n".join(inj_errs[:6])) if inj_errs else ""
+                repair_feedback = (
+                    "Previous C# methods had syntax errors and could not be inserted:"
+                    f"{err_detail}\nReturn clean, complete [Fact]/[Theory] methods (every `new Type` requires `()`, `[]`, or `{{ ... }}`; end statements with `;`)."
+                )
                 continue
             # Zip against `valid_for_inject` so deduplicated names (e.g. `Foo_2`) keep their exact source code!
             injected_src_by_name = {
