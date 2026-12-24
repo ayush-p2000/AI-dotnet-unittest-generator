@@ -1155,6 +1155,105 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertNotIn("Run_Dup2", content)
             self.assertNotIn("Demo.BL.Svc", agent2.class_verified_examples)
 
+    def test_fixer_restores_missing_attrs_heals_slips_and_loads_target_logic(self):
+        from testgen.roslyn_pipeline.test_fixer import (
+            FailingTestCase,
+            _build_common_trap_hints,
+            _find_target_method_source,
+            _restore_missing_test_attrs,
+            fix_failing_tests,
+        )
+
+        # 1. Attribute restoration
+        orig_src = '[Theory]\n[InlineData("a")]\npublic void M(string x)\n{\n    Assert.NotNull(x);\n}'
+        cand = {"name": "M", "has_test_attr": False, "full_text": 'public void M(string x)\n{\n    Assert.Equal("a", x);\n}'}
+        restored = _restore_missing_test_attrs(orig_src, cand)
+        self.assertTrue(restored["has_test_attr"])
+        self.assertIn("[Theory]", restored["full_text"])
+        self.assertIn('[InlineData("a")]', restored["full_text"])
+
+        # 2. Trap hints cover -1 length, Assert.Single, duplicate key, and NullReferenceException
+        hints = _build_common_trap_hints(
+            "ArgumentOutOfRangeException: length ('-1') | Assert.Single() Failure: The collection was empty | An item with the same key has already been added",
+            "",
+        )
+        self.assertIn("length ('-1')", hints)
+        self.assertIn("Assert.Single", hints)
+        self.assertIn("_configData", hints)
+
+        # 3. End-to-end fixer: target logic lookup + missing [Fact] restore + _configData.Add heal
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "Demo.BL"
+            tst_dir = root / "Demo.UnitTests"
+            src_dir.mkdir()
+            tst_dir.mkdir()
+            (src_dir / "Demo.BL.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            (src_dir / "CommonService.cs").write_text(
+                "public class CommonService {\n"
+                "    public string CheckRedeem(string code) { return code.Contains('|') ? \"OK\" : \"\"; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            test_csproj = tst_dir / "Demo.UnitTests.csproj"
+            test_csproj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+                '<ProjectReference Include="..\\Demo.BL\\Demo.BL.csproj" />'
+                '</ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            test_file = tst_dir / "CommonService_AutoGenTests.cs"
+            test_file.write_text(
+                "using Xunit;\n"
+                "public class CommonService_AutoGenTests {\n"
+                "    private readonly CommonService _sut = new();\n"
+                "    [Fact]\n"
+                "    public void CheckRedeem_Valid_ReturnsOk() {\n"
+                '        Assert.Equal("OK", _sut.CheckRedeem("bad"));\n'
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            logic = _find_target_method_source(
+                test_csproj,
+                "Demo.UnitTests.CommonService_AutoGenTests",
+                'Assert.Equal("OK", _sut.CheckRedeem("bad"));',
+                "CheckRedeem_Valid_ReturnsOk",
+            )
+            self.assertIn("CheckRedeem", logic)
+            self.assertIn("Contains('|')", logic)
+
+            case = FailingTestCase(
+                full_test_name="Demo.UnitTests.CommonService_AutoGenTests.CheckRedeem_Valid_ReturnsOk",
+                class_fqn="Demo.UnitTests.CommonService_AutoGenTests",
+                method_name="CheckRedeem_Valid_ReturnsOk",
+                error_message="Assert.Equal() Failure: Strings differ | Expected: \"OK\" | Actual: \"\"",
+                test_file=test_file,
+                test_line=5,
+            )
+            mock_client = CustomModelClient(model_name="Qwen", base_url="https://mock/v1/chat/completions", api_key="tok")
+            # Model omits [Fact] AND uses _configData.Add(k, v)
+            llm_reply = ModelResponse(
+                content=(
+                    "```csharp\n"
+                    "public void CheckRedeem_Valid_ReturnsOk() {\n"
+                    '    _configData.Add("hostUrl", "https://localhost");\n'
+                    '    Assert.Equal("OK", _sut.CheckRedeem("A|B"));\n'
+                    "}\n```"
+                ),
+                model="Qwen",
+            )
+            with patch.object(mock_client, "generate", return_value=llm_reply):
+                with patch("testgen.roslyn_pipeline.test_fixer._build_and_test_single", return_value=(True, "PASS")):
+                    results = fix_failing_tests(test_csproj, model_client=mock_client, cases=[case])
+
+            self.assertEqual(results[0].status, "FIXED")
+            updated = test_file.read_text(encoding="utf-8")
+            self.assertIn("[Fact]", updated)
+            self.assertIn('_configData["hostUrl"] = "https://localhost";', updated)
+            self.assertNotIn("_configData.Add(", updated)
+
 
 if __name__ == "__main__":
     unittest.main()

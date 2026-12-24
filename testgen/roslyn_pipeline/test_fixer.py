@@ -27,19 +27,27 @@ from testgen.logger import get_logger
 from testgen.model_client import CustomModelClient, ModelRateLimitError
 from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn
 
-MAX_FIX_PROMPT_CHARS = 4500
-MAX_HEADER_CHARS = 1200
-MAX_PROD_SNIPPET_CHARS = 1000
-MAX_FIX_RETRIES = 2
+MAX_FIX_PROMPT_CHARS = 7500
+MAX_HEADER_CHARS = 1800
+MAX_PROD_SNIPPET_CHARS = 1800
+MAX_TARGET_LOGIC_CHARS = 2800
+MAX_FIX_RETRIES = 3
 
 FIXER_SYSTEM_PROMPT = (
     "Fix ONE failing C# xUnit test method.\n"
     "Output ONLY the fixed [Fact] or [Theory] method inside ONE ```csharp ... ``` block.\n"
     "Rules:\n"
-    "- Keep the EXACT same method name and test attributes.\n"
+    "- Keep the EXACT same method name and ALL `[Fact]`/`[Theory]`/`[InlineData]` attributes.\n"
     "- NO namespace, using, class, fields, or constructor.\n"
     "- Use xUnit Assert.* ONLY (no FluentAssertions / .Should()).\n"
     "- NEVER remove assertions or use Assert.True(true).\n"
+    "- NEVER call `_sut()` — `_sut` is a FIELD (`_sut.Method(...)`).\n"
+    "- NEVER call `_configData.Add(k, v)` — ALWAYS use `_configData[k] = v;` to avoid duplicate-key ArgumentException.\n"
+    "- AVOID `ArgumentOutOfRangeException` / `length ('-1')`: when production code uses `IndexOf`/`Substring`/`Split`/`Remove`, match the EXACT delimiter, separator, and minimum length shown in `<ProductionCode>` or `<TargetMethodLogic>`.\n"
+    "- AVOID `Assert.Single()` / empty collection mismatches: trace `<TargetMethodLogic>` to populate the exact Arrange properties/mocks that add items (or assert `Assert.Empty` if that branch genuinely yields empty).\n"
+    "- NEVER invent status/code strings (e.g. \"Passed\", \"Error\", \"Success\", \"0000\") unless that exact literal appears in production code.\n"
+    "- Initialize nested DTOs/collections and mock non-null returns to avoid `NullReferenceException`.\n"
+    "- NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`.\n"
     "- Use `global::` fully qualified types whenever ambiguous or required (e.g., `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance`).\n"
     "- Fix the test to match the actual code behavior and existing class fields/mocks."
 )
@@ -309,7 +317,7 @@ def _extract_class_header(file_text: str, first_method_line: int) -> str:
     return header
 
 
-def _read_code_window(path: Optional[Path], center_line: int, radius: int = 12) -> str:
+def _read_code_window(path: Optional[Path], center_line: int, radius: int = 18) -> str:
     if not path or not path.is_file() or center_line <= 0:
         return ""
     try:
@@ -318,8 +326,119 @@ def _read_code_window(path: Optional[Path], center_line: int, radius: int = 12) 
         return ""
     start = max(0, center_line - radius - 1)
     end = min(len(lines), center_line + radius)
-    snippet = "\n".join(f"{idx + 1}: {lines[idx]}" for idx in range(start, end))
-    return snippet[:MAX_PROD_SNIPPET_CHARS]
+    out = []
+    for idx in range(start, end):
+        if (idx + 1) == center_line:
+            out.append(f">>> {idx + 1}: {lines[idx]}  // <--- EXCEPTION THROWN HERE")
+        else:
+            out.append(f"    {idx + 1}: {lines[idx]}")
+    return "\n".join(out)[:MAX_PROD_SNIPPET_CHARS]
+
+
+def _build_common_trap_hints(error_text: str, stack_text: str) -> str:
+    """Adds crisp, targeted coaching hints for the most frequent weak-model C# test failures."""
+    blob_l = f"{error_text}\n{stack_text}".lower()
+    tips: List[str] = []
+    if "automapper" in blob_l or "licenseaccessor" in blob_l:
+        tips.append(
+            "- AutoMapper v15+ `LicenseAccessor..ctor`: pass `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance` as the 2nd argument to `new MapperConfiguration(cfg => { ... }, global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance)`."
+        )
+    if "length ('-1')" in blob_l or "argumentoutofrangeexception" in blob_l or "substring" in blob_l:
+        tips.append(
+            "- `length ('-1')` / `ArgumentOutOfRangeException`: ensure string inputs contain the EXACT delimiter, separator, prefix, and minimum length expected by `IndexOf`/`Substring`/`Split` so length is never `-1`."
+        )
+    if "same key has already been added" in blob_l:
+        tips.append("- Duplicate dictionary key: use `_configData[\"key\"] = val;`, NEVER `_configData.Add(...)`.")
+    if "assert.single" in blob_l or "collection was empty" in blob_l:
+        tips.append(
+            "- `Assert.Single` / empty collection: trace `<TargetMethodLogic>` to verify which Arrange inputs or mocked returns cause an item to be added (or assert `Assert.Empty` if this branch genuinely yields empty)."
+        )
+    if "nullreferenceexception" in blob_l:
+        tips.append("- `NullReferenceException`: initialize nested DTOs/collections and mock non-null return objects for every dereferenced dependency call.")
+    if any(k in blob_l for k in ("assert.equal", "assert.null", "assert.notnull", "expected:", "actual:")):
+        tips.append("- Assertion mismatch: trace the exact `return` statement(s) in `<TargetMethodLogic>` before editing the assertion or Arrange input — never invent literals not in the code.")
+    if "can not instantiate proxy of class" in blob_l:
+        tips.append("- Moq cannot proxy a class without an accessible parameterless constructor — pass a concrete instance or `default!` instead of `new Mock<T>()`.")
+    return "\n".join(tips)
+
+
+def _find_target_method_source(
+    test_csproj: Optional[Path],
+    class_fqn: str,
+    method_text: str,
+    method_name: str,
+) -> str:
+    """
+    Finds the production method source code called via `_sut.<Method>(...)` (useful on
+    assertion failures like `Assert.Single()` where stack traces have NO production frame).
+    """
+    if not test_csproj:
+        return ""
+    m_call = re.search(r"_sut\s*\.\s*([A-Z][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(", method_text or "")
+    called_name = m_call.group(1) if m_call else (method_name.split("_", 1)[0] if "_" in method_name else "")
+    if not called_name:
+        return ""
+
+    short_cls = class_fqn.rsplit(".", 1)[-1]
+    target_cls_name = re.sub(r"(?:_AutoGenTests|AdditionalTests|Tests?)$", "", short_cls)
+    if not target_cls_name:
+        return ""
+
+    # Search sibling project directories referenced by test_csproj
+    proj_dir = Path(test_csproj).resolve().parent
+    search_roots: List[Path] = []
+    try:
+        import xml.etree.ElementTree as _ET
+        doc = _ET.parse(test_csproj)
+        for pr in doc.getroot().iter():
+            if pr.tag.endswith("ProjectReference"):
+                inc = pr.attrib.get("Include", "").replace("\\", "/")
+                if inc:
+                    cand_dir = (proj_dir / inc).resolve().parent
+                    if cand_dir.is_dir():
+                        search_roots.append(cand_dir)
+    except Exception:
+        pass
+    if not search_roots and proj_dir.parent.is_dir():
+        search_roots.append(proj_dir.parent)
+
+    for root_dir in search_roots[:6]:
+        for src_file in root_dir.rglob(f"{target_cls_name}.cs"):
+            try:
+                src_text = src_file.read_text(encoding="utf-8-sig", errors="ignore")
+            except OSError:
+                continue
+            parsed = parse_test_methods_roslyn(src_text)
+            matches = [m for m in (parsed.get("methods") or []) if m.get("name") == called_name]
+            if matches:
+                # Prefer overload whose body best fits context
+                picked = matches[0]
+                return f"// {src_file.name}: {called_name}\n" + (picked.get("full_text") or "").strip()[:MAX_TARGET_LOGIC_CHARS]
+    return ""
+
+
+def _restore_missing_test_attrs(original_method_text: str, candidate: Dict) -> Dict:
+    """
+    If a weak model omits `[Fact]` / `[Theory]` / `[InlineData]` on a valid fixed method body,
+    deterministically restores the exact original attribute block so we never waste retries.
+    """
+    if candidate.get("has_test_attr"):
+        return candidate
+    orig_attrs: List[str] = []
+    for raw_ln in (original_method_text or "").splitlines():
+        st = raw_ln.strip()
+        if not st:
+            continue
+        if st.startswith("[") and st.endswith("]"):
+            orig_attrs.append(st)
+        elif orig_attrs:
+            break
+    if not orig_attrs:
+        return candidate
+    updated = dict(candidate)
+    updated["full_text"] = "\n".join(orig_attrs) + "\n" + (candidate.get("full_text") or "").lstrip()
+    updated["has_test_attr"] = True
+    return updated
 
 
 def build_fix_prompt(
@@ -327,28 +446,25 @@ def build_fix_prompt(
     method_source: str,
     class_header: str,
     retry_error: Optional[str] = None,
+    target_method_logic: str = "",
 ) -> Tuple[str, str]:
-    """Builds a minimal, high-signal prompt tailored for weaker models."""
+    """Builds a concise, high-signal prompt giving weak models ALL metadata needed to fix the test."""
     sections: List[str] = [
         f"<FailingTest file=\"{case.test_file.name if case.test_file else ''}\">\n{method_source.strip()}\n</FailingTest>",
         f"<Failure>\nTest: {case.full_test_name}\nError: {case.error_message}\n{case.stack_trace}\n</Failure>",
     ]
-    if "automapper" in f"{case.error_message}\n{case.stack_trace}".lower() or "licenseaccessor" in f"{case.error_message}\n{case.stack_trace}".lower():
-        sections.append(
-            "<AutoMapperHint>\n"
-            "AutoMapper v15+ `LicenseAccessor..ctor(IGlobalConfiguration, ILoggerFactory)` throws NullReferenceException "
-            "when `ILoggerFactory` is null.\n"
-            "Fix by passing `global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance` as the 2nd argument to "
-            "`new MapperConfiguration(cfg => { ... }, global::Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance)`.\n"
-            "</AutoMapperHint>"
-        )
+    trap_hints = _build_common_trap_hints(case.error_message, case.stack_trace)
+    if trap_hints:
+        sections.append(f"<CommonTrapHints>\n{trap_hints}\n</CommonTrapHints>")
     prod_snippet = _read_code_window(case.prod_file, case.prod_line)
     if prod_snippet:
         sections.append(f"<ProductionCode file=\"{case.prod_file.name}\">\n{prod_snippet}\n</ProductionCode>")
+    if target_method_logic:
+        sections.append(f"<TargetMethodLogic>\n{target_method_logic[:MAX_TARGET_LOGIC_CHARS]}\n</TargetMethodLogic>")
     if class_header:
         sections.append(f"<TestClassHeader>\n{class_header}\n</TestClassHeader>")
     if retry_error:
-        sections.append(f"<RetryError>\n{retry_error.strip()[:700]}\n</RetryError>")
+        sections.append(f"<RetryError>\n{retry_error.strip()[:900]}\n</RetryError>")
 
     user_prompt = "\n\n".join(sections)
     if len(user_prompt) > MAX_FIX_PROMPT_CHARS:
@@ -508,10 +624,18 @@ def fix_failing_tests(
         # Header ends just before the FIRST test method so fields/ctor context is accurate
         first_m_line = min(int(m["start_line"]) for m in (parsed.get("methods") or [target_m]))
         header = _extract_class_header(original_text, first_m_line)
+        target_logic = _find_target_method_source(
+            test_csproj=test_csproj,
+            class_fqn=case.class_fqn,
+            method_text=target_m.get("full_text") or "",
+            method_name=case.method_name,
+        )
         retry_err: Optional[str] = None
         fixed = False
         attempts = 0
         last_reason = ""
+
+        from testgen.roslyn_pipeline.agents import _auto_fix_common_syntax_slips
 
         for attempt in range(1, MAX_FIX_RETRIES + 1):
             attempts = attempt
@@ -520,6 +644,7 @@ def fix_failing_tests(
                 method_source=target_m["full_text"],
                 class_header=header,
                 retry_error=retry_err,
+                target_method_logic=target_logic,
             )
             try:
                 resp = client.generate(system_prompt=sys_p, user_prompt=user_p, response_contract="method_tests")
@@ -533,14 +658,27 @@ def fix_failing_tests(
             code = extract_csharp_code(resp.content)
             cand_parsed = parse_test_methods_roslyn(code) if code.strip() else {"methods": []}
             cands = cand_parsed.get("methods") or []
-            if len(cands) != 1:
-                retry_err = f"Expected exactly 1 method named `{case.method_name}`, got {len(cands)}."
+            if not cands:
+                retry_err = f"Expected 1 method named `{case.method_name}`, got 0 valid C# methods."
                 last_reason = retry_err
                 continue
 
-            val_err = _validate_fixed_method(case.method_name, cands[0])
+            # If multiple methods returned (e.g. helper + test), pick the matching test method instead of aborting
+            picked = next((m for m in cands if m.get("name") == case.method_name), cands[0])
+            # Auto-restore omitted [Fact]/[Theory]/[InlineData] attributes from original method
+            picked = _restore_missing_test_attrs(target_m["full_text"], picked)
+            # Auto-heal trivial weak-model slips (`_sut().`, `_configData.Add(k, v)`)
+            picked = _auto_fix_common_syntax_slips(picked)
+            # If the model returned 1 method and slightly altered its name, restore original name
+            if len(cands) == 1 and picked.get("name") and picked.get("name") != case.method_name:
+                old_nm = picked["name"]
+                picked = dict(picked)
+                picked["full_text"] = re.sub(rf"\b{re.escape(old_nm)}\b", case.method_name, picked["full_text"], count=1)
+                picked["name"] = case.method_name
+
+            val_err = _validate_fixed_method(case.method_name, picked)
             if val_err:
-                retry_err = f"Validation rejected output: {val_err}. Keep `{case.method_name}` and its assertions."
+                retry_err = f"Validation rejected output: {val_err}. Keep `{case.method_name}`, its attributes, and real assertions."
                 last_reason = val_err
                 continue
 
@@ -548,7 +686,7 @@ def fix_failing_tests(
                 original_text,
                 int(target_m["start_line"]),
                 int(target_m["end_line"]),
-                cands[0]["full_text"],
+                picked["full_text"],
             )
             write_text_resilient(case.test_file, patched, encoding=encoding)
             ok, msg = _build_and_test_single(test_csproj, case.class_fqn, case.method_name)

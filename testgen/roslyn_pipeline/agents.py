@@ -46,13 +46,17 @@ SINGLE_REPAIR_SYSTEM_PROMPT = (
     "Fix ONE failing C# xUnit test method.\n"
     "Output ONLY the single fixed [Fact] or [Theory] method inside ONE ```csharp ... ``` block.\n"
     "Rules:\n"
-    "- Keep the EXACT same method name and test attribute.\n"
+    "- Keep the EXACT same method name and ALL `[Fact]`/`[Theory]`/`[InlineData]` attributes.\n"
     "- NO namespace, using, class declarations, fields, or constructors.\n"
     "- Pure xUnit Assert.* ONLY (no FluentAssertions/.Should()).\n"
     "- NEVER remove assertions or write Assert.True(true).\n"
     "- NEVER call `_sut()` — `_sut` is a FIELD (`_sut.Method(...)`).\n"
     "- NEVER call `_configData.Add(k, v)` — always use `_configData[k] = v;` to avoid duplicate-key ArgumentException.\n"
-    "- Initialize nested DTOs/collections and mock non-null returns so the exception/assertion is fixed.\n"
+    "- AVOID `ArgumentOutOfRangeException` / `length ('-1')`: when production code calls `IndexOf`/`Substring`/`Split`/`Remove`, format string inputs with the EXACT delimiter, prefix, and minimum length shown in production code.\n"
+    "- AVOID `Assert.Single()` / `collection was empty`: verify which Arrange inputs or mocked returns cause items to be added in `<TargetMethodLogic>`.\n"
+    "- NEVER invent status/code strings (e.g. \"Passed\", \"Error\", \"Success\", \"0000\") not present in `<TargetMethodLogic>`.\n"
+    "- Initialize nested DTOs/collections and mock non-null returns so `NullReferenceException` never occurs.\n"
+    "- NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`.\n"
     "- On Assert.Equal/Assert.Null/Assert.NotNull mismatches, trace the actual `return` statements in <TargetMethodLogic> and either fix the Arrange input to enter the intended branch OR match the exact returned value."
 )
 
@@ -71,10 +75,10 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "\n"
     "MANDATORY RULES:\n"
     "1. TARGET UNCOVERED BLOCKS ONLY: Write 1 focused test method per block in `<UncoveredBlocks>` (2–4 tests total per call). Do NOT write generic happy-path tests for already-covered lines.\n"
-    "2. TRACE ACTUAL RETURNS: Before writing `Assert.Equal`, `Assert.Null`, or `Assert.NotNull`, trace the exact `return` expression(s) and property assignments executed by your Arrange inputs.\n"
+    "2. TRACE ACTUAL RETURNS: Before writing `Assert.Equal`, `Assert.Null`, `Assert.NotNull`, or `Assert.Single`, trace the exact `return` expression(s), list `.Add(...)` guards, and property assignments executed by your Arrange inputs.\n"
     "3. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent(expected, actual)`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<OkObjectResult>(...)`, `await Assert.ThrowsAsync<T>(...)`).\n"
     "4. INITIALIZE NESTED OBJECTS & LISTS: Populate nested request/header/detail DTO properties and collections (never leave them `null` unless specifically testing a null-guard branch) to avoid `NullReferenceException`.\n"
-    "5. MATCH STRING FORMATS & DELIMITERS: When code uses `IndexOf`, `Substring`, `Split`, or `DateTime.Parse`, match the exact format/delimiter shown in `<TargetMethod>`, helpers, or `<ExistingTestExample>` so `Substring` never gets `-1`.\n"
+    "5. NO `-1` LENGTH / `Substring` / `IndexOf` CRASHES: When code calls `IndexOf`, `LastIndexOf`, `Substring`, `Remove`, or `Split`, ALWAYS craft string inputs containing the exact delimiter, separator, prefix, and minimum length required (e.g. from `<TargetMethod>`, helpers, or `<ExistingTestExample>`) so `Substring` never gets `-1` (`ArgumentOutOfRangeException`).\n"
     "6. MOCK NON-NULL RETURNS: When the method dereferences a mocked dependency's return value (`res.Foo`), configure `.Returns(...)`/`.ReturnsAsync(...)` with an initialized object — never rely on Moq's default `null`.\n"
     "7. DATES & TIMES: NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or compare `.Date` / `Assert.InRange(...)`.\n"
     "8. COLLISIONS: Always use `global::Full.Namespace.TypeName` for every type marked `[COLLISION: use global::]`.\n"
@@ -799,8 +803,25 @@ class TestGeneratorAgent:
         parts = [
             f"<ScaffoldHeader>\n{scaffold_header}\n</ScaffoldHeader>",
             f"<FailingTest name=\"{method_name}\">\n```csharp\n{broken_code.strip()}\n```\n</FailingTest>",
-            f"<Error>\n{error_detail.strip()[:1200]}\n</Error>",
+            f"<Error>\n{error_detail.strip()[:1800]}\n</Error>",
         ]
+        err_l = (error_detail or "").lower()
+        trap_tips: List[str] = []
+        if "length ('-1')" in err_l or "argumentoutofrangeexception" in err_l or "substring" in err_l:
+            trap_tips.append(
+                "- `length ('-1')` / `ArgumentOutOfRangeException`: your input string is missing the delimiter/separator or minimum length expected by `IndexOf`/`Substring`/`Split`. Match the exact format in production code."
+            )
+        if "same key has already been added" in err_l:
+            trap_tips.append("- Duplicate key: use `_configData[\"key\"] = val;`, NEVER `_configData.Add(...)`.")
+        if "assert.single" in err_l or "collection was empty" in err_l:
+            trap_tips.append(
+                "- `Assert.Single` / empty collection: check `<TargetMethodLogic>` to see which Arrange input/mock return adds an item to the list (or assert `Assert.Empty` if this branch returns empty)."
+            )
+        if "nullreferenceexception" in err_l:
+            trap_tips.append("- `NullReferenceException`: initialize nested DTOs/collections and mock non-null returns for dereferenced calls.")
+        if trap_tips:
+            parts.append("<CommonTrapHints>\n" + "\n".join(trap_tips) + "\n</CommonTrapHints>")
+
         is_assert_mismatch = any(k in (error_detail or "") for k in ("Assert.", "Expected:", "Actual:"))
         if throwing_snippet:
             parts.append(
@@ -824,16 +845,34 @@ class TestGeneratorAgent:
         parsed = parse_test_methods_roslyn(raw_code)
         cands = [
             m for m in (parsed.get("methods") or [])
-            if m.get("has_test_attr") and not m.get("uses_fluent_assertions") and not m.get("uses_dbcontext_mock")
+            if not m.get("uses_fluent_assertions") and not m.get("uses_dbcontext_mock")
         ]
         if not cands:
             return None
         picked = next((m for m in cands if m.get("name") == method_name), cands[0])
+        # Auto-restore missing [Fact]/[Theory] attributes from original broken_code if omitted by weak model
+        if not picked.get("has_test_attr"):
+            orig_attrs = [
+                ln.strip() for ln in (broken_code or "").splitlines()
+                if ln.strip().startswith("[") and ln.strip().endswith("]")
+            ]
+            if orig_attrs:
+                picked = dict(picked)
+                picked["full_text"] = "\n".join(orig_attrs) + "\n" + (picked.get("full_text") or "").lstrip()
+                picked["has_test_attr"] = True
+            else:
+                return None
         body = picked.get("full_text") or ""
         if re.search(r"Assert\.True\s*\(\s*true\s*\)", body):
             return None
         if not re.search(r"\b(?:Assert\.|Verify\s*\(|Throws(?:Async)?\s*<)", body):
             return None
+        if picked.get("name") != method_name:
+            picked = dict(picked)
+            picked["full_text"] = re.sub(
+                rf"\b{re.escape(picked['name'])}\b", method_name, picked["full_text"], count=1
+            )
+            picked["name"] = method_name
         return _auto_fix_common_syntax_slips(picked)
 
 
