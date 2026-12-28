@@ -506,6 +506,58 @@ _CF_HEADER_RE = re.compile(
 )
 
 
+def _strip_csharp_strings_and_comments(line: str) -> str:
+    """Strips string/char literals and inline comments so brace/header scanning ignores fake braces."""
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            end = line.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch == "@" and nxt == '"':
+            i += 2
+            while i < n:
+                if line[i] == '"':
+                    if i + 1 < n and line[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if line[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if line[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_leading_closes(code_line: str) -> Tuple[int, str]:
+    """Counts leading `}` tokens (e.g. `} else if (...) {`) and returns `(count, remainder)`."""
+    s = code_line.strip()
+    closes = 0
+    while s.startswith("}"):
+        closes += 1
+        s = s[1:].lstrip()
+    return closes, s
+
+
 def _extract_uncovered_block_specs(
     source_code: str,
     start_line: int,
@@ -516,7 +568,8 @@ def _extract_uncovered_block_specs(
 ) -> List[Dict[str, Any]]:
     """
     Groups `hits=0` lines into contiguous blocks and extracts enclosing control-flow
-    predicates guarding each block, sorted largest-first for max coverage per single test.
+    predicates guarding each block (handling `} else {`, strings/comments, and nested
+    braceless headers), sorted largest-first for max coverage per single test.
     """
     if not source_code or not uncovered_lines:
         return []
@@ -544,29 +597,45 @@ def _extract_uncovered_block_specs(
     enclosing_at: Dict[int, List[str]] = {}
     scope_stack: List[Tuple[int, str]] = []
     depth = 0
-    pending_header = ""
+    pending_headers: List[str] = []
     for offset, raw in enumerate(src_lines):
         ln_no = start_line + offset
-        stripped = raw.strip()
-        if _CF_HEADER_RE.match(stripped):
-            pending_header = stripped[:110]
-        active = [h for _, h in scope_stack if h]
-        if _CF_HEADER_RE.match(stripped) and (not active or active[-1] != pending_header):
-            active.append(pending_header)
-        enclosing_at[ln_no] = list(active[-4:])
-
-        opens = stripped.count("{")
-        closes = stripped.count("}")
-        for _ in range(opens):
-            depth += 1
-            scope_stack.append((depth, pending_header))
-            pending_header = ""
-        for _ in range(closes):
+        clean = _strip_csharp_strings_and_comments(raw)
+        lead_closes, rest = _split_leading_closes(clean)
+        # Close preceding blocks BEFORE matching/pushing `} else if (...) {` or `} catch {`
+        for _ in range(lead_closes):
             if scope_stack:
                 scope_stack.pop()
             depth = max(0, depth - 1)
-        if opens == 0 and stripped.endswith(";"):
-            pending_header = ""
+            pending_headers.clear()
+
+        is_cf = bool(_CF_HEADER_RE.match(rest))
+        if is_cf:
+            hdr_text = raw.strip().lstrip("}").strip()[:110]
+            if hdr_text:
+                pending_headers.append(hdr_text)
+
+        active = [h for _, h in scope_stack if h]
+        for ph in pending_headers:
+            if not active or active[-1] != ph:
+                active.append(ph)
+        enclosing_at[ln_no] = list(active[-4:])
+
+        opens = rest.count("{")
+        trail_closes = rest.count("}")
+        for idx_o in range(opens):
+            depth += 1
+            attached = pending_headers.pop(0) if (idx_o == 0 and pending_headers) else ""
+            if idx_o == 0 and pending_headers:
+                attached = " -> ".join([attached] + pending_headers) if attached else " -> ".join(pending_headers)
+                pending_headers.clear()
+            scope_stack.append((depth, attached))
+        for _ in range(trail_closes):
+            if scope_stack:
+                scope_stack.pop()
+            depth = max(0, depth - 1)
+        if opens == 0 and rest.endswith(";") and not is_cf:
+            pending_headers.clear()
 
     blocks.sort(key=len, reverse=True)
     specs: List[Dict[str, Any]] = []
@@ -576,9 +645,10 @@ def _extract_uncovered_block_specs(
         label = f"line {b_start}" if b_start == b_end else f"lines {b_start}-{b_end}"
         guards = enclosing_at.get(b_start, [])
         if not guards and b_start > start_line:
-            prev_line = src_lines[b_start - start_line - 1].strip()
-            if _CF_HEADER_RE.match(prev_line):
-                guards = [prev_line[:110]]
+            prev_clean = _strip_csharp_strings_and_comments(src_lines[b_start - start_line - 1])
+            _pc, prev_rest = _split_leading_closes(prev_clean)
+            if _CF_HEADER_RE.match(prev_rest):
+                guards = [src_lines[b_start - start_line - 1].strip().lstrip("}").strip()[:110]]
         guard_str = " -> ".join(guards) if guards else "(method entry / unconditional block)"
         key_prefix = f"helper:{helper_name}" if is_helper and helper_name else "main"
         specs.append({
@@ -680,34 +750,55 @@ def _slice_large_method_for_target_block(
         if off >= 4 and _CF_HEADER_RE.match(src_lines[off].strip()):
             break
 
-    # 2. Exact enclosing control-flow headers leading to `b_start`
-    scope_stack: List[Tuple[int, int]] = []  # (brace_depth, header_offset)
+    # 2. Exact enclosing control-flow header spans leading to `b_start`
+    #    (handles `} else {`, strings/comments, multi-line `if (...)`, and nested braceless `if`s)
+    scope_stack: List[Tuple[int, List[int]]] = []  # (brace_depth, header_offsets)
     depth = 0
-    pending_off = -1
+    pending_spans: List[List[int]] = []
+    in_header_paren = 0
     for off, raw in enumerate(src_lines):
         ln_no = start_line + off
-        stripped = raw.strip()
-        if _CF_HEADER_RE.match(stripped):
-            pending_off = off
-        if ln_no == b_start:
-            for _d, h_off in scope_stack:
-                if h_off >= 0:
-                    keep.add(h_off)
-            if pending_off >= 0:
-                keep.add(pending_off)
-            break
-        opens = stripped.count("{")
-        closes = stripped.count("}")
-        for _ in range(opens):
-            depth += 1
-            scope_stack.append((depth, pending_off))
-            pending_off = -1
-        for _ in range(closes):
+        clean = _strip_csharp_strings_and_comments(raw)
+        lead_closes, rest = _split_leading_closes(clean)
+        for _ in range(lead_closes):
             if scope_stack:
                 scope_stack.pop()
             depth = max(0, depth - 1)
-        if opens == 0 and stripped.endswith(";"):
-            pending_off = -1
+            pending_spans.clear()
+            in_header_paren = 0
+
+        is_cf = bool(_CF_HEADER_RE.match(rest))
+        if is_cf:
+            pending_spans.append([off])
+            in_header_paren = rest.count("(") - rest.count(")")
+        elif in_header_paren > 0 and pending_spans and len(pending_spans[-1]) < 6:
+            pending_spans[-1].append(off)
+            in_header_paren = max(0, in_header_paren + rest.count("(") - rest.count(")"))
+
+        if ln_no >= b_start:
+            for _d, h_offs in scope_stack:
+                keep.update(h_offs)
+            for span in pending_spans:
+                keep.update(span)
+            break
+
+        opens = rest.count("{")
+        trail_closes = rest.count("}")
+        for idx_o in range(opens):
+            depth += 1
+            attached_offs: List[int] = []
+            if idx_o == 0 and pending_spans:
+                for span in pending_spans:
+                    attached_offs.extend(span)
+                pending_spans.clear()
+                in_header_paren = 0
+            scope_stack.append((depth, attached_offs))
+        for _ in range(trail_closes):
+            if scope_stack:
+                scope_stack.pop()
+            depth = max(0, depth - 1)
+        if opens == 0 and in_header_paren <= 0 and rest.endswith(";") and not is_cf:
+            pending_spans.clear()
 
     # 3. Context window around the target block
     ctx_lo = max(0, (b_start - start_line) - 10)
@@ -890,13 +981,31 @@ def _select_relevant_helpers(
 
     picked: List[Dict[str, Any]] = []
     used_lines = 0
+    picked_text = focus_text or ""
+    # First pick prio 0/1 helpers directly tied to the target block
     for prio, h in scored:
-        if prio == 2 and picked:
+        if prio == 2:
             continue
         h_lines = len((h.get("source_code") or "").splitlines())
         if used_lines >= max_lines and picked:
             break
         picked.append(h)
+        used_lines += min(h_lines, max_lines)
+        picked_text += "\n" + (h.get("source_code") or "")
+    # Then allow 1-hop transitive private helpers called by an already-picked helper (if budget remains)
+    picked_names = {h.get("name") for h in picked}
+    for prio, h in scored:
+        if prio != 2 or h.get("name") in picked_names:
+            continue
+        hn = h.get("name") or ""
+        called_by_picked = bool(hn and re.search(rf"\b{re.escape(hn)}\s*\(", picked_text))
+        if picked and not called_by_picked:
+            continue
+        h_lines = len((h.get("source_code") or "").splitlines())
+        if used_lines >= max_lines and picked:
+            break
+        picked.append(h)
+        picked_names.add(hn)
         used_lines += min(h_lines, max_lines)
     return picked
 
@@ -1003,7 +1112,36 @@ def build_method_prompt(
         "</OutputNow>"
     )
 
+    # Hard invariant: even for 300-line contiguous uncovered blocks or huge ctors,
+    # keep `core_text + output_now_tail <= MAX_PROMPT_CHARS` cleanly (head + tail of block).
     core_text = "\n\n".join(core_sections)
+    max_core = max(1200, MAX_PROMPT_CHARS - len(output_now_tail))
+    if len(core_text) > max_core:
+        if len(compact_header) > 3500:
+            hdr_lines = compact_header.splitlines()
+            kept_hdr: List[str] = []
+            h_used = 0
+            for hl in hdr_lines:
+                if h_used + len(hl) + 1 > 3400:
+                    kept_hdr.append("// ... [additional scaffold fields omitted]")
+                    break
+                kept_hdr.append(hl)
+                h_used += len(hl) + 1
+            compact_header = "\n".join(kept_hdr)
+            core_sections[0] = f"<ScaffoldHeader>\n{compact_header}\n</ScaffoldHeader>"
+        overhead = sum(len(s) for i, s in enumerate(core_sections) if i != 1) + 2 * (len(core_sections) - 1)
+        code_cap = max(600, max_core - overhead - 120)
+        if len(target_block_code) > code_cap:
+            head_len = int(code_cap * 0.65)
+            tail_len = max(180, code_cap - head_len - 50)
+            target_block_code = (
+                target_block_code[:head_len].rstrip()
+                + "\n// ... [middle trimmed to fit prompt budget]\n"
+                + target_block_code[-tail_len:].lstrip()
+            )
+            core_sections[1] = f"<TargetMethod name=\"{method['name']}\" class=\"{target_cls['global_name']}\">\n```csharp\n{target_block_code}\n```\n</TargetMethod>"
+        core_text = "\n\n".join(core_sections)
+
     remaining = max(0, MAX_PROMPT_CHARS - len(core_text) - len(output_now_tail))
     optional_sections: List[str] = []
 
@@ -1236,21 +1374,25 @@ class TestGeneratorAgent:
                 continue
             valid_methods.append(_auto_fix_common_syntax_slips(m))
 
+        dropped_extra = 0
         if single_method_only and len(valid_methods) > 1:
-            dropped = len(valid_methods) - 1
+            dropped_extra = len(valid_methods) - 1
             valid_methods = valid_methods[:1]
             self.logger.info(
-                f"[AGENT 1] `{target_label}` single-test mode: keeping `{valid_methods[0]['name']}` (dropped {dropped} extra)."
+                f"[AGENT 1] `{target_label}` single-test mode: keeping `{valid_methods[0]['name']}` (dropped {dropped_extra} extra)."
             )
 
         if not parsed_methods:
             outcome = "empty:roslyn_0_methods"
         elif not valid_methods:
             outcome = f"empty:all_rejected({','.join(dict.fromkeys(reject_tags))})"
-        elif reject_tags:
-            outcome = f"ok:{len(valid_methods)}(rejected:{len(reject_tags)})"
         else:
-            outcome = f"ok:{len(valid_methods)}"
+            notes: List[str] = []
+            if reject_tags:
+                notes.append(f"rejected:{len(reject_tags)}")
+            if dropped_extra:
+                notes.append(f"dropped_extra:{dropped_extra}")
+            outcome = f"ok:{len(valid_methods)}" + (f"({','.join(notes)})" if notes else "")
 
         log_model_interaction(
             agent="AGENT_1",
@@ -1801,7 +1943,37 @@ class BuildAndCoverageAgent:
             result.iterations_used = iteration
             pre_rate = result.final_line_rate
             pre_uncov_set = set(result.uncovered_lines)
+            pre_helper_uncov: Dict[str, Set[int]] = {
+                (h.get("name") or ""): set(h.get("uncovered_lines") or [])
+                for h in work_item.attached_private_helpers
+                if h.get("name")
+            }
             pre_batch_locked = list(locked_passing)
+
+            def _refresh_helpers_from_cc(cov_cls: Any) -> Tuple[int, int]:
+                gained_h = 0
+                left_h = 0
+                for h in work_item.attached_private_helpers:
+                    hn = h.get("name") or ""
+                    if not hn:
+                        continue
+                    if cov_cls is not None and cov_cls.lines_valid > 0:
+                        h_rate, h_uncov, h_partials = compute_method_line_coverage(h, cov_cls)
+                        h["uncovered_lines"] = h_uncov
+                        h["partial_branch_lines"] = h_partials
+                        h["line_rate"] = h_rate
+                    cur_h = set(h.get("uncovered_lines") or [])
+                    h_prev = pre_helper_uncov.get(hn, set())
+                    if h_prev:
+                        gained_h += len(h_prev - cur_h)
+                    left_h += len(cur_h)
+                return gained_h, left_h
+
+            def _restore_helper_uncov() -> None:
+                for h in work_item.attached_private_helpers:
+                    hn = h.get("name") or ""
+                    if hn in pre_helper_uncov:
+                        h["uncovered_lines"] = sorted(pre_helper_uncov[hn])
 
             # Pick ONE uncovered block per LLM call (keep current block only while retrying a specific repair)
             if repair_feedback is None or current_block is None:
@@ -1809,7 +1981,11 @@ class BuildAndCoverageAgent:
                 next_blk = _pick_next_block(cur_uncov_list)
                 if next_blk is not None:
                     current_block = next_blk
-                elif current_block is not None and attempted_block_keys and cur_uncov_list:
+                elif (
+                    current_block is not None
+                    and attempted_block_keys
+                    and (cur_uncov_list or any(h.get("uncovered_lines") for h in work_item.attached_private_helpers))
+                ):
                     # Only stop if every block was already attempted at least once AND we already saw a 0-gain batch
                     if consecutive_no_gain >= 1:
                         self.logger.info(
@@ -2023,23 +2199,26 @@ class BuildAndCoverageAgent:
                 remove_test_methods_roslyn(test_file, failed_now)
                 result.removed_failed.extend(sorted(failed_now))
 
-            # Evaluate method coverage from cumulative Cobertura XML
+            # Evaluate method + attached private helper coverage from cumulative Cobertura XML
             cc = get_class_coverage(snap, target_cls["full_name"])
             m_rate, m_uncov, m_partials = compute_method_line_coverage(method_info, cc)
             newly_covered = sorted(pre_uncov_set - set(m_uncov)) if pre_uncov_set else []
-            made_gain = bool(newly_covered) or (not pre_uncov_set and m_rate > pre_rate)
+            helper_gained, helper_left = _refresh_helpers_from_cc(cc)
+            total_new_lines = len(newly_covered) + helper_gained
+            has_pre_uncov = bool(pre_uncov_set) or any(pre_helper_uncov.values())
+            made_gain = (total_new_lines > 0) or (not has_pre_uncov and m_rate > pre_rate)
 
             work_item.uncovered_lines = m_uncov
             work_item.partial_branch_lines = m_partials
             result.final_line_rate = m_rate
             result.uncovered_lines = m_uncov
 
-            # Immediate Success Exit: build ok, tests pass, method line-rate > target
-            if not failed_now and m_rate > self.coverage_target_rate:
+            # Immediate Success Exit: build ok, tests pass, method line-rate > target AND no helper lines left unhit
+            if not failed_now and m_rate > self.coverage_target_rate and helper_left == 0:
                 result.status = "PASS"
                 self.logger.info(
                     f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% line coverage "
-                    f"(+{len(newly_covered)} line(s))."
+                    f"(+{total_new_lines} line(s))."
                 )
                 return result
 
@@ -2140,9 +2319,11 @@ class BuildAndCoverageAgent:
                     post_rate, post_uncov, post_partials = compute_method_line_coverage(method_info, post_cc)
                     if post_cc is not None and post_cc.lines_valid > 0:
                         post_newly_covered = sorted(pre_uncov_set - set(post_uncov)) if pre_uncov_set else []
-                        post_made_gain = bool(post_newly_covered) or (not pre_uncov_set and post_rate > pre_rate)
+                        post_h_gained, post_h_left = _refresh_helpers_from_cc(post_cc)
+                        post_total_new = len(post_newly_covered) + post_h_gained
+                        post_made_gain = (post_total_new > 0) or (not has_pre_uncov and post_rate > pre_rate)
 
-                        if post_rate > self.coverage_target_rate:
+                        if post_rate > self.coverage_target_rate and post_h_left == 0:
                             for l_txt, ex_code in pending_lessons:
                                 _commit_lesson(l_txt, ex_code)
                             m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
@@ -2153,16 +2334,17 @@ class BuildAndCoverageAgent:
                             result.status = "PASS"
                             self.logger.info(
                                 f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% "
-                                f"after sub-iteration (+{len(post_newly_covered)} line(s))."
+                                f"after sub-iteration (+{post_total_new} line(s))."
                             )
                             return result
 
-                        if pre_uncov_set and not post_made_gain and batch_newly_locked:
+                        if has_pre_uncov and not post_made_gain and batch_newly_locked:
                             # Revert redundant rescued batch so 0-gain tests never bloat the file or poison examples!
                             write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                             locked_passing = list(pre_batch_locked)
                             result.locked_passed = list(pre_batch_locked)
                             work_item.uncovered_lines = sorted(pre_uncov_set)
+                            _restore_helper_uncov()
                             result.uncovered_lines = sorted(pre_uncov_set)
                             result.final_line_rate = pre_rate
                             consecutive_no_gain += 1
@@ -2188,6 +2370,7 @@ class BuildAndCoverageAgent:
                         for l_txt, ex_code in pending_lessons:
                             _commit_lesson(l_txt, ex_code)
                         m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
+                        helper_left = post_h_left
                         work_item.uncovered_lines = m_uncov
                         work_item.partial_branch_lines = m_partials
                         result.final_line_rate = m_rate
@@ -2196,14 +2379,14 @@ class BuildAndCoverageAgent:
                         last_clean_enc = "utf-8-sig" if cur_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
                         last_clean_text = cur_bytes.decode(last_clean_enc, errors="ignore")
                         self.logger.info(
-                            f"[GAIN ] +{len(post_newly_covered)} new line(s) covered after sub-fix "
-                            f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov)} unhit left)."
+                            f"[GAIN ] +{post_total_new} new line(s) covered after sub-fix "
+                            f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov) + helper_left} unhit left)."
                         )
                     else:
                         for l_txt, ex_code in pending_lessons:
                             _commit_lesson(l_txt, ex_code)
 
-                    if not m_uncov:
+                    if not m_uncov and helper_left == 0:
                         result.status = "PASS" if m_rate > self.coverage_target_rate else "BELOW_TARGET"
                         return result
                     repair_feedback = None
@@ -2263,13 +2446,14 @@ class BuildAndCoverageAgent:
                     )
                 delta_lines = m_uncov if m_uncov else None
             else:
-                # Coverage Delta Path (all tests passed, method line-rate <= 0.90)
-                if pre_uncov_set and not made_gain and batch_newly_locked:
+                # Coverage Delta Path (all tests passed, method line-rate <= 0.90 or helper still unhit)
+                if has_pre_uncov and not made_gain and batch_newly_locked:
                     # Revert redundant 0-gain passing batch so test file stays lean and coverage-driven!
                     write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                     locked_passing = list(pre_batch_locked)
                     result.locked_passed = list(pre_batch_locked)
                     work_item.uncovered_lines = sorted(pre_uncov_set)
+                    _restore_helper_uncov()
                     result.uncovered_lines = sorted(pre_uncov_set)
                     result.final_line_rate = pre_rate
                     consecutive_no_gain += 1
@@ -2296,18 +2480,18 @@ class BuildAndCoverageAgent:
                 last_clean_enc = "utf-8-sig" if cur_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
                 last_clean_text = cur_bytes.decode(last_clean_enc, errors="ignore")
                 repair_feedback = None
-                delta_lines = m_uncov if m_uncov else None
-                if newly_covered or m_rate > pre_rate:
+                delta_lines = m_uncov if m_uncov else ([] if helper_left > 0 else None)
+                if total_new_lines > 0 or m_rate > pre_rate:
                     self.logger.info(
-                        f"[GAIN ] +{len(newly_covered)} new line(s) covered "
-                        f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov)} unhit left)."
+                        f"[GAIN ] +{total_new_lines} new line(s) covered "
+                        f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov) + helper_left} unhit left)."
                     )
-                elif delta_lines:
+                elif delta_lines is not None:
                     self.logger.info(
                         f"[DELTA] All {len(passed_now)} new test(s) passed & locked "
-                        f"(method cov={m_rate*100:.1f}%, {len(delta_lines)} unhit line(s) left)."
+                        f"(method cov={m_rate*100:.1f}%, {len(m_uncov) + helper_left} unhit line(s) left)."
                     )
-                if not delta_lines:
+                if not m_uncov and helper_left == 0:
                     result.status = "PASS" if m_rate > self.coverage_target_rate else "BELOW_TARGET"
                     return result
 

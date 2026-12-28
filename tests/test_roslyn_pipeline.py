@@ -1768,6 +1768,119 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertEqual(seen_blocks, ["main:4-6", "main:9-9"])
             self.assertEqual(res.iterations_used, 2)
 
+    def test_slicer_and_helper_gain_edge_cases(self):
+        from testgen.roslyn_pipeline.agents import (
+            _extract_uncovered_block_specs,
+            _slice_large_method_for_target_block,
+        )
+        from testgen.roslyn_pipeline.coverage import ClassCoverage
+
+        # 1. `} else if (...) {`, braces inside strings/comments, multi-line `if (...)`, and nested braceless `if`
+        tricky = (
+            "public string Edge(string s, int x, int y)\n"
+            "{\n"
+            '    var dummy = "{ fake brace }"; // if (ignored) {\n'
+            "    if (x == 1) {\n"
+            "        return \"one\";\n"
+            "    } else if (\n"
+            "        x == 2 &&\n"
+            "        y == 3\n"
+            "    ) {\n"
+            "        if (s.Length > 1)\n"
+            "            if (s.StartsWith(\"A\"))\n"
+            "                return s;\n"
+            "    }\n"
+            "    return \"none\";\n"
+            "}"
+        )
+        # Line 12 is `return s;`
+        specs = _extract_uncovered_block_specs(tricky, 1, [12])
+        self.assertEqual(len(specs), 1)
+        g = specs[0]["guard_str"]
+        self.assertIn("else if (", g)
+        self.assertNotIn("if (x == 1)", g)
+        self.assertNotIn("if (ignored)", g)
+        self.assertIn("if (s.Length > 1)", g)
+        self.assertIn('if (s.StartsWith("A"))', g)
+
+        # Multi-line `else if (...)` condition lines preserved when slicing a 100+ line method
+        filler = [f"    var v{i} = {i};" for i in range(95)]
+        big = "\n".join(tricky.splitlines()[:2] + filler + tricky.splitlines()[2:])
+        b_target_line = 12 + 95
+        sliced = _slice_large_method_for_target_block(big, 1, [b_target_line], [b_target_line], {})
+        self.assertIn("x == 2 &&", sliced)
+        self.assertIn("y == 3", sliced)
+        self.assertIn('if (s.StartsWith("A"))', sliced)
+        self.assertIn(f"UNCOVERED LINE #{b_target_line} [TARGET]", sliced)
+
+        # 2. Extreme 400-line contiguous uncovered block + huge ScaffoldHeader STILL obeys MAX_PROMPT_CHARS
+        huge_lines = ["public int Huge(int x) {"] + [f"    x += {i}; // padding line for extreme stress test" for i in range(420)] + ["    return x;", "}"]
+        huge_src = "\n".join(huge_lines)
+        huge_uncov = list(range(2, 422))
+        huge_header = "Test Class: `Huge_AutoGenTests`\n" + "\n".join(
+            f"Field: `private readonly Mock<global::Demo.IService{i}> _svc{i}Mock = new();`" for i in range(90)
+        )
+        cls = {
+            "assembly": "Demo.BL",
+            "role": "bl",
+            "global_name": "global::Demo.HugeSvc",
+            "full_name": "Demo.HugeSvc",
+            "name": "HugeSvc",
+            "methods": [],
+            "existing_test_matches": [],
+        }
+        wi_huge = MethodWorkItem(
+            target_class=cls,
+            method={"name": "Huge", "start_line": 1, "end_line": len(huge_lines), "source_code": huge_src},
+            uncovered_lines=huge_uncov,
+        )
+        _s, usr_huge = build_method_prompt(huge_header, wi_huge, {}, {}, target_block=_extract_uncovered_block_specs(huge_src, 1, huge_uncov)[0])
+        self.assertLessEqual(len(usr_huge), MAX_PROMPT_CHARS)
+        self.assertIn("middle trimmed to fit prompt budget", usr_huge)
+        self.assertTrue(usr_huge.rstrip().endswith("</OutputNow>"))
+
+        # 3. Helper-block test covering ONLY private helper lines counts as GAIN (NOT falsely reverted!)
+        with tempfile.TemporaryDirectory() as tmp:
+            tproj = Path(tmp) / "Demo.UnitTests.csproj"
+            tproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            sc = scaffold_target_test_file(tproj, cls)
+            helper_info = {
+                "name": "CalcHelper",
+                "start_line": 20,
+                "end_line": 25,
+                "source_code": "private int CalcHelper(int v) {\n    if (v > 0)\n        return v * 2;\n    return 0;\n}",
+                "uncovered_lines": [22],
+                "partial_branch_lines": {},
+            }
+            wi_h = MethodWorkItem(
+                target_class=cls,
+                method={"name": "Entry", "start_line": 1, "end_line": 5, "source_code": "public int Entry(int v) => CalcHelper(v);"},
+                attached_private_helpers=[helper_info],
+                uncovered_lines=[],
+                baseline_line_rate=1.0,
+            )
+            mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+            gen = TestGeneratorAgent(model_client=mock_client)
+            agent2 = BuildAndCoverageAgent(test_csproj=tproj, generator=gen)
+            snap_h = CoverageSnapshot(
+                overall_line_rate=1.0, overall_branch_rate=1.0, lines_valid=5, lines_covered=5,
+                branches_valid=2, branches_covered=2, returncode=0,
+                raw_output="Passed Entry_HelperBranch",
+                classes={"Demo.HugeSvc": ClassCoverage("Demo.BL", "Demo.HugeSvc", "HugeSvc.cs", 1.0, 1.0, 5, 5, [], {}, {1: 1, 20: 1, 21: 1, 22: 1, 23: 1})},
+            )
+            with patch.object(gen, "generate_methods", return_value=[{"name": "Entry_HelperBranch", "full_text": "[Fact]\npublic void Entry_HelperBranch() { Assert.Equal(2, _sut.Entry(1)); }"}]):
+                with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
+                    with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", return_value=snap_h):
+                        res_h = agent2.process_method(wi_h, sc, {}, {}, max_iterations=3)
+            self.assertEqual(res_h.status, "PASS")
+            self.assertEqual(res_h.locked_passed, ["Entry_HelperBranch"])
+            self.assertIn("Entry_HelperBranch", sc["file_path"].read_text(encoding="utf-8"))
+
+        # 4. Out-of-range / empty inputs never crash slicer or block extractor
+        self.assertEqual(_extract_uncovered_block_specs("", 1, [1, 2]), [])
+        self.assertEqual(_extract_uncovered_block_specs("public void F() {}", 10, [1, 99]), [])
+        self.assertIn("public void F()", _slice_large_method_for_target_block("public void F() {}", 1, [999], [999], {}))
+
 
 if __name__ == "__main__":
     unittest.main()
