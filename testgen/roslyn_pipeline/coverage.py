@@ -139,6 +139,12 @@ def parse_cobertura_xml(xml_path: Path, allowed_assemblies: Optional[Set[str]] =
             filename = (cls.attrib.get("filename") or "").strip()
 
             cc = merged_classes.get(base_name)
+            if cc is not None and cc.assembly.lower() != asm_name.lower():
+                scoped_key = f"{asm_name}:{base_name}"
+                cc = merged_classes.get(scoped_key)
+                dict_key = scoped_key
+            else:
+                dict_key = base_name
             if cc is None:
                 cc = ClassCoverage(
                     assembly=asm_name,
@@ -149,7 +155,7 @@ def parse_cobertura_xml(xml_path: Path, allowed_assemblies: Optional[Set[str]] =
                     lines_valid=0,
                     lines_covered=0,
                 )
-                merged_classes[base_name] = cc
+                merged_classes[dict_key] = cc
 
             for line_el in cls.findall("./lines/line"):
                 try:
@@ -204,7 +210,7 @@ def _has_package_ref(test_csproj: Path, package_name: str) -> bool:
     pkg_l = package_name.lower()
     try:
         text = Path(test_csproj).read_text(encoding="utf-8-sig", errors="ignore").lower()
-        if f'include="{pkg_l}"' in text:
+        if re.search(rf'include\s*=\s*["\']{re.escape(pkg_l)}["\']', text):
             return True
     except OSError:
         pass
@@ -482,6 +488,8 @@ def get_class_coverage(snapshot: CoverageSnapshot, target_full_name: str) -> Opt
     for k, cc in snapshot.classes.items():
         if k.lower() == target_full_name.lower() or k.lower() == norm:
             return cc
+        if cc.full_name.replace("+", ".").lower() == norm:
+            return cc
     return None
 
 
@@ -523,6 +531,10 @@ def build_work_queue(
         helpers_by_name: Dict[str, Dict[str, Any]] = {
             h["name"]: h for h in (target.get("private_helpers") or [])
         }
+        enriched_target = dict(target)
+        enriched_target["_baseline_line_rate"] = cc.line_rate if cc is not None else 0.0
+        if cc is not None and cc.lines_valid > 0:
+            enriched_target["_uncovered_lines"] = list(cc.uncovered_lines)
         items: List[MethodWorkItem] = []
 
         for m in target.get("methods", []):
@@ -545,13 +557,12 @@ def build_work_queue(
                 attached_helpers.append(enriched)
                 helper_uncov_count += len(h_uncov)
 
-            total_uncov = len(m_uncov) + helper_uncov_count
             if cc is not None and cc.lines_valid > 0 and m_rate > coverage_target_rate and helper_uncov_count == 0:
                 continue
 
             items.append(
                 MethodWorkItem(
-                    target_class=target,
+                    target_class=enriched_target,
                     method=m,
                     attached_private_helpers=attached_helpers,
                     uncovered_lines=m_uncov,
@@ -574,8 +585,6 @@ def build_work_queue(
         total_cls_uncov = len(cc.uncovered_lines) if cc is not None else sum(
             max(1, len(it.method.get("branch_checklist") or [])) for it in items
         )
-        enriched_target = dict(target)
-        enriched_target["_baseline_line_rate"] = cc.line_rate if cc is not None else 0.0
         enriched_target["_uncovered_count"] = total_cls_uncov
 
         class_queue.append(enriched_target)

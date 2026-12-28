@@ -342,6 +342,8 @@ def main() -> None:
                 t for t in class_queue
                 if any(term in t["full_name"].lower() or term in t["name"].lower() for term in terms)
             ]
+            if not class_queue:
+                logger.warning(f"[PHASE 3] --class-filter '{args.class_filter}' matched 0 queued class(es).")
         if args.max_classes > 0:
             class_queue = class_queue[: args.max_classes]
 

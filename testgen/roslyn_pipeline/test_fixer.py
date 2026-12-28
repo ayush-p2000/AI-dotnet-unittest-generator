@@ -151,19 +151,24 @@ def _extract_locations(
     test_line = 0
     prod_file: Optional[Path] = None
     prod_line = 0
-    test_dir_l = str(test_project_dir.resolve()).lower()
+    test_dir_resolved = test_project_dir.resolve()
 
     for m in _STACK_FILE_LINE_RE.finditer(stack_trace or ""):
         fpath = Path(m.group(1))
         lno = int(m.group(2))
         if not fpath.is_file():
             continue
-        if str(fpath.resolve()).lower().startswith(test_dir_l):
+        f_resolved = fpath.resolve()
+        try:
+            in_test_dir = f_resolved.is_relative_to(test_dir_resolved)
+        except ValueError:
+            in_test_dir = False
+        if in_test_dir:
             if test_file is None:
-                test_file, test_line = fpath.resolve(), lno
+                test_file, test_line = f_resolved, lno
         else:
             if prod_file is None:
-                prod_file, prod_line = fpath.resolve(), lno
+                prod_file, prod_line = f_resolved, lno
     return test_file, test_line, prod_file, prod_line
 
 
@@ -378,6 +383,15 @@ def _count_call_args(text: str, open_paren_idx: int) -> Optional[int]:
     i = open_paren_idx + 1
     while i < n and depth > 0:
         ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str == '@"':
+            if ch == '"':
+                if nxt == '"':
+                    i += 2
+                    continue
+                in_str = None
+            i += 1
+            continue
         if in_str is not None:
             if ch == "\\" and i + 1 < n:
                 i += 2
@@ -385,6 +399,11 @@ def _count_call_args(text: str, open_paren_idx: int) -> Optional[int]:
             if ch == in_str:
                 in_str = None
         else:
+            if ch == "@" and nxt == '"':
+                in_str = '@"'
+                has_token = True
+                i += 2
+                continue
             if ch in ('"', "'"):
                 in_str = ch
                 has_token = True
@@ -485,6 +504,8 @@ def _restore_missing_test_attrs(original_method_text: str, candidate: Dict) -> D
     """
     if candidate.get("has_test_attr"):
         return candidate
+    from testgen.roslyn_pipeline.agents import _strip_csharp_strings_and_comments
+
     orig_attrs: List[str] = []
     bracket_depth = 0
     attr_buf: List[str] = []
@@ -492,15 +513,16 @@ def _restore_missing_test_attrs(original_method_text: str, candidate: Dict) -> D
         st = raw_ln.strip()
         if not st or st.startswith("//"):
             continue
+        clean = _strip_csharp_strings_and_comments(st)
         if bracket_depth > 0:
             attr_buf.append(st)
-            bracket_depth += st.count("[") - st.count("]")
+            bracket_depth += clean.count("[") - clean.count("]")
             if bracket_depth <= 0:
                 orig_attrs.append("\n".join(attr_buf))
                 attr_buf = []
                 bracket_depth = 0
         elif st.startswith("["):
-            bracket_depth = st.count("[") - st.count("]")
+            bracket_depth = clean.count("[") - clean.count("]")
             if bracket_depth <= 0:
                 orig_attrs.append(st)
                 bracket_depth = 0

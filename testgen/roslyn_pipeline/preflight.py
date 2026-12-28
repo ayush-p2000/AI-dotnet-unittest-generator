@@ -191,8 +191,8 @@ def sync_project_references(test_csproj: Path, target_csprojs: List[Path]) -> Li
     ref_lines: List[str] = []
     for proj in missing:
         rel = os.path.relpath(str(proj), start=str(test_csproj.parent)).replace("/", "\\")
-        # Double-check case-insensitive text presence
-        if rel.lower() in text.lower() or proj.name.lower() in text.lower():
+        # Double-check exact path-boundary presence (avoids `Order.csproj` matching `MyOrder.csproj`)
+        if rel.lower() in text.lower() or re.search(rf'["\\/]{re.escape(proj.name)}"', text, re.IGNORECASE):
             continue
         ref_lines.append(f'    <ProjectReference Include="{rel}" />')
         added_rel_paths.append(rel)
@@ -273,9 +273,9 @@ def verify_locked_packages_offline(
         (k, "") for k in ("xunit", "xunit.runner.visualstudio", "Moq")
     ]
     if not strict_locked:
-        # Accept either coverlet.collector OR coverlet.msbuild in flex mode
-        has_collector_ref = "coverlet.collector" in csproj_pkgs
-        has_msbuild_ref = "coverlet.msbuild" in csproj_pkgs
+        # Accept either coverlet.collector OR coverlet.msbuild (direct ref OR inherited via Directory.Build.props / assets)
+        has_collector_ref = "coverlet.collector" in csproj_pkgs or "coverlet.collector" in assets_libs
+        has_msbuild_ref = "coverlet.msbuild" in csproj_pkgs or "coverlet.msbuild" in assets_libs
         if has_collector_ref:
             check_items.append(("coverlet.collector", ""))
         elif has_msbuild_ref:
@@ -288,13 +288,17 @@ def verify_locked_packages_offline(
     for pkg_name, req_ver in check_items:
         pkg_l = pkg_name.lower()
         ref_ver = csproj_pkgs.get(pkg_l)
-        if ref_ver is None:
-            missing_issues.append(
-                f"Package `{pkg_name}`" + (f" ({req_ver})" if req_ver else "") + f" is not referenced in `{test_csproj.name}`."
-            )
-            continue
-
         resolved_versions = assets_libs.get(pkg_l, set())
+        # In flex mode, allow packages inherited via Directory.Build.props / Central Package Management when resolved in assets
+        if ref_ver is None:
+            if not strict_locked and resolved_versions:
+                ref_ver = next(iter(sorted(resolved_versions, reverse=True)))
+            else:
+                missing_issues.append(
+                    f"Package `{pkg_name}`" + (f" ({req_ver})" if req_ver else "") + f" is not referenced in `{test_csproj.name}`."
+                )
+                continue
+
         if assets_data is not None and not resolved_versions:
             missing_issues.append(
                 f"Package `{pkg_name}` is missing from `{assets_path.name}`."

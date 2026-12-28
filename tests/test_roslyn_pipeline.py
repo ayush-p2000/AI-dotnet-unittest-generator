@@ -1881,6 +1881,169 @@ class TestRoslynPipeline(unittest.TestCase):
         self.assertEqual(_extract_uncovered_block_specs("public void F() {}", 10, [1, 99]), [])
         self.assertIn("public void F()", _slice_large_method_for_target_block("public void F() {}", 1, [999], [999], {}))
 
+    def test_full_repo_audit_bug_fixes(self):
+        from testgen.roslyn_pipeline.coverage import (
+            ClassCoverage,
+            CoverageSnapshot,
+            _has_package_ref,
+            get_class_coverage,
+            parse_cobertura_xml,
+        )
+        from testgen.roslyn_pipeline.discovery import classify_csproj
+        from testgen.roslyn_pipeline.test_fixer import (
+            _count_call_args,
+            _extract_locations,
+            _restore_missing_test_attrs,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. preflight sync_project_references must NOT skip Order.csproj when MyOrder.csproj is referenced
+            my_order = root / "MyOrder"
+            order = root / "Order"
+            ut = root / "Order.UnitTests"
+            for d in (my_order, order, ut):
+                d.mkdir(parents=True, exist_ok=True)
+            (my_order / "MyOrder.csproj").write_text("<Project></Project>", encoding="utf-8")
+            (order / "Order.csproj").write_text("<Project></Project>", encoding="utf-8")
+            ut_proj = ut / "Order.UnitTests.csproj"
+            ut_proj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="..\\MyOrder\\MyOrder.csproj" /></ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            added = sync_project_references(ut_proj, [order / "Order.csproj"])
+            self.assertTrue(any("Order.csproj" in a and "MyOrder" not in a for a in added), str(added))
+
+            # 2. _has_package_ref handles single quotes and spaces around '='
+            sq_proj = root / "Sq.UnitTests.csproj"
+            sq_proj.write_text("<Project><ItemGroup><PackageReference Include = 'coverlet.collector' Version='6.0.2' /></ItemGroup></Project>", encoding="utf-8")
+            self.assertTrue(_has_package_ref(sq_proj, "coverlet.collector"))
+
+            # 3. flex preflight accepts coverlet.collector resolved in project.assets.json even if omitted from csproj XML
+            obj_dir = ut / "obj"
+            obj_dir.mkdir(exist_ok=True)
+            ut_proj.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+                '<PackageReference Include="xunit" Version="2.9.2" />'
+                '<PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />'
+                '<PackageReference Include="Moq" Version="4.20.72" />'
+                '</ItemGroup></Project>',
+                encoding="utf-8",
+            )
+            cache = root / "cache"
+            for pkg, ver in (("xunit", "2.9.2"), ("xunit.runner.visualstudio", "2.8.2"), ("moq", "4.20.72"), ("coverlet.collector", "6.0.2")):
+                (cache / pkg / ver).mkdir(parents=True, exist_ok=True)
+            (obj_dir / "project.assets.json").write_text(
+                json.dumps({
+                    "packageFolders": {str(cache): {}},
+                    "libraries": {
+                        "xunit/2.9.2": {},
+                        "xunit.runner.visualstudio/2.8.2": {},
+                        "Moq/4.20.72": {},
+                        "coverlet.collector/6.0.2": {},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            verified = verify_locked_packages_offline(ut_proj, strict_locked=False)
+            self.assertIn("coverlet.collector", verified)
+
+            # 4. get_class_coverage normalizes '+' nested class names & parse_cobertura keeps distinct assemblies separate
+            cov_xml = root / "multi.xml"
+            cov_xml.write_text(
+                '<?xml version="1.0"?><coverage line-rate="0.5" branch-rate="0.5">'
+                '<packages>'
+                '<package name="AsmA"><classes><class name="Demo.Outer+Inner" filename="Outer.cs"><lines><line number="10" hits="1"/></lines></class></classes></package>'
+                '<package name="AsmB"><classes><class name="Demo.Outer+Inner" filename="Outer.cs"><lines><line number="10" hits="0"/></lines></class></classes></package>'
+                '</packages></coverage>',
+                encoding="utf-8",
+            )
+            snap = parse_cobertura_xml(cov_xml)
+            self.assertEqual(len(snap.classes), 2)
+            self.assertIsNotNone(get_class_coverage(snap, "Demo.Outer.Inner"))
+
+            # 5. _extract_locations avoids Foo vs FooBar prefix collision
+            foo_dir = root / "Foo"
+            foobar_dir = root / "FooBar"
+            foo_dir.mkdir(exist_ok=True)
+            foobar_dir.mkdir(exist_ok=True)
+            p_file = foobar_dir / "Svc.cs"
+            p_file.write_text("class Svc {}", encoding="utf-8")
+            tf, _tl, pf, pl = _extract_locations(f"   at Svc.Run() in {p_file}:line 5", foo_dir)
+            self.assertIsNone(tf)
+            self.assertEqual(pf, p_file.resolve())
+            self.assertEqual(pl, 5)
+
+            # 6. discovery skips Samples / Templates projects
+            sample_proj = root / "Demo.Samples.Web.csproj"
+            sample_proj.write_text("<Project></Project>", encoding="utf-8")
+            self.assertFalse(classify_csproj(sample_proj, root).is_logic_candidate)
+
+        # 7. _count_call_args handles verbatim string ending with backslash (@"C:\")
+        call = 'Run(@"C:\\", "b,c")'
+        self.assertEqual(_count_call_args(call, call.index("(")), 2)
+
+        # 8. _restore_missing_test_attrs ignores '[' / ']' inside strings
+        orig_attr = '[Theory]\n[InlineData("a[0]", "b")]\npublic void T(string a, string b) { Assert.NotNull(a); }'
+        restored = _restore_missing_test_attrs(orig_attr, {"name": "T", "has_test_attr": False, "full_text": "public void T(string a, string b) { Assert.NotNull(b); }"})
+        self.assertTrue(restored["has_test_attr"])
+        self.assertIn('[InlineData("a[0]", "b")]', restored["full_text"])
+
+        # 9. Roslyn parse-methods lifts stray `using` directive outside wrapper class cleanly
+        parsed = parse_test_methods_roslyn("using System;\n[Fact]\npublic void Ok() { Assert.True(1 < 2); }")
+        self.assertEqual([m["name"] for m in parsed.get("methods", [])], ["Ok"])
+        self.assertEqual(parsed.get("syntax_errors"), [])
+
+    def test_class_wide_sibling_coverage_gain_not_reverted(self):
+        from testgen.roslyn_pipeline.coverage import ClassCoverage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_csproj = root / "Demo.UnitTests.csproj"
+            test_csproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            target_cls = {
+                "assembly": "Demo.BL",
+                "role": "bl",
+                "name": "Conv",
+                "full_name": "Demo.BL.Conv",
+                "global_name": "global::Demo.BL.Conv",
+                "namespace": "Demo.BL",
+                "methods": [],
+                "existing_test_matches": [],
+                "_baseline_line_rate": 0.0,
+                "_uncovered_lines": [10, 11, 12, 20, 21, 22],
+            }
+            sc = scaffold_target_test_file(test_csproj, target_cls)
+            wi = MethodWorkItem(
+                target_class=target_cls,
+                method={"name": "Write", "start_line": 20, "end_line": 22, "source_code": "public void Write() { }"},
+                uncovered_lines=[20, 21, 22],
+                baseline_line_rate=0.0,
+            )
+            mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+            gen = TestGeneratorAgent(model_client=mock_client)
+            agent2 = BuildAndCoverageAgent(test_csproj=test_csproj, generator=gen)
+
+            # Test hits sibling Read (lines 10, 11, 12) while Write (20, 21, 22) remains uncovered
+            sib_gain_snap = CoverageSnapshot(
+                overall_line_rate=0.5, overall_branch_rate=0.5, lines_valid=6, lines_covered=3,
+                branches_valid=2, branches_covered=1, returncode=0,
+                raw_output="Passed Read_HitsSibling",
+                classes={"Demo.BL.Conv": ClassCoverage("Demo.BL", "Demo.BL.Conv", "Conv.cs", 0.5, 0.5, 6, 3, [20, 21, 22], {}, {10: 1, 11: 1, 12: 1, 20: 0, 21: 0, 22: 0})},
+            )
+            gen_1 = [{"name": "Read_HitsSibling", "full_text": "[Fact]\npublic void Read_HitsSibling() { Assert.True(true); }"}]
+            gen_2 = [{"name": "Read_DupZeroGain", "full_text": "[Fact]\npublic void Read_DupZeroGain() { Assert.True(true); }"}]
+            with patch.object(gen, "generate_methods", side_effect=[gen_1, gen_2]):
+                with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
+                    with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", return_value=sib_gain_snap):
+                        res = agent2.process_method(wi, sc, {}, {}, max_iterations=2)
+
+            # First test MUST be kept (+3 sibling lines); second test MUST be reverted (0 new lines)
+            self.assertEqual(res.locked_passed, ["Read_HitsSibling"])
+            content = sc["file_path"].read_text(encoding="utf-8")
+            self.assertIn("Read_HitsSibling", content)
+            self.assertNotIn("Read_DupZeroGain", content)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,6 +85,7 @@ namespace RoslynScanner
     public static class RoslynScaffolder
     {
         public const string AgentAnchor = "// === AGENT_METHODS_ANCHOR ===";
+        private static readonly CSharpParseOptions ParseOpts = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
 
         private static string CamelCase(string name)
         {
@@ -149,6 +150,7 @@ namespace RoslynScanner
             string pType = p.TypeGlobal;
             string nonNullType = NonNullType(pType);
             string inner = NonNullType(string.IsNullOrWhiteSpace(p.InnerTypeGlobal) ? "object" : p.InnerTypeGlobal);
+            string innerInit = !string.IsNullOrWhiteSpace(p.DefaultExpr) ? p.DefaultExpr : "new()";
 
             return p.DiKind switch
             {
@@ -173,7 +175,7 @@ namespace RoslynScanner
                 "options_snapshot" => new WiringSpec(
                     FieldDecls: new List<string>
                     {
-                        $"private readonly {inner} {fieldBase}Value = new();",
+                        $"private readonly {inner} {fieldBase}Value = {innerInit};",
                         $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();"
                     },
                     CtorInits: new List<string>
@@ -187,7 +189,7 @@ namespace RoslynScanner
                 "options_monitor" => new WiringSpec(
                     FieldDecls: new List<string>
                     {
-                        $"private readonly {inner} {fieldBase}Value = new();",
+                        $"private readonly {inner} {fieldBase}Value = {innerInit};",
                         $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();"
                     },
                     CtorInits: new List<string>
@@ -199,7 +201,7 @@ namespace RoslynScanner
                     DisposeStmt: null
                 ),
                 "options" => new WiringSpec(
-                    FieldDecls: new List<string> { $"private readonly {inner} {fieldBase}Value = new();" },
+                    FieldDecls: new List<string> { $"private readonly {inner} {fieldBase}Value = {innerInit};" },
                     CtorInits: new List<string>(),
                     OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? global::Microsoft.Extensions.Options.Options.Create({fieldBase}Value)",
@@ -276,7 +278,7 @@ namespace RoslynScanner
         private static MemberDeclarationSyntax ParseMember(string snippet)
         {
             string wrapped = "public class __H {\n" + snippet + "\n}";
-            var tree = CSharpSyntaxTree.ParseText(wrapped);
+            var tree = CSharpSyntaxTree.ParseText(wrapped, ParseOpts);
             var cls = tree.GetCompilationUnitRoot().DescendantNodes().OfType<ClassDeclarationSyntax>().First();
             return cls.Members.First();
         }
@@ -481,7 +483,7 @@ namespace RoslynScanner
                 "#nullable enable\n\n";
 
             string fullCode = header + cu.ToFullString() + "\n";
-            var verifyTree = CSharpSyntaxTree.ParseText(fullCode);
+            var verifyTree = CSharpSyntaxTree.ParseText(fullCode, ParseOpts);
             var syntaxErrors = verifyTree.GetDiagnostics()
                 .Where(d => d.Severity == DiagnosticSeverity.Error)
                 .Select(d =>
@@ -516,8 +518,7 @@ namespace RoslynScanner
         {
             string filePath = Path.GetFullPath(spec.TestFile);
             string src = File.ReadAllText(filePath);
-            var parseOpts = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
-            var tree = CSharpSyntaxTree.ParseText(src, parseOpts);
+            var tree = CSharpSyntaxTree.ParseText(src, ParseOpts);
             var root = tree.GetCompilationUnitRoot();
 
             var existingNames = root.DescendantNodes()
@@ -551,7 +552,7 @@ namespace RoslynScanner
             {
                 if (string.IsNullOrWhiteSpace(snippet)) continue;
                 string wrapped = "public class __H {\n" + snippet.Trim() + "\n}";
-                var mTree = CSharpSyntaxTree.ParseText(wrapped, parseOpts);
+                var mTree = CSharpSyntaxTree.ParseText(wrapped, ParseOpts);
                 var parsedMethods = mTree.GetCompilationUnitRoot()
                     .DescendantNodes()
                     .OfType<MethodDeclarationSyntax>()
@@ -608,7 +609,7 @@ namespace RoslynScanner
 
             string finalText = header + updatedRoot.ToFullString() + "\n";
             var finalLines = finalText.Split('\n');
-            var verifyTree = CSharpSyntaxTree.ParseText(finalText, parseOpts);
+            var verifyTree = CSharpSyntaxTree.ParseText(finalText, ParseOpts);
             var syntaxErrors = verifyTree.GetDiagnostics()
                 .Where(d => d.Severity == DiagnosticSeverity.Error)
                 .Select(d =>
@@ -638,7 +639,7 @@ namespace RoslynScanner
         public static List<string> ListMethodNames(string filePath)
         {
             if (!File.Exists(filePath)) return new List<string>();
-            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(filePath));
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(filePath), ParseOpts);
             return tree.GetCompilationUnitRoot()
                 .DescendantNodes()
                 .OfType<MethodDeclarationSyntax>()

@@ -1705,6 +1705,8 @@ class BuildAndCoverageAgent:
         self.class_lessons: Dict[str, List[str]] = {}
         self.class_verified_examples: Dict[str, str] = {}
         self.class_blocker_snippets: Dict[str, str] = {}
+        self.class_uncovered_lines: Dict[str, Set[int]] = {}
+        self.class_line_rates: Dict[str, float] = {}
 
     def _fast_build_no_restore(self, timeout_sec: float = 120.0) -> Tuple[bool, str]:
         cmd = [get_dotnet_cmd(), "build", str(self.test_csproj), "--no-restore"]
@@ -1860,6 +1862,10 @@ class BuildAndCoverageAgent:
         )
 
         cls_key = target_cls.get("full_name") or target_cls.get("name") or ""
+        if cls_key and cls_key not in self.class_uncovered_lines and target_cls.get("_uncovered_lines") is not None:
+            self.class_uncovered_lines[cls_key] = set(target_cls["_uncovered_lines"])
+        if cls_key and cls_key not in self.class_line_rates and "_baseline_line_rate" in target_cls:
+            self.class_line_rates[cls_key] = float(target_cls["_baseline_line_rate"])
         repair_feedback: Optional[str] = None
         delta_lines: Optional[List[int]] = list(work_item.uncovered_lines) if work_item.uncovered_lines else None
         locked_passing: List[str] = []
@@ -1949,9 +1955,13 @@ class BuildAndCoverageAgent:
                 if h.get("name")
             }
             pre_batch_locked = list(locked_passing)
+            pre_class_uncov: Optional[Set[int]] = (
+                set(self.class_uncovered_lines[cls_key]) if cls_key in self.class_uncovered_lines else None
+            )
+            pre_class_rate: float = self.class_line_rates.get(cls_key, 0.0)
 
-            def _refresh_helpers_from_cc(cov_cls: Any) -> Tuple[int, int]:
-                gained_h = 0
+            def _refresh_helpers_from_cc(cov_cls: Any) -> Tuple[int, int, Set[int]]:
+                gained_lines_h: Set[int] = set()
                 left_h = 0
                 for h in work_item.attached_private_helpers:
                     hn = h.get("name") or ""
@@ -1965,9 +1975,40 @@ class BuildAndCoverageAgent:
                     cur_h = set(h.get("uncovered_lines") or [])
                     h_prev = pre_helper_uncov.get(hn, set())
                     if h_prev:
-                        gained_h += len(h_prev - cur_h)
+                        gained_lines_h.update(h_prev - cur_h)
                     left_h += len(cur_h)
-                return gained_h, left_h
+                return len(gained_lines_h), left_h, gained_lines_h
+
+            def _compute_gain(
+                cov_cls: Any,
+                m_uncov_list: List[int],
+                m_rate_val: float,
+                h_gained_cnt: int,
+                h_gained_set: Set[int],
+            ) -> Tuple[int, int, bool, bool]:
+                m_new = (pre_uncov_set - set(m_uncov_list)) if pre_uncov_set else set()
+                cls_extra = 0
+                if cov_cls is not None and cov_cls.lines_valid > 0:
+                    cur_cls_uncov = set(cov_cls.uncovered_lines)
+                    if pre_class_uncov is not None:
+                        cls_new = pre_class_uncov - cur_cls_uncov
+                        cls_extra = len(cls_new - m_new - h_gained_set)
+                    elif (
+                        not pre_uncov_set
+                        and not any(pre_helper_uncov.values())
+                        and pre_class_rate == 0.0
+                        and cov_cls.lines_covered > 0
+                    ):
+                        cls_extra = cov_cls.lines_covered
+                tot_new = len(m_new) + h_gained_cnt + cls_extra
+                has_pre = bool(pre_uncov_set) or any(pre_helper_uncov.values()) or bool(pre_class_uncov)
+                gained = (tot_new > 0) or (not has_pre and m_rate_val > pre_rate)
+                return tot_new, cls_extra, has_pre, gained
+
+            def _commit_class_cov(cov_cls: Any) -> None:
+                if cls_key and cov_cls is not None and cov_cls.lines_valid > 0:
+                    self.class_uncovered_lines[cls_key] = set(cov_cls.uncovered_lines)
+                    self.class_line_rates[cls_key] = float(cov_cls.line_rate)
 
             def _restore_helper_uncov() -> None:
                 for h in work_item.attached_private_helpers:
@@ -2020,8 +2061,9 @@ class BuildAndCoverageAgent:
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
             except Exception as exc:
-                self.logger.warning(f"[AGENT 1 ERROR] `{method_info['name']}` iter {iteration}: {exc}")
-                repair_feedback = f"Previous generation failed: {exc}"
+                exc_msg = str(exc) or type(exc).__name__
+                self.logger.warning(f"[AGENT 1 ERROR] `{method_info['name']}` iter {iteration}: {exc_msg}")
+                repair_feedback = f"Previous generation failed: {exc_msg}"
                 continue
 
             if not generated_methods:
@@ -2199,14 +2241,13 @@ class BuildAndCoverageAgent:
                 remove_test_methods_roslyn(test_file, failed_now)
                 result.removed_failed.extend(sorted(failed_now))
 
-            # Evaluate method + attached private helper coverage from cumulative Cobertura XML
+            # Evaluate method + attached private helper + class-wide coverage from cumulative Cobertura XML
             cc = get_class_coverage(snap, target_cls["full_name"])
             m_rate, m_uncov, m_partials = compute_method_line_coverage(method_info, cc)
-            newly_covered = sorted(pre_uncov_set - set(m_uncov)) if pre_uncov_set else []
-            helper_gained, helper_left = _refresh_helpers_from_cc(cc)
-            total_new_lines = len(newly_covered) + helper_gained
-            has_pre_uncov = bool(pre_uncov_set) or any(pre_helper_uncov.values())
-            made_gain = (total_new_lines > 0) or (not has_pre_uncov and m_rate > pre_rate)
+            helper_gained, helper_left, helper_gained_set = _refresh_helpers_from_cc(cc)
+            total_new_lines, extra_cls_gained, has_pre_uncov, made_gain = _compute_gain(
+                cc, m_uncov, m_rate, helper_gained, helper_gained_set
+            )
 
             work_item.uncovered_lines = m_uncov
             work_item.partial_branch_lines = m_partials
@@ -2215,6 +2256,7 @@ class BuildAndCoverageAgent:
 
             # Immediate Success Exit: build ok, tests pass, method line-rate > target AND no helper lines left unhit
             if not failed_now and m_rate > self.coverage_target_rate and helper_left == 0:
+                _commit_class_cov(cc)
                 result.status = "PASS"
                 self.logger.info(
                     f"[PASS] `{target_cls['name']}.{method_info['name']}` reached {m_rate*100:.1f}% line coverage "
@@ -2318,12 +2360,13 @@ class BuildAndCoverageAgent:
                     post_cc = get_class_coverage(post_snap, target_cls["full_name"])
                     post_rate, post_uncov, post_partials = compute_method_line_coverage(method_info, post_cc)
                     if post_cc is not None and post_cc.lines_valid > 0:
-                        post_newly_covered = sorted(pre_uncov_set - set(post_uncov)) if pre_uncov_set else []
-                        post_h_gained, post_h_left = _refresh_helpers_from_cc(post_cc)
-                        post_total_new = len(post_newly_covered) + post_h_gained
-                        post_made_gain = (post_total_new > 0) or (not has_pre_uncov and post_rate > pre_rate)
+                        post_h_gained, post_h_left, post_h_set = _refresh_helpers_from_cc(post_cc)
+                        post_total_new, post_cls_extra, post_has_pre, post_made_gain = _compute_gain(
+                            post_cc, post_uncov, post_rate, post_h_gained, post_h_set
+                        )
 
                         if post_rate > self.coverage_target_rate and post_h_left == 0:
+                            _commit_class_cov(post_cc)
                             for l_txt, ex_code in pending_lessons:
                                 _commit_lesson(l_txt, ex_code)
                             m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
@@ -2338,7 +2381,7 @@ class BuildAndCoverageAgent:
                             )
                             return result
 
-                        if has_pre_uncov and not post_made_gain and batch_newly_locked:
+                        if post_has_pre and not post_made_gain and batch_newly_locked:
                             # Revert redundant rescued batch so 0-gain tests never bloat the file or poison examples!
                             write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                             locked_passing = list(pre_batch_locked)
@@ -2367,6 +2410,7 @@ class BuildAndCoverageAgent:
                             continue
 
                         consecutive_no_gain = 0
+                        _commit_class_cov(post_cc)
                         for l_txt, ex_code in pending_lessons:
                             _commit_lesson(l_txt, ex_code)
                         m_rate, m_uncov, m_partials = post_rate, post_uncov, post_partials
@@ -2378,9 +2422,10 @@ class BuildAndCoverageAgent:
                         cur_bytes = test_file.read_bytes() if test_file.is_file() else b""
                         last_clean_enc = "utf-8-sig" if cur_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
                         last_clean_text = cur_bytes.decode(last_clean_enc, errors="ignore")
+                        extra_note = f", +{post_cls_extra} in sibling method(s)" if post_cls_extra > 0 else ""
                         self.logger.info(
                             f"[GAIN ] +{post_total_new} new line(s) covered after sub-fix "
-                            f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov) + helper_left} unhit left)."
+                            f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov) + helper_left} unhit left{extra_note})."
                         )
                     else:
                         for l_txt, ex_code in pending_lessons:
@@ -2396,9 +2441,10 @@ class BuildAndCoverageAgent:
                 # Some failures remain unrescued; only commit lessons for genuinely rescued tests
                 if made_gain or rescued_names:
                     consecutive_no_gain = 0
+                    _commit_class_cov(cc)
                     for l_txt, ex_code in pending_lessons:
                         _commit_lesson(l_txt, ex_code if made_gain else "")
-                elif pre_uncov_set and batch_newly_locked and not rescued_names:
+                elif has_pre_uncov and batch_newly_locked and not rescued_names:
                     # Drop zero-gain passing tests from this partial batch too
                     remove_test_methods_roslyn(test_file, set(batch_newly_locked))
                     locked_passing = list(pre_batch_locked)
@@ -2476,15 +2522,17 @@ class BuildAndCoverageAgent:
                     continue
 
                 consecutive_no_gain = 0
+                _commit_class_cov(cc)
                 cur_bytes = test_file.read_bytes() if test_file.is_file() else b""
                 last_clean_enc = "utf-8-sig" if cur_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
                 last_clean_text = cur_bytes.decode(last_clean_enc, errors="ignore")
                 repair_feedback = None
                 delta_lines = m_uncov if m_uncov else ([] if helper_left > 0 else None)
                 if total_new_lines > 0 or m_rate > pre_rate:
+                    extra_note = f", +{extra_cls_gained} in sibling method(s)" if extra_cls_gained > 0 else ""
                     self.logger.info(
                         f"[GAIN ] +{total_new_lines} new line(s) covered "
-                        f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov) + helper_left} unhit left)."
+                        f"(method cov={pre_rate*100:.1f}% -> {m_rate*100:.1f}%, {len(m_uncov) + helper_left} unhit left{extra_note})."
                     )
                 elif delta_lines is not None:
                     self.logger.info(
@@ -2563,6 +2611,10 @@ class BuildAndCoverageAgent:
             cls_res.final_line_rate = cc.line_rate
             cls_res.final_branch_rate = cls_snap.overall_branch_rate
             cls_res.uncovered_lines = cc.uncovered_lines
+            cls_key = target_class.get("full_name") or target_class.get("name") or ""
+            if cls_key:
+                self.class_uncovered_lines[cls_key] = set(cc.uncovered_lines)
+                self.class_line_rates[cls_key] = float(cc.line_rate)
 
         if cls_res.final_line_rate <= self.coverage_target_rate and work_items:
             # Select top 1-2 methods with most remaining unhit lines (skipping pure static blockers)
@@ -2600,6 +2652,10 @@ class BuildAndCoverageAgent:
                 cls_res.final_line_rate = cc2.line_rate
                 cls_res.final_branch_rate = cls_snap2.overall_branch_rate
                 cls_res.uncovered_lines = cc2.uncovered_lines
+                cls_key = target_class.get("full_name") or target_class.get("name") or ""
+                if cls_key:
+                    self.class_uncovered_lines[cls_key] = set(cc2.uncovered_lines)
+                    self.class_line_rates[cls_key] = float(cc2.line_rate)
 
         cls_res.status = "PASS" if cls_res.final_line_rate > self.coverage_target_rate else "BELOW_TARGET"
         return cls_res

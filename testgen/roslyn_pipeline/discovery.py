@@ -36,7 +36,7 @@ TEST_PKG_RE = re.compile(
 
 # Regex patterns to classify source project roles and skip obvious non-business data libraries
 NON_LOGIC_PROJECT_RE = re.compile(
-    r"(?i)(?:viewmodel|models?|dto|contracts?|common|shared|migrations?|entities|constants|resources)"
+    r"(?i)(?:viewmodel|models?|dto|contracts?|common|shared|migrations?|entities|constants|resources|samples?|templates?|benchmarks?|demos?)"
 )
 LOGIC_PROJECT_RE = re.compile(
     r"(?i)(?:\.bl(?:\.|$)|business|service|services|\.api(?:\.|$)|webapi|webservice|core|domain|handler)"
