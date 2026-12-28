@@ -2075,7 +2075,7 @@ namespace RoslynScanner
             var newRoot = root.RemoveNodes(toRemove, SyntaxRemoveOptions.KeepExteriorTrivia);
             if (newRoot != null)
             {
-                File.WriteAllText(filePath, newRoot.ToFullString());
+                RoslynScaffolder.WriteAllTextAtomic(filePath, newRoot.ToFullString());
             }
             return toRemove.Count;
         }

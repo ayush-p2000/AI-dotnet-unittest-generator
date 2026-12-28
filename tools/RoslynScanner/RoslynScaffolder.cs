@@ -87,6 +87,62 @@ namespace RoslynScanner
         public const string AgentAnchor = "// === AGENT_METHODS_ANCHOR ===";
         private static readonly CSharpParseOptions ParseOpts = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
 
+        internal static bool HasAnyClassDeclaration(string path)
+        {
+            if (!File.Exists(path)) return false;
+            try
+            {
+                string content = File.ReadAllText(path);
+                if (string.IsNullOrWhiteSpace(content)) return false;
+                var root = CSharpSyntaxTree.ParseText(content, ParseOpts).GetCompilationUnitRoot();
+                return root.DescendantNodes().OfType<ClassDeclarationSyntax>().Any();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static void WriteAllTextAtomic(string path, string content)
+        {
+            string fullPath = Path.GetFullPath(path);
+            string? dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            string tmpPath = Path.Combine(dir ?? ".", $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            int[] delaysMs = { 0, 100, 250, 500 };
+            try
+            {
+                File.WriteAllText(tmpPath, content);
+                for (int i = 0; i < delaysMs.Length; i++)
+                {
+                    try
+                    {
+                        if (File.Exists(fullPath))
+                        {
+                            var attrs = File.GetAttributes(fullPath);
+                            if ((attrs & FileAttributes.ReadOnly) != 0)
+                            {
+                                File.SetAttributes(fullPath, attrs & ~FileAttributes.ReadOnly);
+                            }
+                        }
+                        File.Move(tmpPath, fullPath, overwrite: true);
+                        return;
+                    }
+                    catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && i < delaysMs.Length - 1)
+                    {
+                        System.Threading.Thread.Sleep(delaysMs[i + 1]);
+                    }
+                }
+            }
+            finally
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try { File.Delete(tmpPath); } catch { }
+                }
+            }
+        }
+
         private static string CamelCase(string name)
         {
             if (string.IsNullOrEmpty(name)) return "arg";
@@ -494,11 +550,9 @@ namespace RoslynScanner
                 .ToList();
 
             string outPath = Path.GetFullPath(spec.OutputPath);
-            if (syntaxErrors.Count == 0 && (spec.Overwrite || !File.Exists(outPath)))
+            if (syntaxErrors.Count == 0 && (spec.Overwrite || !HasAnyClassDeclaration(outPath)))
             {
-                string? dir = Path.GetDirectoryName(outPath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(outPath, fullCode);
+                WriteAllTextAtomic(outPath, fullCode);
             }
 
             return new ScaffoldResult
@@ -542,8 +596,14 @@ namespace RoslynScanner
                 newUsingNodes.Add(SyntaxFactory.UsingDirective(SyntaxFactory.ParseName(clean)));
             }
 
-            var targetClass = root.DescendantNodes().OfType<ClassDeclarationSyntax>().FirstOrDefault()
-                ?? throw new InvalidOperationException($"No class declaration found in {filePath}");
+            var targetClass = root.DescendantNodes().OfType<ClassDeclarationSyntax>().FirstOrDefault();
+            if (targetClass == null)
+            {
+                return new InjectMethodsResult
+                {
+                    SyntaxErrors = new List<string> { $"No class declaration found in {filePath}" },
+                };
+            }
 
             var newMembers = targetClass.Members.ToList();
             var insertedNames = new List<string>();
@@ -625,7 +685,7 @@ namespace RoslynScanner
 
             if (syntaxErrors.Count == 0)
             {
-                File.WriteAllText(filePath, finalText);
+                WriteAllTextAtomic(filePath, finalText);
             }
 
             return new InjectMethodsResult

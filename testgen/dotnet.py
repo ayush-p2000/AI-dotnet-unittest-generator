@@ -343,19 +343,34 @@ def write_text_resilient(path: Path, content: str, encoding: str = "utf-8") -> N
     delays = (0.1, 0.25, 0.5, 0.8, 1.2, 1.5)
     last_err: Optional[PermissionError] = None
     for idx in range(len(delays) + 1):
+        tmp_path = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
         try:
             if path.exists():
                 try:
                     os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
                 except OSError:
                     pass
-            # `newline=""` preserves exact line endings on Windows (prevents `\r\n` -> `\r\r\n` doubling on repeated writes)
-            path.write_text(content, encoding=encoding, newline="")
+            # Write atomically via temp file + os.replace so crashes/locks never truncate target to 0 bytes.
+            # `newline=""` preserves exact line endings on Windows (prevents `\r\n` -> `\r\r\n` doubling on repeated writes).
+            tmp_path.write_text(content, encoding=encoding, newline="")
+            os.replace(tmp_path, path)
             return
         except PermissionError as err:
             last_err = err
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if idx < len(delays):
                 time.sleep(delays[idx])
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
     if last_err is not None:
         raise PermissionError(
             f"{last_err} (If Visual Studio, VS Code, or an antivirus scanner has '{path.name}' locked or read-only, close/unlock it and retry.)"

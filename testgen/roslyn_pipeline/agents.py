@@ -1794,7 +1794,8 @@ class BuildAndCoverageAgent:
                 syntax_errors_out=inj_errs,
             )
             if not inserted:
-                write_text_resilient(test_file, pre_text, encoding=pre_enc)
+                if pre_text.strip():
+                    write_text_resilient(test_file, pre_text, encoding=pre_enc)
                 cur_code = candidate.get("full_text") or cur_code
                 if inj_errs:
                     cur_err = (
@@ -1810,7 +1811,8 @@ class BuildAndCoverageAgent:
             build_ok, build_out = self._fast_build_no_restore()
             if not build_ok:
                 cs_errs, _ = _parse_cs_errors_with_lines(build_out, test_file)
-                write_text_resilient(test_file, pre_text, encoding=pre_enc)
+                if pre_text.strip():
+                    write_text_resilient(test_file, pre_text, encoding=pre_enc)
                 cur_code = candidate.get("full_text") or cur_code
                 cur_err = "Compile errors:\n" + "\n".join(cs_errs[:10])
                 self.logger.warning(f"[SUB-FIX] sub-attempt {sub_iter}/{max_sub_iterations} compile failed ({_summarize_cs_errors(cs_errs)})")
@@ -1821,7 +1823,8 @@ class BuildAndCoverageAgent:
                 self.logger.info(f"[SUB-FIX] FIXED & LOCKED `{ins_name}` on sub-attempt {sub_iter}/{max_sub_iterations}.")
                 return True, ins_name, (candidate.get("full_text") or "")
 
-            write_text_resilient(test_file, pre_text, encoding=pre_enc)
+            if pre_text.strip():
+                write_text_resilient(test_file, pre_text, encoding=pre_enc)
             cur_code = candidate.get("full_text") or cur_code
             cur_err = "Runtime failure:\n" + " | ".join(
                 ln.strip() for ln in test_out.splitlines() if ln.strip()
@@ -2123,12 +2126,14 @@ class BuildAndCoverageAgent:
                 offending = _map_lines_to_injected_methods(test_file, injected_names, err_lines)
                 if not offending:
                     # Unknown or structural compile error — restore exact pre-inject snapshot atomically
-                    write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                    if pre_inject_text.strip():
+                        write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                     offending = set(injected_names)
                 else:
                     removed_cnt = remove_test_methods_roslyn(test_file, offending)
                     if removed_cnt == 0:
-                        write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                        if pre_inject_text.strip():
+                            write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                         offending = set(injected_names)
 
                 result.removed_failed.extend(sorted(offending))
@@ -2148,7 +2153,8 @@ class BuildAndCoverageAgent:
                             f"[SALVAGE] Kept {len(kept)} error-free method(s) (removed {len(offending)} broken: {err_brief}); verifying kept tests now..."
                         )
                     else:
-                        write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                        if pre_inject_text.strip():
+                            write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                         offending = set(injected_names)
                         kept = []
 
@@ -2383,7 +2389,8 @@ class BuildAndCoverageAgent:
 
                         if post_has_pre and not post_made_gain and batch_newly_locked:
                             # Revert redundant rescued batch so 0-gain tests never bloat the file or poison examples!
-                            write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                            if pre_inject_text.strip():
+                                write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                             locked_passing = list(pre_batch_locked)
                             result.locked_passed = list(pre_batch_locked)
                             work_item.uncovered_lines = sorted(pre_uncov_set)
@@ -2495,7 +2502,8 @@ class BuildAndCoverageAgent:
                 # Coverage Delta Path (all tests passed, method line-rate <= 0.90 or helper still unhit)
                 if has_pre_uncov and not made_gain and batch_newly_locked:
                     # Revert redundant 0-gain passing batch so test file stays lean and coverage-driven!
-                    write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
+                    if pre_inject_text.strip():
+                        write_text_resilient(test_file, pre_inject_text, encoding=pre_inject_enc)
                     locked_passing = list(pre_batch_locked)
                     result.locked_passed = list(pre_batch_locked)
                     work_item.uncovered_lines = sorted(pre_uncov_set)
@@ -2547,7 +2555,7 @@ class BuildAndCoverageAgent:
         build_ok, _ = self._fast_build_no_restore()
         if not build_ok:
             self.logger.warning(f"[ROLLBACK] Final build broken after iterations on `{method_info['name']}`; restoring last clean file snapshot.")
-            if last_clean_text:
+            if last_clean_text.strip():
                 write_text_resilient(test_file, last_clean_text, encoding=last_clean_enc)
 
         result.status = "PASS" if result.final_line_rate > self.coverage_target_rate else "BELOW_TARGET"
