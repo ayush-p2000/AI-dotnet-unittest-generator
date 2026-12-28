@@ -484,7 +484,8 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("Assert.Equivalent", sys_p)
             self.assertLessEqual(len(usr_p), MAX_PROMPT_CHARS)
             self.assertIn("UNCOVERED LINE #12", usr_p)
-            self.assertIn("UNCOVERED LINE #50", usr_p)
+            self.assertIn("<CalledHelperContracts>", usr_p)
+            self.assertIn("private void Helper()", usr_p)
 
             # Checkpoint & Report Generation
             cp = PipelineCheckpoint(Path(tmp) / "cp.json")
@@ -2087,6 +2088,112 @@ class TestRoslynPipeline(unittest.TestCase):
                 [{"name": "T", "full_text": "[Fact]\npublic void T() { Assert.True(true); }"}],
             )
             self.assertEqual(inserted2, ["T"])
+
+    def test_helper_contracts_dep_priority_and_subfix_error_focus(self):
+        from testgen.roslyn_pipeline.agents import (
+            _extract_focused_test_error,
+            _extract_uncovered_block_specs,
+        )
+
+        # 1. Non-targeted 80-line private helper emits contract only (no body dumped into <TargetMethod>),
+        #    while <DependencySignatures> includes helper's DTO types and sits ahead of helper contracts.
+        filler_body = "\n".join(f"    var x{i} = {i};" for i in range(60))
+        helper_src = (
+            "private HelperRes FormatHelper(HelperReq input)\n{\n"
+            + filler_body
+            + "\n    return new HelperRes { Tag = input.Code };\n}"
+        )
+        cls = {
+            "assembly": "Demo.BL",
+            "role": "bl",
+            "global_name": "global::Demo.Svc",
+            "full_name": "Demo.Svc",
+            "name": "Svc",
+            "methods": [],
+            "existing_test_matches": [],
+        }
+        sym = {
+            "global::Demo.HelperReq": {
+                "name": "HelperReq",
+                "kind": "class",
+                "properties": ["string Code { get; set; }"],
+                "referenced_types": [],
+            },
+            "global::Demo.HelperRes": {
+                "name": "HelperRes",
+                "kind": "class",
+                "properties": ["string Tag { get; set; }"],
+                "referenced_types": [],
+            },
+        }
+        wi = MethodWorkItem(
+            target_class=cls,
+            method={
+                "name": "Run",
+                "start_line": 1,
+                "end_line": 5,
+                "source_code": (
+                    "public HelperRes Run(HelperReq req)\n{\n"
+                    "    if (req.Code != null && req.Code.Length > 3 && req.Code.StartsWith(\"AB\") && req.Code.EndsWith(\"YZ\") && req.Code.Contains(\"_\"))\n"
+                    "        return FormatHelper(req);\n"
+                    "    return new HelperRes();\n}"
+                ),
+                "referenced_types": ["global::Demo.HelperReq"],
+            },
+            attached_private_helpers=[{
+                "name": "FormatHelper",
+                "start_line": 20,
+                "end_line": 85,
+                "signature": "private HelperRes FormatHelper(HelperReq input)",
+                "source_code": helper_src,
+                "uncovered_lines": [50],
+                "referenced_types": ["global::Demo.HelperRes"],
+            }],
+            uncovered_lines=[4],
+        )
+        main_blk = _extract_uncovered_block_specs(wi.method["source_code"], 1, [4])[0]
+        self.assertIn("Contains(\"_\")", main_blk["guard_str"])  # not clipped at 110 chars
+
+        _s, usr = build_method_prompt("hdr", wi, sym, {}, target_block=main_blk)
+        self.assertNotIn("var x25 = 25;", usr)
+        self.assertIn("<CalledHelperContracts>", usr)
+        self.assertIn("private HelperRes FormatHelper(HelperReq input)", usr)
+        self.assertIn("<DependencySignatures>", usr)
+        self.assertIn("string Tag { get; set; }", usr)
+        self.assertLess(usr.index("<DependencySignatures>"), usr.index("<CalledHelperContracts>"))
+
+        # 2. Targeted private helper (is_helper=True) STILL includes its sliced body inside <TargetMethod>
+        h_blk = _extract_uncovered_block_specs(helper_src, 20, [50], is_helper=True, helper_name="FormatHelper")[0]
+        _s2, usr_h = build_method_prompt("hdr", wi, sym, {}, target_block=h_blk)
+        self.assertIn("// --- Targeted Private Helper ---", usr_h)
+        self.assertIn("UNCOVERED LINE #50 [TARGET]", usr_h)
+
+        # 3. _extract_focused_test_error preserves assertion line even with huge trailing text
+        raw_out = "Build started...\nFailed SvcTests.T\nAssert.NotNull() Failure: Value is null\n" + ("trailer line\n" * 120)
+        focused = _extract_focused_test_error(raw_out)
+        self.assertIn("Assert.NotNull() Failure: Value is null", focused)
+
+        # 4. repair_single_test keeps tail `return` of >3000-char method and emits Assert.NotNull hint
+        mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+        gen = TestGeneratorAgent(model_client=mock_client)
+        long_m = "public string LongOp() {\n" + ("    var step = 1234567890;\n" * 140) + '    return "FINAL_RET";\n}'
+        captured = []
+
+        def fake_gen(system_prompt, user_prompt, **_kw):
+            captured.append(user_prompt)
+            return ModelResponse(content="```csharp\n[Fact]\npublic void T() { Assert.Null(null); }\n```", model="mock")
+
+        with patch.object(mock_client, "generate", side_effect=fake_gen):
+            gen.repair_single_test(
+                scaffold_header="hdr",
+                method_name="T",
+                broken_code="[Fact]\npublic void T() { Assert.NotNull(null); }",
+                error_detail="Assert.NotNull() Failure: Value is null",
+                target_method_source=long_m,
+            )
+        self.assertIn("FINAL_RET", captured[0])
+        self.assertIn("middle omitted", captured[0])
+        self.assertIn("Assert.NotNull", captured[0])
 
 
 if __name__ == "__main__":

@@ -468,7 +468,7 @@ def _build_compile_error_coaching(cs_errors: List[str]) -> str:
         )
     if "CS0234" in joined or "CS0246" in joined:
         tips.append(
-            "- CS0234/CS0246: Missing namespace/type — fully qualify BCL types (`System.Text.Encoding`, `System.IO.MemoryStream`, `System.Text.Json.JsonSerializer`) or copy exact `global::` names from `<RoslynSignatures>`."
+            "- CS0234/CS0246: Missing namespace/type — fully qualify BCL types (`System.Text.Encoding`, `System.IO.MemoryStream`, `System.Text.Json.JsonSerializer`) or copy exact `global::` names from `<DependencySignatures>`."
         )
     if "ReadOnlySpan<char>" in joined:
         tips.append(
@@ -611,7 +611,7 @@ def _extract_uncovered_block_specs(
 
         is_cf = bool(_CF_HEADER_RE.match(rest))
         if is_cf:
-            hdr_text = raw.strip().lstrip("}").strip()[:110]
+            hdr_text = raw.strip().lstrip("}").strip()[:220]
             if hdr_text:
                 pending_headers.append(hdr_text)
 
@@ -648,7 +648,7 @@ def _extract_uncovered_block_specs(
             prev_clean = _strip_csharp_strings_and_comments(src_lines[b_start - start_line - 1])
             _pc, prev_rest = _split_leading_closes(prev_clean)
             if _CF_HEADER_RE.match(prev_rest):
-                guards = [src_lines[b_start - start_line - 1].strip().lstrip("}").strip()[:110]]
+                guards = [src_lines[b_start - start_line - 1].strip().lstrip("}").strip()[:220]]
         guard_str = " -> ".join(guards) if guards else "(method entry / unconditional block)"
         key_prefix = f"helper:{helper_name}" if is_helper and helper_name else "main"
         specs.append({
@@ -906,16 +906,58 @@ def _format_dependency_signatures(
     return "\n".join(parts) if parts else "None required."
 
 
+_CONTRACT_TRAP_RE = re.compile(
+    r"\b(?:IndexOf|LastIndexOf|Substring|Split|Remove|ThrowIf\w*)\s*\("
+    r"|\bthrow\s+new\b"
+    r"|\b(?:ExecuteAPI|HttpClient|WebClient|RestClient|GetValue|GetSection)\b"
+    r"|Configuration\s*\["
+)
+
+
+def _summarize_method_contract(method_info: Dict[str, Any], max_trap_lines: int = 4) -> str:
+    """
+    Returns a compact contract for a called helper/sibling method:
+    1-line signature (exact name, param types, return type) + only key runtime
+    precondition / throw / config / external-call lines (no bulky body boilerplate).
+    """
+    src = (method_info.get("source_code") or "").strip()
+    sig = (method_info.get("signature") or "").strip()
+    src_lines = [ln.strip() for ln in src.splitlines() if ln.strip()]
+    if not sig:
+        for ln in src_lines:
+            if ln.startswith("[") or ln.startswith("//"):
+                continue
+            sig = ln
+            break
+    if not sig:
+        return ""
+    sig = sig.rstrip("{").strip()
+    out = [sig]
+    seen = {sig}
+    traps = 0
+    for ln in src_lines:
+        if traps >= max_trap_lines:
+            break
+        if ln.startswith("//") or ln in seen:
+            continue
+        if _CONTRACT_TRAP_RE.search(ln):
+            compact_ln = ln[:160] + ("..." if len(ln) > 160 else "")
+            if compact_ln not in seen:
+                out.append(f"  // precondition: {compact_ln}")
+                seen.add(compact_ln)
+                traps += 1
+    return "\n".join(out)
+
+
 def _extract_called_same_class_methods(
     target_cls: Dict[str, Any],
     method: Dict[str, Any],
     already_attached_names: Set[str],
     focus_text: str = "",
-    max_methods: int = 2,
-    max_lines_each: int = 30,
-    max_total_chars: int = 1200,
+    max_methods: int = 3,
+    max_total_chars: int = 650,
 ) -> str:
-    """Attaches non-private same-class methods called by `method` (prioritizing calls inside the target block)."""
+    """Attaches compact signature + precondition contracts for non-private same-class methods called by `method`."""
     src = method.get("source_code") or ""
     cur_name = method.get("name") or ""
     if not src:
@@ -929,8 +971,7 @@ def _extract_called_same_class_methods(
         pat = rf"(?:(?<![\w.])|\bthis\.){re.escape(oname)}\s*(?:<[^>]+>)?\s*\("
         if not re.search(pat, src):
             continue
-        o_src = (other.get("source_code") or "").strip()
-        if not o_src:
+        if not (other.get("source_code") or other.get("signature")):
             continue
         in_focus = 0 if (focus_text and re.search(pat, focus_text)) else 1
         candidates.append((in_focus, other))
@@ -940,15 +981,13 @@ def _extract_called_same_class_methods(
     blocks: List[str] = []
     used = 0
     for _prio, other in candidates:
-        oname = other.get("name") or ""
-        o_src = (other.get("source_code") or "").strip()
-        o_lines = o_src.splitlines()
-        if len(o_lines) > max_lines_each:
-            o_src = "\n".join(o_lines[:max_lines_each]) + "\n// ... [truncated]"
-        if used + len(o_src) > max_total_chars:
+        contract = _summarize_method_contract(other, max_trap_lines=3)
+        if not contract:
+            continue
+        if used + len(contract) > max_total_chars:
             break
-        blocks.append(f"// Same-class `{oname}` (line {other.get('start_line', '?')}):\n{o_src}")
-        used += len(o_src)
+        blocks.append(contract)
+        used += len(contract) + 2
         if len(blocks) >= max_methods:
             break
     return "\n\n".join(blocks)
@@ -1044,33 +1083,40 @@ def build_method_prompt(
     )
 
     selected_helpers = _select_relevant_helpers(work_item, target_block, annotated_main)
-    helper_blocks: List[str] = []
+    target_helper_name = (
+        (target_block.get("helper_name") or "")
+        if (target_block is not None and target_block.get("is_helper"))
+        else ""
+    )
+    targeted_helper_blocks: List[str] = []
+    helper_contracts: List[str] = []
     remaining_helper_budget = MAX_HELPER_LINES
     for h in selected_helpers:
-        if remaining_helper_budget <= 0:
-            break
-        h_target_lines = (
-            list(target_block.get("lines") or [])
-            if (target_block is not None and target_block.get("is_helper") and target_block.get("helper_name") == h.get("name"))
-            else None
-        )
-        h_annotated = _slice_large_method_for_target_block(
-            source_code=h.get("source_code", ""),
-            start_line=int(h.get("start_line", 1)),
-            target_block_lines=h_target_lines,
-            uncovered_lines=h.get("uncovered_lines") or [],
-            partial_branch_lines=h.get("partial_branch_lines") or {},
-            max_full_lines=min(remaining_helper_budget, 60),
-        )
-        h_lines = h_annotated.splitlines()
-        if len(h_lines) > remaining_helper_budget:
-            h_annotated = "\n".join(h_lines[:remaining_helper_budget]) + f"\n// ... [helper capped at {MAX_HELPER_LINES} lines]"
-        remaining_helper_budget -= min(len(h_lines), remaining_helper_budget)
-        helper_blocks.append(h_annotated)
+        h_name = h.get("name") or ""
+        if target_helper_name and h_name == target_helper_name:
+            # Target block IS inside this private helper — slice only this helper's branch body
+            h_annotated = _slice_large_method_for_target_block(
+                source_code=h.get("source_code", ""),
+                start_line=int(h.get("start_line", 1)),
+                target_block_lines=list(target_block.get("lines") or []),
+                uncovered_lines=h.get("uncovered_lines") or [],
+                partial_branch_lines=h.get("partial_branch_lines") or {},
+                max_full_lines=min(remaining_helper_budget, 60),
+            )
+            h_lines = h_annotated.splitlines()
+            if len(h_lines) > remaining_helper_budget:
+                h_annotated = "\n".join(h_lines[:remaining_helper_budget]) + f"\n// ... [helper capped at {MAX_HELPER_LINES} lines]"
+            remaining_helper_budget -= min(len(h_lines), remaining_helper_budget)
+            targeted_helper_blocks.append(h_annotated)
+        else:
+            # Non-targeted private helper: compact signature + precondition lines only (no bulky body!)
+            contract = _summarize_method_contract(h, max_trap_lines=3)
+            if contract:
+                helper_contracts.append(contract)
 
     target_block_code = annotated_main
-    if helper_blocks:
-        target_block_code += "\n\n// --- Called Private Helper(s) ---\n" + "\n\n".join(helper_blocks)
+    if targeted_helper_blocks:
+        target_block_code += "\n\n// --- Targeted Private Helper ---\n" + "\n\n".join(targeted_helper_blocks)
 
     # Pick explicit `<TargetBlock>` summary (never dump 8 redundant blocks when targeting 1!)
     block_summary = ""
@@ -1154,51 +1200,9 @@ def build_method_prompt(
             optional_sections.append(section_text)
             remaining -= needed
 
-    # Priority 1: Known runtime pitfalls (prevents repeating throwing helper bugs)
-    if blocker_code_snippets:
-        pitfall = (
-            "<KnownRuntimePitfalls>\n"
-            "Previous runs threw here — satisfy exact input preconditions (do NOT dodge with Assert.Throws/null):\n"
-            f"```csharp\n{blocker_code_snippets.strip()[:1200]}\n```\n"
-            "</KnownRuntimePitfalls>"
-        )
-        _try_add(pitfall)
-
-    # Priority 2: Repair feedback from previous attempt
-    if repair_feedback:
-        rf = (
-            f"<RepairFeedback>\n{repair_feedback[:2400]}\n"
-            "Fix ONLY this failing test method.\n</RepairFeedback>"
-        )
-        _try_add(rf)
-
-    # Priority 3: JSON converter hint (only when applicable)
-    m_sig = method.get("signature") or ""
-    if "Utf8JsonReader" in m_sig or "Utf8JsonWriter" in m_sig:
-        _try_add(
-            "<TestingHint>\n"
-            "Prefer `JsonSerializerOptions { Converters = { _sut } }` with `Deserialize<T>`/`Serialize`. "
-            "Direct `Utf8JsonReader`: pass `Encoding.UTF8.GetBytes(json)`, ALWAYS call `reader.Read();` first, "
-            "and use `try { ...; Assert.Fail(\"Expected\"); } catch (JsonException) { }` (no lambda, avoids CS8175). "
-            "Direct `Utf8JsonWriter`: `using var ms = new MemoryStream(); using var writer = new Utf8JsonWriter(ms);` then `writer.Flush();`.\n"
-            "</TestingHint>"
-        )
-
-    # Priority 4: Called non-private same-class methods (eliminates blind guessing)
     focus_text = "\n".join(filter(None, [block_summary, annotated_main]))
-    attached_names = {h.get("name") or "" for h in selected_helpers}
-    same_cls_called = _extract_called_same_class_methods(
-        target_cls, method, attached_names, focus_text=focus_text
-    )
-    if same_cls_called:
-        _try_add(
-            "<SameClassCalledMethods>\n"
-            "Non-private same-class method(s) called by `<TargetMethod>` (use their ACTUAL behavior; do NOT assume mockable):\n"
-            f"```csharp\n{same_cls_called}\n```\n"
-            "</SameClassCalledMethods>"
-        )
 
-    # Priority 5: Relevance-ranked Roslyn dependency metadata (fills remaining budget cleanly)
+    # Priority 1: Exact Roslyn names, constructors, and property types (NEVER crowded out by helpers/examples!)
     dep_budget = min(MAX_DEP_CHARS, max(0, remaining - 200))
     if dep_budget >= 250:
         dep_sigs = _format_dependency_signatures(
@@ -1211,6 +1215,56 @@ def build_method_prompt(
         )
         if dep_sigs and dep_sigs != "None required.":
             _try_add(f"<DependencySignatures>\n{dep_sigs}\n</DependencySignatures>")
+
+    # Priority 2: Repair feedback from previous attempt
+    if repair_feedback:
+        rf = (
+            f"<RepairFeedback>\n{repair_feedback[:2400]}\n"
+            "Fix ONLY this failing test method.\n</RepairFeedback>"
+        )
+        _try_add(rf)
+
+    # Priority 3: Known runtime pitfalls (prevents repeating throwing helper bugs)
+    if blocker_code_snippets:
+        pitfall = (
+            "<KnownRuntimePitfalls>\n"
+            "Previous runs threw here — satisfy exact input preconditions (do NOT dodge with Assert.Throws/null):\n"
+            f"```csharp\n{blocker_code_snippets.strip()[:1200]}\n```\n"
+            "</KnownRuntimePitfalls>"
+        )
+        _try_add(pitfall)
+
+    # Priority 4: JSON converter hint (only when applicable)
+    m_sig = method.get("signature") or ""
+    if "Utf8JsonReader" in m_sig or "Utf8JsonWriter" in m_sig:
+        _try_add(
+            "<TestingHint>\n"
+            "Prefer `JsonSerializerOptions { Converters = { _sut } }` with `Deserialize<T>`/`Serialize`. "
+            "Direct `Utf8JsonReader`: pass `Encoding.UTF8.GetBytes(json)`, ALWAYS call `reader.Read();` first, "
+            "and use `try { ...; Assert.Fail(\"Expected\"); } catch (JsonException) { }` (no lambda, avoids CS8175). "
+            "Direct `Utf8JsonWriter`: `using var ms = new MemoryStream(); using var writer = new Utf8JsonWriter(ms);` then `writer.Flush();`.\n"
+            "</TestingHint>"
+        )
+
+    # Priority 5: Compact contracts for called private helpers & non-private same-class methods (signatures + traps only)
+    if helper_contracts:
+        _try_add(
+            "<CalledHelperContracts>\n"
+            "Private helper signature(s)/precondition(s) (exact types already in `<DependencySignatures>`):\n"
+            + "\n".join(helper_contracts)[:900]
+            + "\n</CalledHelperContracts>"
+        )
+    attached_names = {h.get("name") or "" for h in selected_helpers}
+    same_cls_called = _extract_called_same_class_methods(
+        target_cls, method, attached_names, focus_text=focus_text
+    )
+    if same_cls_called:
+        _try_add(
+            "<SameClassCalledMethods>\n"
+            "Non-private same-class method signature(s)/precondition(s) called by `<TargetMethod>` (do NOT assume mockable):\n"
+            f"```csharp\n{same_cls_called}\n```\n"
+            "</SameClassCalledMethods>"
+        )
 
     # Priority 6: Learned lessons / verified passing pattern
     if learned_lessons or verified_passing_example:
@@ -1447,6 +1501,10 @@ class TestGeneratorAgent:
             )
         if "nullreferenceexception" in err_l:
             trap_tips.append("- `NullReferenceException`: initialize nested DTOs/collections and mock non-null returns for dereferenced calls.")
+        if "assert.notnull" in err_l or "value is null" in err_l or "assert.null" in err_l:
+            trap_tips.append(
+                "- `Assert.NotNull`/`Assert.Null` mismatch: trace `<TargetMethodLogic>` to find why that exact value is null/non-null — either fix the Arrange input/mock return that populates it OR change the assertion to match the actual branch return (do NOT repeat the same failing assertion)."
+            )
         if trap_tips:
             parts.append("<CommonTrapHints>\n" + "\n".join(trap_tips) + "\n</CommonTrapHints>")
 
@@ -1456,8 +1514,11 @@ class TestGeneratorAgent:
                 f"<ProductionCodeWhereThrown>\n```csharp\n{throwing_snippet[:2000]}\n```\n</ProductionCodeWhereThrown>"
             )
         if target_method_source and (not throwing_snippet or is_assert_mismatch):
+            t_src = target_method_source.strip()
+            if len(t_src) > 2800:
+                t_src = t_src[:1600].rstrip() + "\n// ... [middle omitted]\n" + t_src[-1100:].lstrip()
             parts.append(
-                f"<TargetMethodLogic>\n```csharp\n{target_method_source.strip()[:2800]}\n```\n</TargetMethodLogic>"
+                f"<TargetMethodLogic>\n```csharp\n{t_src}\n```\n</TargetMethodLogic>"
             )
         if symbol_hints:
             parts.append(f"<RoslynSignatures>\n{symbol_hints[:2500]}\n</RoslynSignatures>")
@@ -1597,6 +1658,19 @@ def _map_lines_to_injected_methods(test_file: Path, injected_names: List[str], e
         if any(m["start_line"] <= ln <= m["end_line"] for ln in err_set):
             offending.add(m["name"])
     return offending
+
+
+def _extract_focused_test_error(test_out: str, max_chars: int = 1400) -> str:
+    """Extracts the assertion/exception window from `dotnet test` output instead of blindly slicing the tail."""
+    lines = [ln.strip() for ln in (test_out or "").splitlines() if ln.strip()]
+    if not lines:
+        return "assertion/runtime failure"
+    markers = ("Failed ", "Error Message:", "Assert.", "Expected:", "Actual:", "Exception", "Stack Trace:")
+    first_idx = next((i for i, ln in enumerate(lines) if any(m in ln for m in markers)), None)
+    if first_idx is None:
+        return " | ".join(lines)[-max_chars:]
+    snippet = " | ".join(lines[max(0, first_idx - 1) : first_idx + 18])
+    return snippet[:max_chars]
 
 
 def _parse_trx_pass_fail(
@@ -1826,9 +1900,7 @@ class BuildAndCoverageAgent:
             if pre_text.strip():
                 write_text_resilient(test_file, pre_text, encoding=pre_enc)
             cur_code = candidate.get("full_text") or cur_code
-            cur_err = "Runtime failure:\n" + " | ".join(
-                ln.strip() for ln in test_out.splitlines() if ln.strip()
-            )[-900:]
+            cur_err = "Runtime failure:\n" + _extract_focused_test_error(test_out)
             brief_rt = next(
                 (ln.strip()[:100] for ln in test_out.splitlines() if any(k in ln for k in ("Assert.", "Expected:", "Actual:", "Exception"))),
                 "assertion/runtime failure",
