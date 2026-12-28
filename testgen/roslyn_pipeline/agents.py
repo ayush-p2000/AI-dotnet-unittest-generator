@@ -33,14 +33,16 @@ from testgen.roslyn_pipeline.coverage import (
 from testgen.roslyn_pipeline.indexer import parse_test_methods_roslyn, remove_test_methods_roslyn
 from testgen.roslyn_pipeline.scaffolder import inject_methods_at_anchor
 
-MAX_HELPER_LINES = 180
-MAX_PROMPT_CHARS = 30000  # ~7,500 tokens (conservative budget across OpenAI-compatible models)
-MAX_DEP_TYPES = 48
-MAX_METHOD_ITERATIONS = 5
+MAX_HELPER_LINES = 80
+MAX_MAIN_METHOD_FULL_LINES = 90
+MAX_PROMPT_CHARS = 18000  # ~4,500 tokens: keeps prompts lean even for 100+ line methods & many deps
+MAX_DEP_TYPES = 28
+MAX_DEP_CHARS = 6500
+MAX_METHOD_ITERATIONS = 6
 MAX_CONSECUTIVE_NO_GAIN = 2
 MAX_CONSECUTIVE_EMPTY = 2
 MAX_FIX_SUB_ITERATIONS = 2
-MAX_SUB_REPAIRS_PER_ITER = 4
+MAX_SUB_REPAIRS_PER_ITER = 2
 COVERAGE_TARGET_RATE = 0.90
 
 SINGLE_REPAIR_SYSTEM_PROMPT = (
@@ -68,33 +70,20 @@ SINGLE_REPAIR_SYSTEM_PROMPT = (
 TEST_GENERATOR_SYSTEM_PROMPT = (
     "/no_think\n"
     "CRITICAL: Start your VERY FIRST character with ```csharp followed immediately by `[Fact]` or `[Theory]`. "
-    "Output ZERO planning, reasoning, analysis, or \"Hmm\" prose before or after the code block.\n"
-    "You are an expert C# .NET 10 unit test engineer (Agent 1: TestGeneratorAgent).\n"
-    "Output ONLY valid C# xUnit [Fact] or [Theory] ([InlineData]) test methods inside ONE ```csharp ... ``` code block.\n"
+    "Output ZERO planning, reasoning, analysis, or prose before or after the code block.\n"
+    "Write EXACTLY ONE focused C# .NET 10 xUnit `[Fact]` (or `[Theory]`) test method targeting `<TargetBlock>` ONLY.\n"
     "\n"
-    "STRICTLY FORBIDDEN:\n"
-    "- NEVER emit `namespace`, `using`, `class` declarations, fields, constructors, or `IDisposable`.\n"
-    "- NEVER use `FluentAssertions` or `.Should()`.\n"
-    "- NEVER call `_sut()` — `_sut` is a FIELD! Use `_sut.MethodName(...)` (or `CreateSut().MethodName(...)`).\n"
-    "- NEVER call `_configData.Add(key, val)` — ALWAYS use indexer assignment `_configData[key] = val;`.\n"
-    "- NEVER invent property, method, constructor, or type names not shown in `<DependencySignatures>` or `<TargetMethod>`.\n"
-    "- NEVER invent status/code strings (e.g. \"Passed\", \"Error\", \"Success\", \"0000\") unless that EXACT literal appears in `<TargetMethod>` or helpers.\n"
-    "- NEVER dodge a runtime crash by wrapping the call in `Assert.Throws<ArgumentOutOfRangeException>`, `Assert.Throws<NullReferenceException>`, or `Assert.Throws<IndexOutOfRangeException>` (unless `<TargetMethod>` explicitly throws that exception)!\n"
-    "- NEVER mock `DbContext`, `DbSet<T>`, extension methods (`ILogger.Log*`, `IMemoryCache.GetOrCreate*`), or non-virtual concrete methods.\n"
-    "\n"
-    "MANDATORY RULES:\n"
-    "1. TARGET UNCOVERED BLOCKS ONLY: Write 1 focused test method per block in `<UncoveredBlocks>` (2–4 tests total per call). Do NOT write generic happy-path tests for already-covered lines.\n"
-    "2. TRACE ACTUAL RETURNS: Before writing `Assert.Equal`, `Assert.Null`, `Assert.NotNull`, or `Assert.Single`, trace the exact `return` expression(s), list `.Add(...)` guards, and property assignments executed by your Arrange inputs.\n"
-    "3. ASSERTIONS: Use PURE xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent(expected, actual)`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<OkObjectResult>(...)`, `await Assert.ThrowsAsync<T>(...)`).\n"
-    "4. INITIALIZE NESTED OBJECTS & LISTS: Populate nested request/header/detail DTO properties and collections (never leave them `null` unless specifically testing a null-guard branch) to avoid `NullReferenceException`.\n"
-    "5. NO `-1` LENGTH / `Substring` / `IndexOf` CRASHES: When code calls `IndexOf`, `LastIndexOf`, `Substring`, `Remove`, or `Split`, ALWAYS craft string inputs containing the exact delimiter, separator, prefix, and minimum length required (e.g. from `<TargetMethod>`, helpers, or `<ExistingTestExample>`) so `Substring` never gets `-1` (`ArgumentOutOfRangeException`).\n"
-    "6. MOCK NON-NULL RETURNS: When the method dereferences a mocked dependency's return value (`res.Foo`), configure `.Returns(...)`/`.ReturnsAsync(...)` with an initialized object — never rely on Moq's default `null`.\n"
-    "7. DATES & TIMES: NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or compare `.Date` / `Assert.InRange(...)`.\n"
-    "8. COLLISIONS: Always use `global::Full.Namespace.TypeName` for every type marked `[COLLISION: use global::]`.\n"
-    "9. MOQ (4.20.72): `.Setup(...)`, `.Returns(...)`, `.ReturnsAsync(...)`, `.ThrowsAsync(...)`, `It.IsAny<T>()`, `It.Is<T>(...)`.\n"
-    "10. EF CORE INMEMORY: Seed `_dbContext` directly using `_dbContext.Add(...)` and `await _dbContext.SaveChangesAsync()`.\n"
-    "11. NULLABLE: Respect `<Nullable>enable</Nullable>` (initialize `required` properties; pass `null!` only for intentional null-guard tests).\n"
-    "12. Reuse the exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) from `<ScaffoldHeader>`."
+    "RULES:\n"
+    "- NO `namespace`, `using`, `class`, fields, constructors, `IDisposable`, or `FluentAssertions`/`.Should()`.\n"
+    "- Pure xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<T>`, `await Assert.ThrowsAsync<T>`).\n"
+    "- `_sut` is a FIELD (`_sut.Method(...)`, NEVER `_sut()`). Use `_configData[k] = v;` (NEVER `_configData.Add`).\n"
+    "- Use ONLY types/members/literals shown in the prompt; use `global::Full.Name` for `[COLLISION: use global::]` types.\n"
+    "- Populate nested DTOs/collections and mock non-null returns (`.Setup(...).Returns(...)`/`.ReturnsAsync(...)`) to avoid `NullReferenceException`.\n"
+    "- Match exact delimiters/prefixes/lengths for `IndexOf`/`Substring`/`Split`/`Remove` (never trigger `length ('-1')`).\n"
+    "- NEVER dodge crashes with `Assert.Throws<ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException>` (unless target explicitly throws it), `try/catch` swallowing them, `Record.Exception`, or `Assert.True(true)`.\n"
+    "- Never assert exact equality to `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or `.Date`.\n"
+    "- Seed EF InMemory via `_dbContext.Add(...)` + `SaveChangesAsync()` (never mock `DbContext`/`DbSet`/extension methods/non-virtual concrete methods).\n"
+    "- Reuse exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) and skip unreachable concrete `new RestService`/`HttpClient` branches."
 )
 
 
@@ -376,15 +365,15 @@ def _format_symbol_block(gn: str, info: Dict[str, Any], collisions: Dict[str, Li
     collision_note = " [COLLISION: use global::]" if info.get("name") in collisions else ""
     lines = [f"// {info.get('kind', 'type')} {gn}{collision_note}"]
     if info.get("enum_members"):
-        lines.append("  values: " + ", ".join(info["enum_members"][:35]))
+        lines.append("  values: " + ", ".join(info["enum_members"][:20]))
     if info.get("fields"):
-        lines.append("  fields/consts: " + "; ".join(info["fields"][:30]))
+        lines.append("  fields: " + "; ".join(info["fields"][:15]))
     if info.get("constructors"):
-        lines.append("  ctors: " + " | ".join(info["constructors"][:5]))
+        lines.append("  ctors: " + " | ".join(info["constructors"][:3]))
     if info.get("properties"):
-        lines.append("  props: " + "; ".join(info["properties"][:40]))
+        lines.append("  props: " + "; ".join(info["properties"][:25]))
     if info.get("methods"):
-        lines.append("  methods: " + "; ".join(info["methods"][:18]))
+        lines.append("  methods: " + "; ".join(info["methods"][:12]))
     return "\n".join(lines)
 
 
@@ -517,16 +506,17 @@ _CF_HEADER_RE = re.compile(
 )
 
 
-def _extract_uncovered_blocks_with_predicates(
+def _extract_uncovered_block_specs(
     source_code: str,
     start_line: int,
     uncovered_lines: List[int],
-    max_blocks: int = 8,
-) -> List[str]:
+    max_blocks: int = 12,
+    is_helper: bool = False,
+    helper_name: str = "",
+) -> List[Dict[str, Any]]:
     """
-    Groups `hits=0` lines into contiguous blocks and extracts the nearest enclosing
-    `if`/`else`/`switch`/`case`/`catch` predicates guarding each block so a weak LLM
-    targets exact uncovered branches instead of duplicating happy-path tests.
+    Groups `hits=0` lines into contiguous blocks and extracts enclosing control-flow
+    predicates guarding each block, sorted largest-first for max coverage per single test.
     """
     if not source_code or not uncovered_lines:
         return []
@@ -536,7 +526,6 @@ def _extract_uncovered_blocks_with_predicates(
     if not in_span:
         return []
 
-    # Group contiguous uncovered lines (allow blank/brace-only separator lines inside one block)
     blocks: List[List[int]] = []
     for ln in in_span:
         if not blocks:
@@ -552,7 +541,6 @@ def _extract_uncovered_blocks_with_predicates(
         else:
             blocks.append([ln])
 
-    # Build enclosing control-flow scope snapshot for every source line via forward brace scan
     enclosing_at: Dict[int, List[str]] = {}
     scope_stack: List[Tuple[int, str]] = []
     depth = 0
@@ -565,7 +553,7 @@ def _extract_uncovered_blocks_with_predicates(
         active = [h for _, h in scope_stack if h]
         if _CF_HEADER_RE.match(stripped) and (not active or active[-1] != pending_header):
             active.append(pending_header)
-        enclosing_at[ln_no] = list(active[-3:])
+        enclosing_at[ln_no] = list(active[-4:])
 
         opens = stripped.count("{")
         closes = stripped.count("}")
@@ -577,13 +565,12 @@ def _extract_uncovered_blocks_with_predicates(
             if scope_stack:
                 scope_stack.pop()
             depth = max(0, depth - 1)
-        # Clear single-line control header if no brace followed on next line
         if opens == 0 and stripped.endswith(";"):
             pending_header = ""
 
-    # Sort largest uncovered blocks first (maximum coverage gain per generated test)
     blocks.sort(key=len, reverse=True)
-    formatted: List[str] = []
+    specs: List[Dict[str, Any]] = []
+    prefix = f"Helper `{helper_name}` " if is_helper and helper_name else ""
     for idx, blk in enumerate(blocks[:max_blocks], 1):
         b_start, b_end = blk[0], blk[-1]
         label = f"line {b_start}" if b_start == b_end else f"lines {b_start}-{b_end}"
@@ -593,8 +580,42 @@ def _extract_uncovered_blocks_with_predicates(
             if _CF_HEADER_RE.match(prev_line):
                 guards = [prev_line[:110]]
         guard_str = " -> ".join(guards) if guards else "(method entry / unconditional block)"
-        formatted.append(f"- Block {idx} ({label}, {len(blk)} unhit): Guarded by: {guard_str}")
-    return formatted
+        key_prefix = f"helper:{helper_name}" if is_helper and helper_name else "main"
+        specs.append({
+            "key": f"{key_prefix}:{b_start}-{b_end}",
+            "lines": blk,
+            "start_line": b_start,
+            "end_line": b_end,
+            "label": label,
+            "guards": guards,
+            "guard_str": guard_str,
+            "is_helper": is_helper,
+            "helper_name": helper_name,
+            "summary": f"- {prefix}Block {idx} ({label}, {len(blk)} unhit): Guarded by: {guard_str}",
+        })
+    return specs
+
+
+def _extract_uncovered_blocks_with_predicates(
+    source_code: str,
+    start_line: int,
+    uncovered_lines: List[int],
+    max_blocks: int = 8,
+) -> List[str]:
+    """Formats contiguous uncovered blocks with enclosing control-flow guards."""
+    return [
+        b["summary"]
+        for b in _extract_uncovered_block_specs(source_code, start_line, uncovered_lines, max_blocks=max_blocks)
+    ]
+
+
+def _compact_scaffold_header(scaffold_header: str) -> str:
+    """Strips verbose `Active Usings:` list (already present on disk & auto-added by Roslyn)."""
+    lines = [
+        ln for ln in (scaffold_header or "").splitlines()
+        if not ln.lstrip().startswith("Active Usings:")
+    ]
+    return "\n".join(lines).strip()
 
 
 def _annotate_source_with_coverage(
@@ -602,19 +623,119 @@ def _annotate_source_with_coverage(
     start_line: int,
     uncovered_lines: List[int],
     partial_branch_lines: Dict[int, str],
+    target_block_lines: Optional[Set[int]] = None,
 ) -> str:
-    """Marks uncovered lines and partial branches inline inside `<TargetMethod>`."""
+    """Marks target/uncovered lines concisely inside `<TargetMethod>`."""
     uncov_set = set(uncovered_lines)
     out_lines: List[str] = []
     for offset, raw_ln in enumerate(source_code.splitlines()):
         ln_no = start_line + offset
         marker = ""
-        if ln_no in uncov_set:
-            marker = f" // <--- UNCOVERED LINE #{ln_no} (hits=0) [MUST HIT]"
+        if target_block_lines:
+            if ln_no in target_block_lines:
+                marker = f" // <--- UNCOVERED LINE #{ln_no} [TARGET]"
+            elif ln_no in partial_branch_lines:
+                marker = f" // [partial #{ln_no}]"
+        elif ln_no in uncov_set:
+            marker = f" // <--- UNCOVERED LINE #{ln_no}"
         elif ln_no in partial_branch_lines:
-            marker = f" // <--- PARTIAL BRANCH #{ln_no} ({partial_branch_lines[ln_no]}; UNCOVERED branch)"
+            marker = f" // [partial #{ln_no}: {partial_branch_lines[ln_no]}]"
         out_lines.append(raw_ln + marker)
     return "\n".join(out_lines)
+
+
+def _slice_large_method_for_target_block(
+    source_code: str,
+    start_line: int,
+    target_block_lines: Optional[List[int]],
+    uncovered_lines: List[int],
+    partial_branch_lines: Dict[int, str],
+    max_full_lines: int = MAX_MAIN_METHOD_FULL_LINES,
+) -> str:
+    """
+    For methods <= `max_full_lines`, returns the full annotated method.
+    For large (100+ line) methods, preserves signature, local setup preamble, exact enclosing
+    control-flow guard chain to the target block, context window around the target block,
+    and closing return lines — omitting unrelated sibling branches cleanly so the prompt
+    never truncates the primary method.
+    """
+    src_lines = source_code.splitlines()
+    tset = set(target_block_lines or [])
+    if len(src_lines) <= max_full_lines or not tset:
+        return _annotate_source_with_coverage(
+            source_code,
+            start_line,
+            uncovered_lines,
+            partial_branch_lines,
+            target_block_lines=tset if tset else None,
+        )
+
+    b_start = min(tset)
+    b_end = max(tset)
+    keep: Set[int] = set()
+
+    # 1. Method signature + opening brace + local variable setup preamble
+    for off in range(min(14, len(src_lines))):
+        keep.add(off)
+        if off >= 4 and _CF_HEADER_RE.match(src_lines[off].strip()):
+            break
+
+    # 2. Exact enclosing control-flow headers leading to `b_start`
+    scope_stack: List[Tuple[int, int]] = []  # (brace_depth, header_offset)
+    depth = 0
+    pending_off = -1
+    for off, raw in enumerate(src_lines):
+        ln_no = start_line + off
+        stripped = raw.strip()
+        if _CF_HEADER_RE.match(stripped):
+            pending_off = off
+        if ln_no == b_start:
+            for _d, h_off in scope_stack:
+                if h_off >= 0:
+                    keep.add(h_off)
+            if pending_off >= 0:
+                keep.add(pending_off)
+            break
+        opens = stripped.count("{")
+        closes = stripped.count("}")
+        for _ in range(opens):
+            depth += 1
+            scope_stack.append((depth, pending_off))
+            pending_off = -1
+        for _ in range(closes):
+            if scope_stack:
+                scope_stack.pop()
+            depth = max(0, depth - 1)
+        if opens == 0 and stripped.endswith(";"):
+            pending_off = -1
+
+    # 3. Context window around the target block
+    ctx_lo = max(0, (b_start - start_line) - 10)
+    ctx_hi = min(len(src_lines) - 1, (b_end - start_line) + 8)
+    for off in range(ctx_lo, ctx_hi + 1):
+        keep.add(off)
+
+    # 4. Closing return / brace
+    for off in range(max(0, len(src_lines) - 3), len(src_lines)):
+        keep.add(off)
+
+    sorted_keep = sorted(keep)
+    out: List[str] = []
+    prev_off = -1
+    for off in sorted_keep:
+        if prev_off >= 0 and off > prev_off + 1:
+            om_start = start_line + prev_off + 1
+            om_end = start_line + off - 1
+            out.append(f"    // ... [lines {om_start}-{om_end} omitted]")
+        ln_no = start_line + off
+        marker = ""
+        if ln_no in tset:
+            marker = f" // <--- UNCOVERED LINE #{ln_no} [TARGET]"
+        elif ln_no in partial_branch_lines:
+            marker = f" // [partial #{ln_no}]"
+        out.append(src_lines[off] + marker)
+        prev_off = off
+    return "\n".join(out)
 
 
 def _format_dependency_signatures(
@@ -622,33 +743,74 @@ def _format_dependency_signatures(
     helpers: List[Dict[str, Any]],
     symbol_table: Dict[str, Dict[str, Any]],
     collisions: Dict[str, List[str]],
+    focus_text: str = "",
+    max_chars: int = MAX_DEP_CHARS,
 ) -> str:
-    """Includes ONLY invoked interface methods and touched DTO/ViewModel/entity/enum/exception signatures."""
+    """
+    Formats ONLY invoked dependency methods and touched DTO/interface/enum signatures,
+    ranked by actual usage in `focus_text` (target method/block), stopping cleanly at
+    whole-symbol boundaries before exceeding `max_chars`.
+    """
     invoked: Set[str] = set(method.get("invoked_dependency_methods") or [])
     ref_types: Set[str] = set(method.get("referenced_types") or [])
     for h in helpers:
         invoked.update(h.get("invoked_dependency_methods") or [])
         ref_types.update(h.get("referenced_types") or [])
 
-    parts: List[str] = []
-    if invoked:
-        parts.append("Invoked Dependency Methods:")
-        for sig in sorted(invoked)[:20]:
-            parts.append(f"  - {sig}")
+    focus_idents = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", focus_text or ""))
 
-    if ref_types:
-        parts.append("\nTouched & Nested Types (exact Roslyn metadata — DO NOT guess property types!):")
-        expanded = _expand_nested_types_bfs(ref_types, symbol_table, max_depth=3, max_types=MAX_DEP_TYPES)
-        # Prioritize collision types first while preserving BFS relevance
-        prioritized = sorted(
-            expanded,
-            key=lambda gn: (0 if (symbol_table.get(gn) or {}).get("name") in collisions else 1),
+    def _inv_rank(sig: str) -> Tuple[int, str]:
+        hit = any(tok in sig for tok in focus_idents if len(tok) >= 3) if focus_idents else False
+        return (0 if hit else 1, sig)
+
+    parts: List[str] = []
+    used = 0
+    if invoked:
+        header = "Invoked Dependencies:"
+        parts.append(header)
+        used += len(header) + 1
+        for sig in sorted(invoked, key=_inv_rank)[:14]:
+            ln = f"  - {sig}"
+            if used + len(ln) + 1 > max_chars:
+                break
+            parts.append(ln)
+            used += len(ln) + 1
+
+    if ref_types and used < max_chars - 120:
+        # Score direct refs used in focus_text first, then expand nested DTOs cleanly
+        def _type_rank(gn: str) -> Tuple[int, int, str]:
+            info = symbol_table.get(gn) or symbol_table.get(gn.rstrip("?")) or {}
+            nm = info.get("name") or gn.rsplit(".", 1)[-1].rstrip("?")
+            in_focus = 0 if (focus_idents and nm in focus_idents) else 1
+            is_col = 0 if nm in collisions else 1
+            return (in_focus, is_col, gn)
+
+        ranked_seeds = sorted(ref_types, key=_type_rank)
+        expanded = _expand_nested_types_bfs(
+            set(ranked_seeds[:MAX_DEP_TYPES]),
+            symbol_table,
+            max_depth=2,
+            max_types=MAX_DEP_TYPES,
         )
-        for gn in prioritized:
+        # Re-rank expanded list so focus types and collision types always win budget
+        expanded.sort(key=_type_rank)
+
+        header = "Types (exact Roslyn metadata):"
+        parts.append(header)
+        used += len(header) + 1
+        added_types = 0
+        for gn in expanded:
             info = symbol_table.get(gn)
             if not info:
                 continue
-            parts.append(_format_symbol_block(gn, info, collisions))
+            blk = _format_symbol_block(gn, info, collisions)
+            if used + len(blk) + 2 > max_chars:
+                if added_types == 0:
+                    parts.append(blk[: max(120, max_chars - used - 2)])
+                break
+            parts.append(blk)
+            used += len(blk) + 2
+            added_types += 1
 
     return "\n".join(parts) if parts else "None required."
 
@@ -657,38 +819,86 @@ def _extract_called_same_class_methods(
     target_cls: Dict[str, Any],
     method: Dict[str, Any],
     already_attached_names: Set[str],
+    focus_text: str = "",
     max_methods: int = 2,
-    max_lines_each: int = 40,
-    max_total_chars: int = 1800,
+    max_lines_each: int = 30,
+    max_total_chars: int = 1200,
 ) -> str:
-    """Attaches non-private same-class methods called directly by `method` so the LLM never guesses their behavior."""
+    """Attaches non-private same-class methods called by `method` (prioritizing calls inside the target block)."""
     src = method.get("source_code") or ""
     cur_name = method.get("name") or ""
     if not src:
         return ""
-    blocks: List[str] = []
-    used = 0
+    candidates: List[Tuple[int, Dict[str, Any]]] = []
     seen: Set[str] = set()
     for other in target_cls.get("methods") or []:
         oname = other.get("name") or ""
         if not oname or oname == cur_name or oname in already_attached_names or oname in seen:
             continue
-        if not re.search(rf"(?:(?<![\w.])|\bthis\.){re.escape(oname)}\s*(?:<[^>]+>)?\s*\(", src):
+        pat = rf"(?:(?<![\w.])|\bthis\.){re.escape(oname)}\s*(?:<[^>]+>)?\s*\("
+        if not re.search(pat, src):
             continue
         o_src = (other.get("source_code") or "").strip()
         if not o_src:
             continue
+        in_focus = 0 if (focus_text and re.search(pat, focus_text)) else 1
+        candidates.append((in_focus, other))
+        seen.add(oname)
+
+    candidates.sort(key=lambda item: item[0])
+    blocks: List[str] = []
+    used = 0
+    for _prio, other in candidates:
+        oname = other.get("name") or ""
+        o_src = (other.get("source_code") or "").strip()
         o_lines = o_src.splitlines()
         if len(o_lines) > max_lines_each:
             o_src = "\n".join(o_lines[:max_lines_each]) + "\n// ... [truncated]"
         if used + len(o_src) > max_total_chars:
             break
-        blocks.append(f"// Same-class method `{oname}` (line {other.get('start_line', '?')}):\n{o_src}")
+        blocks.append(f"// Same-class `{oname}` (line {other.get('start_line', '?')}):\n{o_src}")
         used += len(o_src)
-        seen.add(oname)
         if len(blocks) >= max_methods:
             break
     return "\n\n".join(blocks)
+
+
+def _select_relevant_helpers(
+    work_item: MethodWorkItem,
+    target_block: Optional[Dict[str, Any]],
+    focus_text: str,
+    max_lines: int = MAX_HELPER_LINES,
+) -> List[Dict[str, Any]]:
+    """Selects only private helpers relevant to the target block so prompts stay lean."""
+    helpers = work_item.attached_private_helpers or []
+    if not helpers:
+        return []
+    if target_block is None:
+        return helpers
+
+    target_helper_name = (target_block.get("helper_name") or "") if target_block.get("is_helper") else ""
+    scored: List[Tuple[int, Dict[str, Any]]] = []
+    for h in helpers:
+        hn = h.get("name") or ""
+        if target_helper_name and hn == target_helper_name:
+            scored.append((0, h))
+        elif hn and re.search(rf"\b{re.escape(hn)}\s*\(", focus_text or ""):
+            scored.append((1, h))
+        elif h.get("uncovered_lines"):
+            scored.append((2, h))
+    scored.sort(key=lambda x: x[0])
+
+    picked: List[Dict[str, Any]] = []
+    used_lines = 0
+    for prio, h in scored:
+        if prio == 2 and picked:
+            continue
+        h_lines = len((h.get("source_code") or "").splitlines())
+        if used_lines >= max_lines and picked:
+            break
+        picked.append(h)
+        used_lines += min(h_lines, max_lines)
+    return picked
 
 
 def build_method_prompt(
@@ -702,180 +912,206 @@ def build_method_prompt(
     learned_lessons: Optional[List[str]] = None,
     verified_passing_example: str = "",
     blocker_code_snippets: str = "",
+    target_block: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """
-    Task 5.1: Builds a minimal branch-annotated prompt (~2,500–4,000 tokens max)
-    targeting ONE method at a time.
+    Builds a compact, versatile single-test prompt that fits 100+ line methods and
+    many dependencies cleanly without truncating the primary method or `<TargetBlock>`.
     """
     target_cls = work_item.target_class
     method = work_item.method
     uncov = delta_only_lines if delta_only_lines is not None else work_item.uncovered_lines
 
-    annotated_main = _annotate_source_with_coverage(
-        method.get("source_code", ""),
-        int(method.get("start_line", 1)),
-        uncov,
-        work_item.partial_branch_lines,
+    main_target_lines: Optional[List[int]] = None
+    if target_block is not None and not target_block.get("is_helper"):
+        main_target_lines = list(target_block.get("lines") or [])
+
+    annotated_main = _slice_large_method_for_target_block(
+        source_code=method.get("source_code", ""),
+        start_line=int(method.get("start_line", 1)),
+        target_block_lines=main_target_lines,
+        uncovered_lines=uncov,
+        partial_branch_lines=work_item.partial_branch_lines,
     )
 
+    selected_helpers = _select_relevant_helpers(work_item, target_block, annotated_main)
     helper_blocks: List[str] = []
     remaining_helper_budget = MAX_HELPER_LINES
-    for h in work_item.attached_private_helpers:
+    for h in selected_helpers:
         if remaining_helper_budget <= 0:
             break
-        h_src = h.get("source_code", "")
-        h_lines = h_src.splitlines()
+        h_target_lines = (
+            list(target_block.get("lines") or [])
+            if (target_block is not None and target_block.get("is_helper") and target_block.get("helper_name") == h.get("name"))
+            else None
+        )
+        h_annotated = _slice_large_method_for_target_block(
+            source_code=h.get("source_code", ""),
+            start_line=int(h.get("start_line", 1)),
+            target_block_lines=h_target_lines,
+            uncovered_lines=h.get("uncovered_lines") or [],
+            partial_branch_lines=h.get("partial_branch_lines") or {},
+            max_full_lines=min(remaining_helper_budget, 60),
+        )
+        h_lines = h_annotated.splitlines()
         if len(h_lines) > remaining_helper_budget:
-            h_src = "\n".join(h_lines[:remaining_helper_budget]) + f"\n// ... [helper truncated at {MAX_HELPER_LINES}-line cap]"
+            h_annotated = "\n".join(h_lines[:remaining_helper_budget]) + f"\n// ... [helper capped at {MAX_HELPER_LINES} lines]"
         remaining_helper_budget -= min(len(h_lines), remaining_helper_budget)
-        helper_blocks.append(
-            _annotate_source_with_coverage(
-                h_src,
-                int(h.get("start_line", 1)),
-                h.get("uncovered_lines") or [],
-                h.get("partial_branch_lines") or {},
-            )
-        )
+        helper_blocks.append(h_annotated)
 
-    target_block = annotated_main
+    target_block_code = annotated_main
     if helper_blocks:
-        target_block += "\n\n// --- Called Private Helper(s) ---\n" + "\n\n".join(helper_blocks)
+        target_block_code += "\n\n// --- Called Private Helper(s) ---\n" + "\n\n".join(helper_blocks)
 
-    # Branch checklist
-    checklist_items = method.get("branch_checklist") or []
-    checklist_lines = [
-        f"- Line {b['line']} [{b['kind']}]: {b['description']}" for b in checklist_items[:25]
+    # Pick explicit `<TargetBlock>` summary (never dump 8 redundant blocks when targeting 1!)
+    block_summary = ""
+    if target_block is not None:
+        block_summary = (
+            f"Target: {target_block['label']} ({len(target_block['lines'])} unhit line(s))"
+            + (f" in private helper `{target_block['helper_name']}`" if target_block.get("is_helper") else "")
+            + f"\nGuarded by: {target_block['guard_str']}"
+        )
+    else:
+        auto_specs = _extract_uncovered_block_specs(
+            method.get("source_code", ""),
+            int(method.get("start_line", 1)),
+            uncov,
+            max_blocks=1,
+        )
+        if auto_specs:
+            b0 = auto_specs[0]
+            block_summary = f"Target: {b0['label']} ({len(b0['lines'])} unhit line(s))\nGuarded by: {b0['guard_str']}"
+        elif uncov:
+            block_summary = f"Target unhit lines: {', '.join(map(str, uncov[:15]))}"
+
+    compact_header = _compact_scaffold_header(scaffold_header)
+    core_sections = [
+        f"<ScaffoldHeader>\n{compact_header}\n</ScaffoldHeader>",
+        f"<TargetMethod name=\"{method['name']}\" class=\"{target_cls['global_name']}\">\n```csharp\n{target_block_code}\n```\n</TargetMethod>",
     ]
-    checklist_str = "\n".join(checklist_lines) if checklist_lines else "- Cover standard happy path and edge inputs."
-
-    uncov_blocks = _extract_uncovered_blocks_with_predicates(
-        method.get("source_code", ""),
-        int(method.get("start_line", 1)),
-        uncov,
-    )
-    for h in work_item.attached_private_helpers:
-        h_blocks = _extract_uncovered_blocks_with_predicates(
-            h.get("source_code", ""),
-            int(h.get("start_line", 1)),
-            h.get("uncovered_lines") or [],
-            max_blocks=3,
-        )
-        for hb in h_blocks:
-            uncov_blocks.append(hb.replace("- Block ", f"- Helper `{h.get('name', 'helper')}` Block ", 1))
-
-    dep_sigs = _format_dependency_signatures(
-        method, work_item.attached_private_helpers, symbol_table, collisions
-    )
-
-    existing_names: List[str] = []
-    for em in target_cls.get("existing_test_matches") or []:
-        existing_names.extend(em.get("test_methods") or [])
-    if locked_passing_methods:
-        existing_names.extend(locked_passing_methods)
-    existing_str = (
-        "Already covered/passing (do NOT duplicate these names or scenarios):\n- "
-        + "\n- ".join(dict.fromkeys(existing_names[:25]))
-        if existing_names
-        else "No existing tests matched for this method yet."
-    )
-
-    sections = [
-        f"<ScaffoldHeader>\n{scaffold_header}\n</ScaffoldHeader>",
-        f"<TargetMethod name=\"{method['name']}\" class=\"{target_cls['global_name']}\">\n```csharp\n{target_block}\n```\n</TargetMethod>",
-    ]
-    m_sig = method.get("signature") or ""
-    if "Utf8JsonReader" in m_sig or "Utf8JsonWriter" in m_sig:
-        sections.append(
-            "<TestingHint>\n"
-            "This method is a `System.Text.Json` converter. Prefer testing via "
-            "`var opts = new System.Text.Json.JsonSerializerOptions { Converters = { _sut } };` with "
-            "`System.Text.Json.JsonSerializer.Deserialize<T>(json, opts)` / `System.Text.Json.JsonSerializer.Serialize(val, opts)`. "
-            "If calling `_sut.Read(ref reader, ...)` directly: pass `System.Text.Encoding.UTF8.GetBytes(json)` (byte[], NOT string), "
-            "**ALWAYS call `reader.Read();` right after `new Utf8JsonReader(bytes)`** (otherwise `TokenType` is `None`!), "
-            "and use `try { ...; Assert.Fail(\"Expected\"); } catch (JsonException) { }` (NEVER `Assert.Throws(() => ...)` — causes CS8175). "
-            "If calling `_sut.Write(writer, ...)`: use `using var ms = new System.IO.MemoryStream(); using var writer = new System.Text.Json.Utf8JsonWriter(ms);` "
-            "then `writer.Flush(); var json = System.Text.Encoding.UTF8.GetString(ms.ToArray());`.\n"
-            "</TestingHint>"
-        )
-    if uncov_blocks:
-        sections.append(
-            "<UncoveredBlocks>\n"
-            "Write EXACTLY 1 targeted test method per block below (do NOT write filler for already-covered lines):\n"
-            + "\n".join(uncov_blocks[:8])
-            + "\n</UncoveredBlocks>"
-        )
-    sections.extend([
-        f"<BranchChecklist>\n{checklist_str}\n</BranchChecklist>",
-        f"<DependencySignatures>\n{dep_sigs}\n</DependencySignatures>",
-        f"<ExistingTestsSummary>\n{existing_str}\n</ExistingTestsSummary>",
-    ])
-
-    one_shot = _extract_one_shot_existing_test(target_cls, method.get("name", ""))
-    if one_shot:
-        sections.append(
-            f"<ExistingTestExample>\nMatch the real repo string formats, DTO setup, and mock style shown below:\n"
-            f"```csharp\n{one_shot}\n```\n</ExistingTestExample>"
-        )
-
-    attached_names = {h.get("name") or "" for h in work_item.attached_private_helpers}
-    same_cls_called = _extract_called_same_class_methods(target_cls, method, attached_names)
-    if same_cls_called:
-        sections.append(
-            "<SameClassCalledMethods>\n"
-            "Non-private same-class method(s) called by `<TargetMethod>` — use their ACTUAL preconditions/behavior (do NOT assume they are private or mockable):\n"
-            f"```csharp\n{same_cls_called}\n```\n"
-            "</SameClassCalledMethods>"
-        )
-
-    if blocker_code_snippets:
-        sections.append(
-            "<KnownRuntimePitfalls>\n"
-            "Previous test runs threw inside these helper/production lines — craft Arrange inputs that satisfy their exact format/preconditions so execution passes them (do NOT dodge with Assert.Throws or null/empty early returns):\n"
-            f"```csharp\n{blocker_code_snippets.strip()[:1600]}\n```\n"
-            "</KnownRuntimePitfalls>"
-        )
-
-    if learned_lessons or verified_passing_example:
-        lp_parts: List[str] = []
-        if learned_lessons:
-            lp_parts.append(
-                "Avoid repeating these ALREADY-SOLVED errors (fixed in a previous sub-iteration):\n- "
-                + "\n- ".join(dict.fromkeys(learned_lessons[-4:]))
-            )
-        if verified_passing_example:
-            lp_parts.append(
-                "USE this verified passing test pattern (copy its exact input formats/DTO setup/mocks):\n"
-                f"```csharp\n{verified_passing_example.strip()[:1600]}\n```"
-            )
-        sections.append("<VerifiedWorkingPattern>\n" + "\n\n".join(lp_parts) + "\n</VerifiedWorkingPattern>")
-
-    if repair_feedback:
-        sections.append(
-            f"<RepairFeedback>\n{repair_feedback}\n"
-            "Fix ONLY the broken/failing test method(s) above. Do NOT repeat already-passing tests.\n</RepairFeedback>"
-        )
-    elif delta_only_lines:
-        sections.append(
-            f"<CoverageDelta>\nRemaining uncovered lines (hits=0): {', '.join(map(str, delta_only_lines[:30]))}\n"
-            "Write ONLY additional `[Fact]`/`[Theory]` methods that execute these remaining unhit lines.\n</CoverageDelta>"
+    if block_summary:
+        core_sections.append(
+            "<TargetBlock>\n"
+            f"{block_summary}\n"
+            "Write EXACTLY ONE `[Fact]` (or `[Theory]`) method that executes this block.\n"
+            "</TargetBlock>"
         )
 
     output_now_tail = (
         "\n\n<OutputNow>\n"
-        "Start IMMEDIATELY with ```csharp on character 1 (NO planning, reasoning, or prose before the code block).\n"
+        "Start IMMEDIATELY with ```csharp on character 1 — output EXACTLY ONE test method, ZERO prose.\n"
         "</OutputNow>"
     )
-    budget = MAX_PROMPT_CHARS - len(output_now_tail)
-    user_prompt = "\n\n".join(sections)
-    if len(user_prompt) > budget:
-        # Trim dependency signatures first to preserve target method & scaffold header
-        dep_idx = next((i for i, s in enumerate(sections) if s.startswith("<DependencySignatures>")), -1)
-        if dep_idx >= 0:
-            trimmed_deps = dep_sigs[: max(800, len(dep_sigs) - (len(user_prompt) - budget) - 200)]
-            sections[dep_idx] = f"<DependencySignatures>\n{trimmed_deps}\n// ... [trimmed for prompt budget]\n</DependencySignatures>"
-            user_prompt = "\n\n".join(sections)
-    if len(user_prompt) > budget:
-        user_prompt = user_prompt[:budget] + "\n// ... [prompt capped]"
+
+    core_text = "\n\n".join(core_sections)
+    remaining = max(0, MAX_PROMPT_CHARS - len(core_text) - len(output_now_tail))
+    optional_sections: List[str] = []
+
+    def _try_add(section_text: str) -> None:
+        nonlocal remaining
+        if not section_text:
+            return
+        needed = len(section_text) + 2
+        if needed <= remaining:
+            optional_sections.append(section_text)
+            remaining -= needed
+
+    # Priority 1: Known runtime pitfalls (prevents repeating throwing helper bugs)
+    if blocker_code_snippets:
+        pitfall = (
+            "<KnownRuntimePitfalls>\n"
+            "Previous runs threw here — satisfy exact input preconditions (do NOT dodge with Assert.Throws/null):\n"
+            f"```csharp\n{blocker_code_snippets.strip()[:1200]}\n```\n"
+            "</KnownRuntimePitfalls>"
+        )
+        _try_add(pitfall)
+
+    # Priority 2: Repair feedback from previous attempt
+    if repair_feedback:
+        rf = (
+            f"<RepairFeedback>\n{repair_feedback[:2400]}\n"
+            "Fix ONLY this failing test method.\n</RepairFeedback>"
+        )
+        _try_add(rf)
+
+    # Priority 3: JSON converter hint (only when applicable)
+    m_sig = method.get("signature") or ""
+    if "Utf8JsonReader" in m_sig or "Utf8JsonWriter" in m_sig:
+        _try_add(
+            "<TestingHint>\n"
+            "Prefer `JsonSerializerOptions { Converters = { _sut } }` with `Deserialize<T>`/`Serialize`. "
+            "Direct `Utf8JsonReader`: pass `Encoding.UTF8.GetBytes(json)`, ALWAYS call `reader.Read();` first, "
+            "and use `try { ...; Assert.Fail(\"Expected\"); } catch (JsonException) { }` (no lambda, avoids CS8175). "
+            "Direct `Utf8JsonWriter`: `using var ms = new MemoryStream(); using var writer = new Utf8JsonWriter(ms);` then `writer.Flush();`.\n"
+            "</TestingHint>"
+        )
+
+    # Priority 4: Called non-private same-class methods (eliminates blind guessing)
+    focus_text = "\n".join(filter(None, [block_summary, annotated_main]))
+    attached_names = {h.get("name") or "" for h in selected_helpers}
+    same_cls_called = _extract_called_same_class_methods(
+        target_cls, method, attached_names, focus_text=focus_text
+    )
+    if same_cls_called:
+        _try_add(
+            "<SameClassCalledMethods>\n"
+            "Non-private same-class method(s) called by `<TargetMethod>` (use their ACTUAL behavior; do NOT assume mockable):\n"
+            f"```csharp\n{same_cls_called}\n```\n"
+            "</SameClassCalledMethods>"
+        )
+
+    # Priority 5: Relevance-ranked Roslyn dependency metadata (fills remaining budget cleanly)
+    dep_budget = min(MAX_DEP_CHARS, max(0, remaining - 200))
+    if dep_budget >= 250:
+        dep_sigs = _format_dependency_signatures(
+            method,
+            selected_helpers,
+            symbol_table,
+            collisions,
+            focus_text=focus_text,
+            max_chars=dep_budget,
+        )
+        if dep_sigs and dep_sigs != "None required.":
+            _try_add(f"<DependencySignatures>\n{dep_sigs}\n</DependencySignatures>")
+
+    # Priority 6: Learned lessons / verified passing pattern
+    if learned_lessons or verified_passing_example:
+        lp_parts: List[str] = []
+        if learned_lessons:
+            lp_parts.append(
+                "Avoid repeating:\n- " + "\n- ".join(dict.fromkeys(learned_lessons[-3:]))
+            )
+        if verified_passing_example:
+            lp_parts.append(
+                "Working pattern:\n```csharp\n" + verified_passing_example.strip()[:1000] + "\n```"
+            )
+        _try_add("<VerifiedWorkingPattern>\n" + "\n\n".join(lp_parts) + "\n</VerifiedWorkingPattern>")
+
+    # Priority 7: Existing test example (compact)
+    one_shot = _extract_one_shot_existing_test(target_cls, method.get("name", ""), max_chars=900)
+    if one_shot:
+        _try_add(f"<ExistingTestExample>\n```csharp\n{one_shot}\n```\n</ExistingTestExample>")
+
+    # Priority 8: ONLY method-matching existing test names + locked names (never dump 25 unrelated tests!)
+    m_low = (method.get("name") or "").lower()
+    matched_existing: List[str] = []
+    for em in target_cls.get("existing_test_matches") or []:
+        for tn in em.get("test_methods") or []:
+            if m_low and m_low in tn.lower():
+                matched_existing.append(tn)
+    if locked_passing_methods:
+        matched_existing.extend(locked_passing_methods[-6:])
+    matched_dedup = list(dict.fromkeys(matched_existing))[:8]
+    if matched_dedup:
+        _try_add(
+            "<ExistingTestsForMethod>\nDo NOT duplicate:\n- "
+            + "\n- ".join(matched_dedup)
+            + "\n</ExistingTestsForMethod>"
+        )
+
+    user_prompt = core_text
+    if optional_sections:
+        user_prompt += "\n\n" + "\n\n".join(optional_sections)
     user_prompt += output_now_tail
 
     return TEST_GENERATOR_SYSTEM_PROMPT, user_prompt
@@ -904,8 +1140,10 @@ class TestGeneratorAgent:
         verified_passing_example: str = "",
         blocker_code_snippets: str = "",
         iteration_label: str = "",
+        target_block: Optional[Dict[str, Any]] = None,
+        single_method_only: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Calls `CustomModelClient.generate` and parses individual methods via Roslyn AST."""
+        """Calls `CustomModelClient.generate` and parses `[Fact]`/`[Theory]` method(s) via Roslyn AST."""
         sys_prompt, user_prompt = build_method_prompt(
             scaffold_header=scaffold_header,
             work_item=work_item,
@@ -917,6 +1155,7 @@ class TestGeneratorAgent:
             learned_lessons=learned_lessons,
             verified_passing_example=verified_passing_example,
             blocker_code_snippets=blocker_code_snippets,
+            target_block=target_block,
         )
         cls_name = work_item.target_class.get("name") or ""
         m_name = work_item.method.get("name") or ""
@@ -996,6 +1235,13 @@ class TestGeneratorAgent:
                 )
                 continue
             valid_methods.append(_auto_fix_common_syntax_slips(m))
+
+        if single_method_only and len(valid_methods) > 1:
+            dropped = len(valid_methods) - 1
+            valid_methods = valid_methods[:1]
+            self.logger.info(
+                f"[AGENT 1] `{target_label}` single-test mode: keeping `{valid_methods[0]['name']}` (dropped {dropped} extra)."
+            )
 
         if not parsed_methods:
             outcome = "empty:roslyn_0_methods"
@@ -1481,6 +1727,32 @@ class BuildAndCoverageAgent:
         consecutive_same_compile = 0
         last_runtime_fail_sig = ""
         consecutive_same_runtime_fail = 0
+        attempted_block_keys: Set[str] = set()
+        current_block: Optional[Dict[str, Any]] = None
+
+        def _pick_next_block(cur_uncov: List[int]) -> Optional[Dict[str, Any]]:
+            specs = _extract_uncovered_block_specs(
+                method_info.get("source_code", ""),
+                int(method_info.get("start_line", 1)),
+                cur_uncov,
+                max_blocks=12,
+            )
+            for h in work_item.attached_private_helpers:
+                specs.extend(
+                    _extract_uncovered_block_specs(
+                        h.get("source_code", ""),
+                        int(h.get("start_line", 1)),
+                        h.get("uncovered_lines") or [],
+                        max_blocks=4,
+                        is_helper=True,
+                        helper_name=h.get("name") or "",
+                    )
+                )
+            specs.sort(key=lambda b: len(b["lines"]), reverse=True)
+            for b in specs:
+                if b["key"] not in attempted_block_keys:
+                    return b
+            return None
         # Seed with repo-wide & class-wide lessons learned from earlier methods/files!
         learned_lessons: List[str] = list(
             dict.fromkeys(self.repo_lessons[-3:] + self.class_lessons.get(cls_key, [])[-4:])
@@ -1530,8 +1802,27 @@ class BuildAndCoverageAgent:
             pre_rate = result.final_line_rate
             pre_uncov_set = set(result.uncovered_lines)
             pre_batch_locked = list(locked_passing)
+
+            # Pick ONE uncovered block per LLM call (keep current block only while retrying a specific repair)
+            if repair_feedback is None or current_block is None:
+                cur_uncov_list = sorted(delta_lines) if delta_lines is not None else sorted(result.uncovered_lines)
+                next_blk = _pick_next_block(cur_uncov_list)
+                if next_blk is not None:
+                    current_block = next_blk
+                elif current_block is not None and attempted_block_keys and cur_uncov_list:
+                    # Only stop if every block was already attempted at least once AND we already saw a 0-gain batch
+                    if consecutive_no_gain >= 1:
+                        self.logger.info(
+                            f"[SKIP ] `{target_cls['name']}.{method_info['name']}` — all uncovered blocks attempted; moving to next method."
+                        )
+                        result.iterations_used = iteration - 1
+                        break
+                    attempted_block_keys.clear()
+                    current_block = _pick_next_block(cur_uncov_list)
+
+            blk_desc = f" -> {current_block['label']} ({len(current_block['lines'])} unhit)" if current_block else ""
             self.logger.info(
-                f"[AGENT 2] `{target_cls['name']}.{method_info['name']}` — Iteration {iteration}/{max_iterations}"
+                f"[AGENT 2] `{target_cls['name']}.{method_info['name']}` — Iter {iteration}/{max_iterations}{blk_desc}"
             )
 
             try:
@@ -1547,6 +1838,8 @@ class BuildAndCoverageAgent:
                     verified_passing_example=verified_passing_example,
                     blocker_code_snippets=blocker_snippets,
                     iteration_label=f"{iteration}/{max_iterations}",
+                    target_block=current_block,
+                    single_method_only=True,
                 )
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
@@ -1557,13 +1850,15 @@ class BuildAndCoverageAgent:
 
             if not generated_methods:
                 consecutive_empty += 1
+                if current_block is not None:
+                    attempted_block_keys.add(current_block["key"])
                 if consecutive_empty >= MAX_CONSECUTIVE_EMPTY:
                     self.logger.warning(
                         f"[SKIP ] `{target_cls['name']}.{method_info['name']}` — "
                         f"{consecutive_empty} consecutive empty/unparseable Agent 1 responses; moving to next method."
                     )
                     break
-                repair_feedback = "No valid pure-xUnit `[Fact]`/`[Theory]` methods were returned. Return ONLY valid `[Fact]`/`[Theory]` methods inside ONE ```csharp ... ``` block without FluentAssertions, DbContext mocks, or `...` placeholders."
+                repair_feedback = "Return EXACTLY ONE valid pure-xUnit `[Fact]`/`[Theory]` method inside ONE ```csharp ... ``` block (no prose, FluentAssertions, DbContext mocks, or `...`)."
                 continue
             consecutive_empty = 0
 
@@ -1871,6 +2166,8 @@ class BuildAndCoverageAgent:
                             result.uncovered_lines = sorted(pre_uncov_set)
                             result.final_line_rate = pre_rate
                             consecutive_no_gain += 1
+                            if current_block is not None:
+                                attempted_block_keys.add(current_block["key"])
                             self.logger.info(
                                 f"[NO-GAIN] Reverted {len(batch_newly_locked)} rescued test(s) "
                                 f"(0 new lines covered; {consecutive_no_gain}/{MAX_CONSECUTIVE_NO_GAIN})."
@@ -1938,8 +2235,10 @@ class BuildAndCoverageAgent:
                     consecutive_same_runtime_fail = 1
                 if consecutive_same_runtime_fail >= 2 and not made_gain:
                     self.logger.warning(
-                        f"[STALL] Same failing test(s) ({', '.join(still_failed[:2])}) repeated {consecutive_same_runtime_fail}x with 0 new lines; steering to uncovered lines."
+                        f"[STALL] Same failing test(s) ({', '.join(still_failed[:2])}) repeated {consecutive_same_runtime_fail}x with 0 new lines; steering to next uncovered block."
                     )
+                    if current_block is not None:
+                        attempted_block_keys.add(current_block["key"])
                     consecutive_same_runtime_fail = 0
                     last_runtime_fail_sig = ""
                     repair_feedback = None
@@ -1974,6 +2273,8 @@ class BuildAndCoverageAgent:
                     result.uncovered_lines = sorted(pre_uncov_set)
                     result.final_line_rate = pre_rate
                     consecutive_no_gain += 1
+                    if current_block is not None:
+                        attempted_block_keys.add(current_block["key"])
                     self.logger.info(
                         f"[NO-GAIN] Reverted {len(batch_newly_locked)} redundant test(s) "
                         f"(0 new lines covered; {consecutive_no_gain}/{MAX_CONSECUTIVE_NO_GAIN})."

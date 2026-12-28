@@ -1621,6 +1621,153 @@ class TestRoslynPipeline(unittest.TestCase):
         self.assertIn("IndexOf('_')", user_p)
         self.assertNotIn("UnusedMethod", user_p)
 
+    def test_single_test_per_call_large_method_slicing_and_block_rotation(self):
+        from testgen.roslyn_pipeline.agents import _extract_uncovered_block_specs
+        from testgen.roslyn_pipeline.coverage import ClassCoverage
+
+        # 1. Single-test-per-call keeps only the first valid test method
+        mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+        gen = TestGeneratorAgent(model_client=mock_client)
+        target_cls = {
+            "assembly": "Demo.BL",
+            "role": "bl",
+            "global_name": "global::Demo.BigSvc",
+            "full_name": "Demo.BigSvc",
+            "name": "BigSvc",
+            "methods": [],
+            "existing_test_matches": [
+                {"test_class_fqn": "Demo.BigSvcTests", "test_methods": ["Unrelated_One", "BigOp_Existing"]}
+            ],
+        }
+
+        # 2. Large 150-line method + 35 DTO dependencies stays compact under MAX_PROMPT_CHARS
+        lines = [
+            "public string BigOp(TargetReq req)",
+            "{",
+            "    var prefix = req.Code;",
+            "    var acc = 0;",
+        ]
+        for k in range(1, 120):
+            lines.append(f"    if (req.Flag{k}) {{ acc += {k}; }}")
+        lines.extend([
+            "    if (req.SpecialMode)",
+            "    {",
+            "        var target = new FocusDto { Name = prefix };",
+            "        return target.Name;",
+            "    }",
+            "    return acc.ToString();",
+            "}",
+        ])
+        big_src = "\n".join(lines)
+        target_line_start = 10 + 125
+        target_line_end = target_line_start + 1
+        sym_table = {
+            "global::Demo.FocusDto": {
+                "name": "FocusDto",
+                "kind": "class",
+                "properties": ["string Name { get; set; }"],
+                "referenced_types": [],
+            }
+        }
+        ref_types = ["global::Demo.FocusDto"]
+        for d in range(35):
+            gn = f"global::Demo.UnusedDto{d}"
+            ref_types.append(gn)
+            sym_table[gn] = {
+                "name": f"UnusedDto{d}",
+                "kind": "class",
+                "properties": [f"string Prop{p} {{ get; set; }}" for p in range(15)],
+                "referenced_types": [],
+            }
+        wi = MethodWorkItem(
+            target_class=target_cls,
+            method={
+                "name": "BigOp",
+                "start_line": 10,
+                "end_line": 10 + len(lines) - 1,
+                "source_code": big_src,
+                "referenced_types": ref_types,
+            },
+            uncovered_lines=[target_line_start, target_line_end],
+        )
+        specs = _extract_uncovered_block_specs(big_src, 10, [target_line_start, target_line_end])
+        self.assertEqual(len(specs), 1)
+        header = (
+            "Test Class: `BigSvc_AutoGenTests`\n"
+            "Active Usings: " + ", ".join(f"Demo.Ns{i}" for i in range(40)) + "\n"
+            "Field: `private readonly global::Demo.BigSvc _sut;`"
+        )
+        _sys, usr = build_method_prompt(header, wi, sym_table, {}, target_block=specs[0])
+        self.assertLessEqual(len(usr), MAX_PROMPT_CHARS)
+        self.assertNotIn("Active Usings:", usr)
+        self.assertIn("if (req.SpecialMode)", usr)
+        self.assertIn("var target = new FocusDto", usr)
+        self.assertIn("omitted]", usr)
+        self.assertIn("FocusDto", usr)
+        self.assertIn("<TargetBlock>", usr)
+        self.assertNotIn("Unrelated_One", usr)
+        self.assertIn("BigOp_Existing", usr)
+        self.assertNotIn("<BranchChecklist>", usr)
+
+        multi_resp = ModelResponse(
+            content=(
+                "```csharp\n"
+                "[Fact]\npublic void BigOp_First() { Assert.NotNull(_sut); }\n"
+                "[Fact]\npublic void BigOp_Second() { Assert.NotNull(_sut); }\n"
+                "[Fact]\npublic void BigOp_Third() { Assert.NotNull(_sut); }\n"
+                "```"
+            ),
+            model="mock",
+        )
+        with patch.object(mock_client, "generate", return_value=multi_resp):
+            picked = gen.generate_methods(header, wi, sym_table, {}, target_block=specs[0])
+        self.assertEqual([m["name"] for m in picked], ["BigOp_First"])
+
+        # 3. Zero-gain on block 1 marks it attempted and rotates straight to block 2
+        with tempfile.TemporaryDirectory() as tmp:
+            tproj = Path(tmp) / "Demo.UnitTests.csproj"
+            tproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            sc = scaffold_target_test_file(tproj, target_cls)
+            two_blk_src = (
+                "public int Two(int x)\n"
+                "{\n"
+                "    if (x == 1) {\n"
+                "        var a = 1;\n"
+                "        var b = 2;\n"
+                "        return a + b;\n"
+                "    }\n"
+                "    if (x == 2) {\n"
+                "        return 20;\n"
+                "    }\n"
+                "    return 0;\n"
+                "}"
+            )
+            wi2 = MethodWorkItem(
+                target_class=target_cls,
+                method={"name": "Two", "start_line": 1, "end_line": 12, "source_code": two_blk_src},
+                uncovered_lines=[4, 5, 6, 9],
+            )
+            agent2 = BuildAndCoverageAgent(test_csproj=tproj, generator=gen)
+            seen_blocks = []
+
+            def _fake_gen(*_args, **kwargs):
+                seen_blocks.append(kwargs["target_block"]["key"])
+                idx = len(seen_blocks)
+                return [{"name": f"Two_{idx}", "full_text": f"[Fact]\npublic void Two_{idx}() {{ Assert.Equal(0, 0); }}"}]
+
+            no_gain = CoverageSnapshot(
+                overall_line_rate=0.5, overall_branch_rate=0.5, lines_valid=8, lines_covered=4,
+                branches_valid=4, branches_covered=2, returncode=0,
+                raw_output="Passed Two_1",
+                classes={"Demo.BigSvc": ClassCoverage("Demo.BL", "Demo.BigSvc", "BigSvc.cs", 0.5, 0.5, 8, 4, [4, 5, 6, 9], {}, {4: 0, 5: 0, 6: 0, 9: 0})},
+            )
+            with patch.object(gen, "generate_methods", side_effect=_fake_gen):
+                with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
+                    with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", return_value=no_gain):
+                        res = agent2.process_method(wi2, sc, {}, {}, max_iterations=4)
+            self.assertEqual(seen_blocks, ["main:4-6", "main:9-9"])
+            self.assertEqual(res.iterations_used, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
