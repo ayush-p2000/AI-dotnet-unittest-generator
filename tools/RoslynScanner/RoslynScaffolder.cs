@@ -321,6 +321,13 @@ namespace RoslynScanner
                     SutArg: $"{pName} ?? {p.DefaultExpr ?? "\"test-value\""}",
                     DisposeStmt: null
                 ),
+                "concrete" when !string.IsNullOrWhiteSpace(p.DefaultExpr) && p.DefaultExpr.StartsWith("new ", StringComparison.Ordinal) => new WiringSpec(
+                    FieldDecls: new List<string>(),
+                    CtorInits: new List<string>(),
+                    OverrideParam: $"{AsNullableType(pType)} {pName} = null",
+                    SutArg: $"{pName} ?? {p.DefaultExpr}",
+                    DisposeStmt: null
+                ),
                 _ => new WiringSpec(
                     FieldDecls: new List<string>(),
                     CtorInits: new List<string>(),

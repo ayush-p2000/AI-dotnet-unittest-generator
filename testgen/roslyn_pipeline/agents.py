@@ -36,8 +36,8 @@ from testgen.roslyn_pipeline.scaffolder import inject_methods_at_anchor
 MAX_HELPER_LINES = 80
 MAX_MAIN_METHOD_FULL_LINES = 90
 MAX_PROMPT_CHARS = 18000  # ~4,500 tokens: keeps prompts lean even for 100+ line methods & many deps
-MAX_DEP_TYPES = 28
-MAX_DEP_CHARS = 6500
+MAX_DEP_TYPES = 40
+MAX_DEP_CHARS = 8000
 MAX_METHOD_ITERATIONS = 6
 MAX_CONSECUTIVE_NO_GAIN = 2
 MAX_CONSECUTIVE_EMPTY = 2
@@ -413,15 +413,24 @@ def _build_diagnostic_symbol_hints(
     broken_snippets: Optional[List[str]] = None,
 ) -> str:
     """
-    Extracts exact Roslyn signatures for types/members mentioned in CS errors AND
-    `new TypeName` / `TypeName.Member` tokens inside the broken method code (critical for CS0029!).
+    Extracts exact Roslyn signatures for types/members mentioned in CS errors,
+    generic args, JSON `Path 'Prop'` errors, and `new TypeName` / `TypeName.Member`
+    tokens inside broken method code (supports exact, case-insensitive, prefix, and
+    DTO property-owner matching so `CS0234`/`CS0246`/`CS1061`/`CS1503`/JSON errors resolve).
     """
     wanted_names: Set[str] = set()
+    json_paths: Set[str] = set()
     for err in cs_errors:
-        for m in re.finditer(r"'([A-Za-z_][A-Za-z0-9_.]*)'", err):
-            token = m.group(1).rsplit(".", 1)[-1]
-            if len(token) >= 2:
-                wanted_names.add(token)
+        for m in re.finditer(r"Path\s+'([A-Za-z_][A-Za-z0-9_.\[\]]*)'", err):
+            prop_tok = re.sub(r"\[\d+\]", "", m.group(1)).rsplit(".", 1)[-1]
+            if len(prop_tok) >= 2:
+                json_paths.add(prop_tok)
+        for m in re.finditer(r"'([A-Za-z_][A-Za-z0-9_.<>,\s]*)'", err):
+            raw_tok = m.group(1)
+            for sub in re.split(r"[<>,\s]+", raw_tok):
+                token = sub.rsplit(".", 1)[-1].strip("?")
+                if len(token) >= 2:
+                    wanted_names.add(token)
 
     for snip in broken_snippets or []:
         for m in re.finditer(r"\bnew\s+(?:global::[\w.]+\.)?([A-Z][A-Za-z0-9_]*)\b", snip):
@@ -429,22 +438,85 @@ def _build_diagnostic_symbol_hints(
         for m in re.finditer(r"\b([A-Z][A-Za-z0-9_]{2,})\.[A-Z][A-Za-z0-9_]*\b", snip):
             wanted_names.add(m.group(1))
 
+    # Index symbol names lowercase for fast case-insensitive & fuzzy recovery
+    lower_index: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    for gn, info in symbol_table.items():
+        nm = (info.get("name") or "").lower()
+        if nm:
+            lower_index.setdefault(nm, []).append((gn, info))
+
     hints: List[str] = []
     seen_gn: Set[str] = set()
+
+    def _add_hint(gn: str, info: Dict[str, Any]) -> None:
+        if gn not in seen_gn and len(hints) < 16:
+            seen_gn.add(gn)
+            hints.append(_format_symbol_block(gn, info, collisions))
+
     for name in sorted(wanted_names):
+        if len(hints) >= 16:
+            break
         if name in collisions:
             hints.append(
                 f"COLLISION `{name}` — must use full `global::` name: "
                 + " OR ".join(collisions[name][:4])
             )
             continue
-        for gn, info in symbol_table.items():
-            if info.get("name") == name and gn not in seen_gn:
-                seen_gn.add(gn)
-                hints.append(_format_symbol_block(gn, info, collisions))
-                break
+        exact_hits = [pair for pair in lower_index.get(name.lower(), []) if pair[1].get("name") == name]
+        if exact_hits:
+            for gn, info in exact_hits[:2]:
+                _add_hint(gn, info)
+            continue
+        ci_hits = lower_index.get(name.lower(), [])
+        if ci_hits:
+            for gn, info in ci_hits[:2]:
+                _add_hint(gn, info)
+            continue
+        # Fuzzy prefix, namespace-segment, or acronym fallback for shortened CS0234/CS0246 tokens
+        if len(name) >= 3:
+            nl = name.lower()
+            def _is_fuzzy_match(info_d: Dict[str, Any]) -> bool:
+                nm_raw = info_d.get("name") or ""
+                nm_l = nm_raw.lower()
+                if nm_l.startswith(nl) or (len(nl) >= 5 and nl in nm_l):
+                    return True
+                ns_parts = [pt.lower() for pt in (info_d.get("namespace") or "").split(".") if pt]
+                if nl in ns_parts:
+                    return True
+                # Ordered-prefix token match for abbreviated type names (e.g. `OrdP` -> `OrderProfile`)
+                if len(nl) >= 4:
+                    pos = 0
+                    for ch in nm_l:
+                        if pos < len(nl) and ch == nl[pos]:
+                            pos += 1
+                    if pos == len(nl) and nm_raw[:1].lower() == nl[:1]:
+                        return True
+                return False
+
+            prefix_hits = [
+                (gn, info)
+                for _nm_l, pairs in lower_index.items()
+                for gn, info in pairs
+                if _is_fuzzy_match(info)
+            ]
+            if prefix_hits:
+                prefix_hits.sort(key=lambda pair: (0 if (pair[1].get("name") or "").lower().startswith(nl) else 1, len(pair[1].get("name") or ""), pair[0]))
+                for gn, info in prefix_hits[:2]:
+                    _add_hint(gn, info)
+
+    # For Newtonsoft/System.Text.Json Path 'PropName' errors, include DTOs owning that property
+    for prop_tok in sorted(json_paths):
         if len(hints) >= 16:
             break
+        pat = re.compile(rf"\b{re.escape(prop_tok)}\b\s*\{{")
+        owners = [
+            (gn, info)
+            for gn, info in symbol_table.items()
+            if gn not in seen_gn and any(pat.search(p) for p in (info.get("properties") or []))
+        ]
+        for gn, info in owners[:2]:
+            _add_hint(gn, info)
+
     return "\n".join(hints)
 
 
@@ -468,7 +540,19 @@ def _build_compile_error_coaching(cs_errors: List[str]) -> str:
         )
     if "CS0234" in joined or "CS0246" in joined:
         tips.append(
-            "- CS0234/CS0246: Missing namespace/type — fully qualify BCL types (`System.Text.Encoding`, `System.IO.MemoryStream`, `System.Text.Json.JsonSerializer`) or copy exact `global::` names from `<DependencySignatures>`."
+            "- CS0234/CS0246: Missing namespace/type — fully qualify BCL types (`System.Text.Encoding`, `System.IO.MemoryStream`, `System.Text.Json.JsonSerializer`) or copy EXACT `global::Full.Namespace.TypeName` from `<DependencySignatures>` / Roslyn hints below (never invent or shorten namespace segments)."
+        )
+    if "CS1503" in joined:
+        if any(k in joined for k in ("IOptions", "IOptionsSnapshot", "IOptionsMonitor")):
+            tips.append(
+                "- CS1503 on `IOptions<T>`: NEVER pass `T` directly into `CreateSut(...)`! Mutate the scaffolded `_xxxValue` field directly, OR pass `global::Microsoft.Extensions.Options.Options.Create(cfg)`."
+            )
+        tips.append(
+            "- CS1503: Argument type mismatch — match exact parameter types in `<ScaffoldHeader>` `CreateSut(...)` and `<DependencySignatures>` (e.g. `bool` vs `string` vs `int` vs `IOptions<T>`)."
+        )
+    if "CS1061" in joined:
+        tips.append(
+            "- CS1061: Member does not exist on that type — use ONLY exact `DbSet<T>` / property / method names & casing shown in `<DependencySignatures>` or Roslyn hints below."
         )
     if "ReadOnlySpan<char>" in joined:
         tips.append(
@@ -836,17 +920,26 @@ def _format_dependency_signatures(
     collisions: Dict[str, List[str]],
     focus_text: str = "",
     max_chars: int = MAX_DEP_CHARS,
+    target_cls: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
-    Formats ONLY invoked dependency methods and touched DTO/interface/enum signatures,
-    ranked by actual usage in `focus_text` (target method/block), stopping cleanly at
-    whole-symbol boundaries before exceeding `max_chars`.
+    Formats ONLY invoked dependency methods and touched DTO/interface/enum signatures
+    (plus constructor `DbContext` / `IOptions<T>` / concrete dependency types so field
+    usages like `_dbContext.MySet` or `_options.Value` never lose metadata), ranked by
+    actual usage in `focus_text`, stopping cleanly at whole-symbol boundaries.
     """
     invoked: Set[str] = set(method.get("invoked_dependency_methods") or [])
     ref_types: Set[str] = set(method.get("referenced_types") or [])
     for h in helpers:
         invoked.update(h.get("invoked_dependency_methods") or [])
         ref_types.update(h.get("referenced_types") or [])
+    if target_cls:
+        for cp in ((target_cls.get("selected_constructor") or {}).get("parameters") or []):
+            if cp.get("di_kind") in ("db_context", "options", "options_snapshot", "options_monitor", "concrete"):
+                if cp.get("type_global"):
+                    ref_types.add(cp["type_global"])
+                if cp.get("inner_type_global"):
+                    ref_types.add(cp["inner_type_global"])
 
     focus_idents = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", focus_text or ""))
 
@@ -1212,6 +1305,7 @@ def build_method_prompt(
             collisions,
             focus_text=focus_text,
             max_chars=dep_budget,
+            target_cls=target_cls,
         )
         if dep_sigs and dep_sigs != "None required.":
             _try_add(f"<DependencySignatures>\n{dep_sigs}\n</DependencySignatures>")
@@ -1504,6 +1598,10 @@ class TestGeneratorAgent:
         if "assert.notnull" in err_l or "value is null" in err_l or "assert.null" in err_l:
             trap_tips.append(
                 "- `Assert.NotNull`/`Assert.Null` mismatch: trace `<TargetMethodLogic>` to find why that exact value is null/non-null — either fix the Arrange input/mock return that populates it OR change the assertion to match the actual branch return (do NOT repeat the same failing assertion)."
+            )
+        if "jsonreaderexception" in err_l or "jsonserializationexception" in err_l or "could not convert string to boolean" in err_l or "unexpected character encountered while parsing value" in err_l:
+            trap_tips.append(
+                "- JSON deserialization mismatch: check the exact CLR property types in `<RoslynSignatures>`! For `bool`/`bool?` properties use JSON `true`/`false` (NEVER `\"Y\"`/`\"N\"` or `[...]`), for `List<T>` use `[...]`, for objects use `{...}`, and for numbers use unquoted digits."
             )
         if trap_tips:
             parts.append("<CommonTrapHints>\n" + "\n".join(trap_tips) + "\n</CommonTrapHints>")
@@ -2517,12 +2615,13 @@ class BuildAndCoverageAgent:
                     delta_lines = m_uncov
                     continue
 
-                # Some failures remain unrescued; only commit lessons for genuinely rescued tests
-                if made_gain or rescued_names:
+                # Some failures remain unrescued; ONLY commit coverage/lessons from validated passing/rescued tests!
+                if (passed_now and made_gain) or rescued_names:
                     consecutive_no_gain = 0
-                    _commit_class_cov(cc)
+                    if not failed_now:
+                        _commit_class_cov(cc)
                     for l_txt, ex_code in pending_lessons:
-                        _commit_lesson(l_txt, ex_code if made_gain else "")
+                        _commit_lesson(l_txt, ex_code if (passed_now and made_gain) else "")
                 elif has_pre_uncov and batch_newly_locked and not rescued_names:
                     # Drop zero-gain passing tests from this partial batch too
                     remove_test_methods_roslyn(test_file, set(batch_newly_locked))

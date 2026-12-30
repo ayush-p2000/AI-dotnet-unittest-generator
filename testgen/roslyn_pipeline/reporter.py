@@ -48,7 +48,8 @@ class PipelineCheckpoint:
         tf = entry.get("test_file")
         if tf and not Path(tf).is_file():
             return False
-        return float(entry.get("final_line_rate", 0.0)) > min_rate or entry.get("done", False)
+        # Only skip classes that actually EXCEEDED the target coverage gate; BELOW_TARGET classes must be retried on --resume!
+        return float(entry.get("final_line_rate", 0.0)) > min_rate
 
     def record_class(
         self,
@@ -122,12 +123,12 @@ def generate_coverage_reports(
     target_rate = float(coverage_target) / 100.0
     target_label = f"{coverage_target:g}%"
 
-    final_snap = final_snapshot or baseline_snapshot
+    final_snap = final_snapshot if (final_snapshot is not None and final_snapshot.lines_valid > 0) else baseline_snapshot
     base_line_pct = round(baseline_snapshot.overall_line_rate * 100.0, 2)
     base_branch_pct = round(baseline_snapshot.overall_branch_rate * 100.0, 2)
     final_line_pct = round(final_snap.overall_line_rate * 100.0, 2)
     final_branch_pct = round(final_snap.overall_branch_rate * 100.0, 2)
-    gate_passed = final_snap.overall_line_rate > target_rate
+    gate_passed = (final_snapshot is not None and final_snapshot.lines_valid > 0) and (final_snap.overall_line_rate > target_rate)
 
     rows: List[Dict[str, Any]] = []
     blockers: List[Dict[str, Any]] = []
@@ -142,8 +143,9 @@ def generate_coverage_reports(
         cp = checkpoint.data["classes"].get(full_name) or {}
 
         base_r = base_cc.line_rate if base_cc else float(cp.get("baseline_line_rate", 0.0))
-        fin_r = fin_cc.line_rate if fin_cc else float(cp.get("final_line_rate", base_r))
-        uncov = fin_cc.uncovered_lines if fin_cc else list(cp.get("uncovered_lines", []))
+        has_valid_fin_cc = fin_cc is not None and fin_cc.lines_valid > 0 and (final_snapshot is not None and final_snapshot.lines_valid > 0)
+        fin_r = fin_cc.line_rate if has_valid_fin_cc else float(cp.get("final_line_rate", base_r))
+        uncov = fin_cc.uncovered_lines if has_valid_fin_cc else list(cp.get("uncovered_lines", []))
 
         existing_cnt = sum(len(m.get("test_methods") or []) for m in (target.get("existing_test_matches") or []))
         new_cnt = int(cp.get("new_tests_added", 0))

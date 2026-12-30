@@ -2195,6 +2195,153 @@ class TestRoslynPipeline(unittest.TestCase):
         self.assertIn("middle omitted", captured[0])
         self.assertIn("Assert.NotNull", captured[0])
 
+    def test_copilot_diagnosis_fixes(self):
+        from testgen.roslyn_pipeline.agents import (
+            _build_compile_error_coaching,
+            _build_diagnostic_symbol_hints,
+            _format_dependency_signatures,
+        )
+        from testgen.roslyn_pipeline.coverage import ClassCoverage
+
+        sym_table = {
+            "global::Demo.Model.UTFundProfile": {
+                "name": "UTFundProfile",
+                "kind": "class",
+                "properties": ["bool IsActive { get; set; }"],
+                "referenced_types": [],
+            },
+            "global::Demo.Model.UTFundProduct": {
+                "name": "UTFundProduct",
+                "kind": "class",
+                "properties": ["[JsonPropertyName(\"tx_flag\")] bool TransactionControls { get; set; }"],
+                "referenced_types": [],
+            },
+            "global::Demo.Data.ProductContext": {
+                "name": "ProductContext",
+                "kind": "class",
+                "properties": ["DbSet<UTFundProfile> Profiles { get; set; }"],
+                "referenced_types": [],
+            },
+            "global::Demo.Common.AppSettings": {
+                "name": "AppSettings",
+                "kind": "class",
+                "properties": ["string BaseUrl { get; set; }"],
+                "referenced_types": [],
+            },
+        }
+
+        # 1. Fuzzy CS0234/CS0246 + case-insensitive + JSON Path 'Prop' lookup
+        hints = _build_diagnostic_symbol_hints(
+            [
+                "error CS0234: The type or namespace name 'UTFP' does not exist",
+                "error CS0246: The type or namespace name 'utfundproduct' could not be found",
+                "Newtonsoft.Json.JsonReaderException: Could not convert string to boolean: Y. Path 'TransactionControls'",
+            ],
+            sym_table,
+            {},
+        )
+        self.assertIn("global::Demo.Model.UTFundProfile", hints)
+        self.assertIn("global::Demo.Model.UTFundProduct", hints)
+        self.assertIn("bool TransactionControls { get; set; }", hints)
+
+        # 2. CS1503 IOptions<T> & CS1061 coaching
+        coach = _build_compile_error_coaching([
+            "error CS1503: cannot convert from 'AppSettings' to 'IOptions<AppSettings>'",
+            "error CS1061: 'ProductContext' does not contain a definition for 'WrongSet'",
+        ])
+        self.assertIn("Options.Create", coach)
+        self.assertIn("CS1061", coach)
+
+        # 3. Constructor db_context + options inner types seeded into <DependencySignatures>
+        target_cls = {
+            "selected_constructor": {
+                "parameters": [
+                    {"di_kind": "db_context", "type_global": "global::Demo.Data.ProductContext"},
+                    {"di_kind": "options", "type_global": "global::Microsoft.Extensions.Options.IOptions<global::Demo.Common.AppSettings>", "inner_type_global": "global::Demo.Common.AppSettings"},
+                ]
+            }
+        }
+        dep_txt = _format_dependency_signatures({"referenced_types": []}, [], sym_table, {}, target_cls=target_cls)
+        self.assertIn("global::Demo.Data.ProductContext", dep_txt)
+        self.assertIn("global::Demo.Common.AppSettings", dep_txt)
+
+        # 4. JsonReaderException trap hint in repair_single_test
+        mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+        gen = TestGeneratorAgent(model_client=mock_client)
+        seen_prompts = []
+
+        def _cap(system_prompt, user_prompt, **_kw):
+            seen_prompts.append(user_prompt)
+            return ModelResponse(content="```csharp\n[Fact]\npublic void J() { Assert.True(true); }\n```", model="mock")
+
+        with patch.object(mock_client, "generate", side_effect=_cap):
+            gen.repair_single_test(
+                scaffold_header="hdr",
+                method_name="J",
+                broken_code='[Fact]\npublic void J() { Assert.NotNull("{}"); }',
+                error_detail="Newtonsoft.Json.JsonReaderException: Could not convert string to boolean: Y. Path 'TransactionControls'",
+            )
+        self.assertIn("true`/`false", seen_prompts[0])
+
+        # 5. Checkpoint is_completed skips ONLY classes > min_rate (never BELOW_TARGET even if done=True!)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cp = PipelineCheckpoint(root / "cp.json")
+            cp.record_class("Demo.Low", "Demo", "bl", 0.05, 0.40, 0.30, 0, 1, "", [10], [], min_rate=0.95)
+            self.assertFalse(cp.is_completed("Demo.Low", min_rate=0.95))
+            cp.record_class("Demo.High", "Demo", "bl", 0.80, 0.96, 0.90, 2, 3, "", [], [], min_rate=0.95)
+            self.assertTrue(cp.is_completed("Demo.High", min_rate=0.95))
+
+            # Report preserves checkpoint final_line_rate when final_snapshot is empty (lines_valid=0)
+            base_snap = CoverageSnapshot(0.05, 0.05, 100, 5, 20, 1, {}, None)
+            empty_fin = CoverageSnapshot(0.0, 0.0, 0, 0, 0, 0, {}, None)
+            out = generate_coverage_reports(
+                root / "reports",
+                {"target_classes": [{"full_name": "Demo.Low", "assembly": "Demo", "role": "bl", "existing_test_matches": []}], "coverage_assemblies": ["Demo"], "excluded_assemblies": []},
+                base_snap,
+                empty_fin,
+                cp,
+                coverage_target=95.0,
+            )
+            rep = json.loads(out["json"].read_text(encoding="utf-8"))
+            self.assertEqual(rep["classes"][0]["final_line_pct"], 40.0)
+            self.assertIn("BELOW", rep["overall"]["gate_status"])
+
+            # 6. Unrescued failing-only execution must NOT advance class_uncovered_lines!
+            tproj = root / "Demo.UnitTests.csproj"
+            tproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            tcls = {
+                "assembly": "Demo",
+                "role": "bl",
+                "name": "Svc",
+                "full_name": "Demo.Svc",
+                "global_name": "global::Demo.Svc",
+                "namespace": "Demo",
+                "methods": [],
+                "existing_test_matches": [],
+                "_baseline_line_rate": 0.0,
+                "_uncovered_lines": [10, 11, 12],
+            }
+            sc = scaffold_target_test_file(tproj, tcls)
+            wi = MethodWorkItem(
+                target_class=tcls,
+                method={"name": "Run", "start_line": 10, "end_line": 12, "source_code": "public void Run() {}"},
+                uncovered_lines=[10, 11, 12],
+                baseline_line_rate=0.0,
+            )
+            agent2 = BuildAndCoverageAgent(test_csproj=tproj, generator=gen)
+            crash_snap = CoverageSnapshot(
+                overall_line_rate=0.33, overall_branch_rate=0.0, lines_valid=3, lines_covered=1,
+                branches_valid=0, branches_covered=0, returncode=1,
+                raw_output="Failed Run_Crashes",
+                classes={"Demo.Svc": ClassCoverage("Demo", "Demo.Svc", "Svc.cs", 0.33, 0.0, 3, 1, [11, 12], {}, {10: 1, 11: 0, 12: 0})},
+            )
+            with patch.object(gen, "generate_methods", return_value=[{"name": "Run_Crashes", "full_text": "[Fact]\npublic void Run_Crashes() { Assert.True(true); }"}]):
+                with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
+                    with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", return_value=crash_snap):
+                        agent2.process_method(wi, sc, sym_table, {}, max_iterations=1, max_sub_iterations=0)
+            self.assertEqual(agent2.class_uncovered_lines["Demo.Svc"], {10, 11, 12})
+
 
 if __name__ == "__main__":
     unittest.main()

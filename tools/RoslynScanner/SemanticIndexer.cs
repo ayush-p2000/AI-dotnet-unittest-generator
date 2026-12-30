@@ -1580,6 +1580,36 @@ namespace RoslynScanner
             {
                 return ("primitive", null, false, "global::System.TimeSpan.Zero");
             }
+            if (t is INamedTypeSymbol concreteNt
+                && concreteNt.TypeKind is TypeKind.Class or TypeKind.Struct
+                && !concreteNt.IsAbstract
+                && !concreteNt.IsStatic
+                && !concreteNt.IsUnboundGenericType)
+            {
+                string cns = SafeNamespace(concreteNt.ContainingNamespace);
+                bool isUnsafeSystemHandle = cns.StartsWith("System.IO", StringComparison.Ordinal)
+                    || cns.StartsWith("System.Net.Sockets", StringComparison.Ordinal)
+                    || cns.StartsWith("System.Diagnostics", StringComparison.Ordinal)
+                    || cns.StartsWith("System.Threading", StringComparison.Ordinal);
+                bool hasRequired = false;
+                for (INamedTypeSymbol? cur = concreteNt; cur != null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)
+                {
+                    if (cur.GetMembers().OfType<IPropertySymbol>().Any(pr => pr.IsRequired)
+                        || cur.GetMembers().OfType<IFieldSymbol>().Any(fl => fl.IsRequired))
+                    {
+                        hasRequired = true;
+                        break;
+                    }
+                }
+                bool canNewConcrete = concreteNt.TypeKind == TypeKind.Struct
+                    || concreteNt.InstanceConstructors.Any(c =>
+                        c.Parameters.Length == 0
+                        && c.DeclaredAccessibility == Accessibility.Public);
+                if (!isUnsafeSystemHandle && !hasRequired && canNewConcrete)
+                {
+                    return ("concrete", null, false, $"new {concreteNt.ToDisplayString(GlobalFormat).TrimEnd('?')}()");
+                }
+            }
             return ("concrete", null, false, $"default({t.ToDisplayString(GlobalFormat)})!");
         }
 
@@ -1662,6 +1692,7 @@ namespace RoslynScanner
             // `DerivedRequest : BaseRequest` never lose base properties such as `RequestHeader`.
             var seenProps = new HashSet<string>(StringComparer.Ordinal);
             var seenFields = new HashSet<string>(StringComparer.Ordinal);
+            int propCap = sig.IsDbContext ? 80 : 60;
             for (INamedTypeSymbol? cur = sym; cur != null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)
             {
                 foreach (var p in cur.GetMembers().OfType<IPropertySymbol>()
@@ -1671,9 +1702,10 @@ namespace RoslynScanner
                     string getSet = p.SetMethod != null
                         ? (p.SetMethod.IsInitOnly ? "{ get; init; }" : "{ get; set; }")
                         : "{ get; }";
-                    sig.Properties.Add($"{p.Type.ToDisplayString(SimpleFormat)} {p.Name} {getSet}");
+                    string attrTag = FormatPropertySerializationAttrs(p);
+                    sig.Properties.Add($"{attrTag}{p.Type.ToDisplayString(SimpleFormat)} {p.Name} {getSet}");
                     CollectNestedTypeGlobals(p.Type, refGlobals);
-                    if (sig.Properties.Count >= 40) break;
+                    if (sig.Properties.Count >= propCap) break;
                 }
 
                 // Capture public `const` / `static readonly` / instance fields (e.g. `CommonConstants.AssetClassUt`)
@@ -1687,20 +1719,43 @@ namespace RoslynScanner
                         : "";
                     sig.Fields.Add($"{prefix}{f.Type.ToDisplayString(SimpleFormat)} {f.Name}{valSuffix}");
                     CollectNestedTypeGlobals(f.Type, refGlobals);
-                    if (sig.Fields.Count >= 40) break;
+                    if (sig.Fields.Count >= 50) break;
                 }
             }
 
             foreach (var m in sym.GetMembers().OfType<IMethodSymbol>()
                 .Where(m => m.MethodKind == MethodKind.Ordinary && m.DeclaredAccessibility == Accessibility.Public)
-                .Take(30))
+                .Take(35))
             {
                 sig.Methods.Add(m.ToDisplayString(SimpleFormat));
             }
 
             refGlobals.Remove(sig.GlobalName);
-            sig.ReferencedTypes = refGlobals.OrderBy(x => x, StringComparer.Ordinal).Take(40).ToList();
+            sig.ReferencedTypes = refGlobals.OrderBy(x => x, StringComparer.Ordinal).Take(80).ToList();
             return sig;
+        }
+
+        private static string FormatPropertySerializationAttrs(IPropertySymbol p)
+        {
+            var tags = new List<string>();
+            foreach (var attr in p.GetAttributes())
+            {
+                string nm = attr.AttributeClass?.Name ?? string.Empty;
+                if (nm is "JsonPropertyAttribute" or "JsonPropertyNameAttribute" && attr.ConstructorArguments.Length > 0 && attr.ConstructorArguments[0].Value is string jn && !string.IsNullOrWhiteSpace(jn))
+                {
+                    tags.Add($"[{nm.Replace("Attribute", "")}(\"{jn}\")]");
+                }
+                else if (nm == "JsonConverterAttribute" && attr.ConstructorArguments.Length > 0 && attr.ConstructorArguments[0].Value is ITypeSymbol convType)
+                {
+                    tags.Add($"[JsonConverter(typeof({convType.Name}))]");
+                }
+                else if (nm == "RequiredAttribute")
+                {
+                    tags.Add("[Required]");
+                }
+                if (tags.Count >= 2) break;
+            }
+            return tags.Count > 0 ? string.Join(" ", tags) + " " : string.Empty;
         }
 
         private static void AnalyzeMethodSemantics(
@@ -1722,6 +1777,7 @@ namespace RoslynScanner
                 if (ts is IArrayTypeSymbol arr) { AddRefType(arr.ElementType, depth); return; }
                 if (ts is INamedTypeSymbol nt)
                 {
+                    if (nt.TypeKind == TypeKind.Error || nt.IsUnboundGenericType) return;
                     if (nt.SpecialType != SpecialType.None && !nt.IsGenericType) return;
                     if (nt.IsGenericType)
                     {
@@ -1783,11 +1839,16 @@ namespace RoslynScanner
                                     || ctNs.StartsWith("System.", StringComparison.Ordinal);
                                 if (im.ContainingType != null && !isSystemType)
                                 {
+                                    // Always collect generic type args, return types, and parameter types even for
+                                    // benign static helpers like `JsonConvert.DeserializeObject<MyDto>(...)`!
+                                    foreach (var ta in im.TypeArguments) AddRefType(ta);
                                     if (im.IsStatic && !im.IsExtensionMethod)
                                     {
                                         string ctFull = im.ContainingType.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
                                         bool isBenign = BenignStaticTypes.Contains(ctFull)
                                             || ctFull.Equals("Newtonsoft.Json.JsonConvert", StringComparison.Ordinal);
+                                        AddRefType(im.ReturnType);
+                                        foreach (var p in im.Parameters) AddRefType(p.Type);
                                         if (!isBenign
                                             && !SymbolEqualityComparer.Default.Equals(im.ContainingType, containingType))
                                         {
@@ -1802,7 +1863,49 @@ namespace RoslynScanner
                                         foreach (var p in im.Parameters) AddRefType(p.Type);
                                     }
                                 }
+                                else if (im.ContainingType != null && isSystemType)
+                                {
+                                    // Capture DTO types flowing through `JsonSerializer.Deserialize<T>`, LINQ `Where`/`Select`, etc.
+                                    foreach (var ta in im.TypeArguments) AddRefType(ta);
+                                    if (im.IsExtensionMethod) AddRefType(im.ReturnType);
+                                }
                             }
+                        }
+                        break;
+
+                    case MemberAccessExpressionSyntax ma:
+                        var maSym = model.GetSymbolInfo(ma).Symbol;
+                        if (maSym is IPropertySymbol propSym)
+                        {
+                            AddRefType(propSym.ContainingType);
+                            AddRefType(propSym.Type);
+                        }
+                        else if (maSym is IFieldSymbol fldSym && !fldSym.IsImplicitlyDeclared)
+                        {
+                            AddRefType(fldSym.ContainingType);
+                            AddRefType(fldSym.Type);
+                        }
+                        break;
+
+                    case VariableDeclarationSyntax varDecl:
+                        if (!varDecl.Type.IsVar)
+                        {
+                            AddRefType(model.GetTypeInfo(varDecl.Type).Type);
+                        }
+                        break;
+
+                    case CastExpressionSyntax castExpr:
+                        AddRefType(model.GetTypeInfo(castExpr.Type).Type);
+                        break;
+
+                    case TypeOfExpressionSyntax typeofExpr:
+                        AddRefType(model.GetTypeInfo(typeofExpr.Type).Type);
+                        break;
+
+                    case ImplicitObjectCreationExpressionSyntax impCreate:
+                        if (model.GetTypeInfo(impCreate).Type is INamedTypeSymbol impType)
+                        {
+                            AddRefType(impType);
                         }
                         break;
 
@@ -1863,8 +1966,8 @@ namespace RoslynScanner
             }
 
             target.CalledPrivateHelpers = calledHelpers.OrderBy(x => x).ToList();
-            target.InvokedDependencyMethods = depMethods.OrderBy(x => x).Take(25).ToList();
-            target.ReferencedTypes = refTypes.OrderBy(x => x).Take(30).ToList();
+            target.InvokedDependencyMethods = depMethods.OrderBy(x => x).Take(30).ToList();
+            target.ReferencedTypes = refTypes.OrderBy(x => x).Take(80).ToList();
             target.StaticBlockers = staticBlockers.OrderBy(x => x).Take(10).ToList();
             target.BranchChecklist = branches.OrderBy(b => b.Line).Take(40).ToList();
         }
