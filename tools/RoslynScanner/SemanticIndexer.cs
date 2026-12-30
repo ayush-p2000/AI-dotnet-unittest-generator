@@ -1847,6 +1847,11 @@ namespace RoslynScanner
                                         string ctFull = im.ContainingType.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
                                         bool isBenign = BenignStaticTypes.Contains(ctFull)
                                             || ctFull.Equals("Newtonsoft.Json.JsonConvert", StringComparison.Ordinal);
+                                        if (ctFull.Equals("Newtonsoft.Json.JsonConvert", StringComparison.Ordinal))
+                                        {
+                                            // Ensure `using Newtonsoft.Json;` is emitted in scaffolds & tracked for CS0103 prevention
+                                            depMethods.Add($"{im.ContainingType.ToDisplayString(GlobalFormat)}.{im.ToDisplayString(SimpleFormat)}");
+                                        }
                                         AddRefType(im.ReturnType);
                                         foreach (var p in im.Parameters) AddRefType(p.Type);
                                         if (!isBenign

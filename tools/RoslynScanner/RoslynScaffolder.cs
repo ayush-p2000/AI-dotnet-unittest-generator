@@ -231,7 +231,7 @@ namespace RoslynScanner
                 "options_snapshot" => new WiringSpec(
                     FieldDecls: new List<string>
                     {
-                        $"private readonly {inner} {fieldBase}Value = {innerInit};",
+                        $"private {inner} {fieldBase}Value = {innerInit};",
                         $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();"
                     },
                     CtorInits: new List<string>
@@ -245,7 +245,7 @@ namespace RoslynScanner
                 "options_monitor" => new WiringSpec(
                     FieldDecls: new List<string>
                     {
-                        $"private readonly {inner} {fieldBase}Value = {innerInit};",
+                        $"private {inner} {fieldBase}Value = {innerInit};",
                         $"private readonly Mock<{nonNullType}> {fieldBase}Mock = new();"
                     },
                     CtorInits: new List<string>
@@ -257,7 +257,7 @@ namespace RoslynScanner
                     DisposeStmt: null
                 ),
                 "options" => new WiringSpec(
-                    FieldDecls: new List<string> { $"private readonly {inner} {fieldBase}Value = {innerInit};" },
+                    FieldDecls: new List<string> { $"private {inner} {fieldBase}Value = {innerInit};" },
                     CtorInits: new List<string>(),
                     OverrideParam: $"{AsNullableType(pType)} {pName} = null",
                     SutArg: $"{pName} ?? global::Microsoft.Extensions.Options.Options.Create({fieldBase}Value)",

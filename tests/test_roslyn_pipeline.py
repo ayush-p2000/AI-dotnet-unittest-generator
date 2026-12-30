@@ -2441,6 +2441,72 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertIn("'Y'", seen[1])
             self.assertIn("bool TargetFlag { get; set; }", seen[1])
 
+    def test_options_mutability_prop_cap_jsonconvert_and_compile_history(self):
+        from testgen.roslyn_pipeline.agents import (
+            _build_compile_error_coaching,
+            _format_symbol_block,
+            _resolve_missing_usings_from_code,
+        )
+
+        # 1. Non-focus DTO keeps 25 properties (not truncated down to 12!)
+        dto_25 = {"name": "BigDto", "kind": "class", "properties": [f"string P{i:02d} {{ get; set; }}" for i in range(25)]}
+        blk = _format_symbol_block("global::Demo.BigDto", dto_25, {}, is_focus_type=False)
+        self.assertIn("P24", blk)
+
+        # 2. CS1503 bool? & JsonConvert CS0103 coaching
+        coach = _build_compile_error_coaching([
+            "error CS1503: cannot convert from 'bool?' to 'bool'",
+            "error CS0103: The name 'JsonConvert' does not exist in the current context",
+        ])
+        self.assertIn("Assert.True(val == true)", coach)
+        self.assertIn("global::Newtonsoft.Json.JsonConvert", coach)
+
+        # 3. _resolve_missing_usings_from_code adds Newtonsoft.Json only when referenced by project/target
+        usings = _resolve_missing_usings_from_code(
+            [{"full_text": "var s = JsonConvert.SerializeObject(new object());"}],
+            ["global::Newtonsoft.Json.JsonConvert"],
+            {},
+            {},
+        )
+        self.assertIn("Newtonsoft.Json", usings)
+        usings_none = _resolve_missing_usings_from_code(
+            [{"full_text": "var s = JsonConvert.SerializeObject(new object());"}],
+            [],
+            {},
+            {},
+        )
+        self.assertNotIn("Newtonsoft.Json", usings_none)
+
+        # 4. Roslyn scaffold makes IOptions<T> `_*Value` field mutable (no readonly -> no CS0191) and emits header note
+        with tempfile.TemporaryDirectory() as tmp:
+            tproj = Path(tmp) / "Demo.UnitTests.csproj"
+            tproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            tcls = {
+                "assembly": "Demo",
+                "role": "bl",
+                "name": "CfgSvc",
+                "full_name": "Demo.CfgSvc",
+                "global_name": "global::Demo.CfgSvc",
+                "namespace": "Demo",
+                "methods": [],
+                "existing_test_matches": [],
+                "selected_constructor": {
+                    "parameters": [{
+                        "name": "appSettings",
+                        "type_display": "IOptions<AppSettings>",
+                        "type_global": "global::Microsoft.Extensions.Options.IOptions<global::Demo.AppSettings>",
+                        "di_kind": "options",
+                        "inner_type_global": "global::Demo.AppSettings",
+                        "default_expr": "new()",
+                    }]
+                },
+            }
+            sc = scaffold_target_test_file(tproj, tcls)
+            cs_text = sc["file_path"].read_text(encoding="utf-8")
+            self.assertIn("private global::Demo.AppSettings _appSettingsValue = new();", cs_text)
+            self.assertNotIn("private readonly global::Demo.AppSettings _appSettingsValue", cs_text)
+            self.assertIn("Options.Create", sc["scaffold_header"])
+
 
 if __name__ == "__main__":
     unittest.main()

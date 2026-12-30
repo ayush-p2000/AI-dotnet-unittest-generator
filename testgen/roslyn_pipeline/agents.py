@@ -86,6 +86,7 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "- Never assert exact equality to `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or `.Date`.\n"
     "- Seed EF InMemory via `_dbContext.Add(...)` + `SaveChangesAsync()` (never mock `DbContext`/`DbSet`/extension methods/non-virtual concrete methods).\n"
     "- Reuse exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`); skip unreachable concrete HTTP/network branches.\n"
+    "- NEVER reassign `readonly` fields, and NEVER pass `T` directly where `CreateSut(...)` expects `IOptions<T>` (use `Options.Create(...)` or set `_*Value`). For `bool?`, write `Assert.True(x == true)` / `Assert.False(x == false)`.\n"
     "- Assert the concrete state/return/property changes executed by `<TargetBlock>` (not only `Assert.NotNull(result)`)."
 )
 
@@ -361,6 +362,13 @@ def _resolve_missing_usings_from_code(
             ns = short_to_ns.get(ident)
             if ns:
                 _add_ns(ns)
+        if re.search(r"\bJsonConvert\b", code_blob):
+            has_newtonsoft = (
+                any((s.get("namespace") or "").startswith("Newtonsoft.Json") for s in symbol_table.values())
+                or any(rt.startswith("global::Newtonsoft.Json.") for rt in (base_ref_types or []))
+            )
+            if has_newtonsoft:
+                _add_ns("Newtonsoft.Json")
     return extra_usings
 
 
@@ -397,7 +405,7 @@ def _format_symbol_block(
             is_j = 0 if _JSON_ATTR_RE.search(prop_sig) else 1
             return (in_foc, is_j)
         p_list.sort(key=_prop_rank)
-        cap = 40 if (is_focus_type or has_json) else 12
+        cap = 50 if (is_focus_type or has_json) else 25
         lines.append("  props: " + "; ".join(p_list[:cap]))
     if info.get("methods"):
         m_list = list(info["methods"])
@@ -604,10 +612,18 @@ def _build_compile_error_coaching(cs_errors: List[str]) -> str:
     if "CS1503" in joined:
         if any(k in joined for k in ("IOptions", "IOptionsSnapshot", "IOptionsMonitor")):
             tips.append(
-                "- CS1503 on `IOptions<T>`: NEVER pass `T` directly into `CreateSut(...)`! Mutate the scaffolded `_xxxValue` field directly, OR pass `global::Microsoft.Extensions.Options.Options.Create(cfg)`."
+                "- CS1503 on `IOptions<T>`: NEVER pass `T` directly into `CreateSut(...)`! Mutate/set the `_*Value` field then call `CreateSut()`, OR pass `global::Microsoft.Extensions.Options.Options.Create(cfg)`."
+            )
+        if "bool" in joined.lower():
+            tips.append(
+                "- CS1503 on `bool`/`bool?`: `Assert.True(...)`/`Assert.False(...)` require non-nullable `bool` — use `Assert.True(val == true)` / `Assert.False(val == false)` for `bool?`, and `Assert.Equal(true, val)` for `bool` (never compare against `\"Y\"`/`\"N\"`)."
             )
         tips.append(
             "- CS1503: Argument type mismatch — match exact parameter types in `<ScaffoldHeader>` `CreateSut(...)` and `<DependencySignatures>` (e.g. `bool` vs `string` vs `int` vs `IOptions<T>`)."
+        )
+    if "JsonConvert" in joined and ("CS0103" in joined or "CS0246" in joined):
+        tips.append(
+            "- `JsonConvert` not in scope: use `global::Newtonsoft.Json.JsonConvert` (or `global::System.Text.Json.JsonSerializer`)."
         )
     if "CS1061" in joined:
         tips.append(
@@ -2177,6 +2193,7 @@ class BuildAndCoverageAgent:
         consecutive_empty = 0
         last_compile_sig = ""
         consecutive_same_compile = 0
+        prior_compile_briefs: List[str] = []
         last_runtime_fail_sig = ""
         consecutive_same_runtime_fail = 0
         attempted_block_keys: Set[str] = set()
@@ -2385,9 +2402,12 @@ class BuildAndCoverageAgent:
             consecutive_empty = 0
 
             # Resolve exact non-colliding namespaces from method refs AND generated test code
+            all_ref_types = list(method_info.get("referenced_types") or [])
+            if any("Newtonsoft.Json" in s for s in (method_info.get("invoked_dependency_methods") or [])) or "JsonConvert" in (method_info.get("source_code") or ""):
+                all_ref_types.append("global::Newtonsoft.Json.JsonConvert")
             extra_usings = _resolve_missing_usings_from_code(
                 methods=generated_methods,
-                base_ref_types=method_info.get("referenced_types") or [],
+                base_ref_types=all_ref_types,
                 symbol_table=symbol_table,
                 collisions=collisions,
             )
@@ -2468,8 +2488,11 @@ class BuildAndCoverageAgent:
                     else:
                         last_compile_sig = err_brief
                         consecutive_same_compile = 1
+                    if err_brief and err_brief not in prior_compile_briefs:
+                        prior_compile_briefs.append(err_brief)
+                        del prior_compile_briefs[:-5]
 
-                    # Feed back exact CS errors + coaching + Roslyn symbol hints + broken method source
+                    # Feed back exact CS errors + coaching + Roslyn symbol hints + CreateSut sig + broken method source
                     broken_snippets = [
                         injected_src_by_name[n] for n in sorted(offending)[:3] if injected_src_by_name.get(n)
                     ]
@@ -2480,6 +2503,12 @@ class BuildAndCoverageAgent:
                     fb_parts = [
                         f"Compile errors in {', '.join(sorted(offending))}:\n" + "\n".join(cs_errors[:12])
                     ]
+                    if len(prior_compile_briefs) > 1:
+                        fb_parts.append("EARLIER COMPILE ERRORS ON THIS METHOD (do NOT repeat): " + " | ".join(prior_compile_briefs))
+                    if any("CS1503" in e for e in cs_errors):
+                        create_sut_line = next((ln for ln in scaffold_header.splitlines() if "Helper Method: `CreateSut(" in ln), "")
+                        if create_sut_line:
+                            fb_parts.append("EXACT `CreateSut` SIGNATURE:\n" + create_sut_line)
                     if coaching:
                         fb_parts.append("HOW TO FIX THESE COMPILER ERRORS:\n" + coaching)
                     if consecutive_same_compile >= 2:

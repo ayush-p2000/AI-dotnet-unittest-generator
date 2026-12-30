@@ -87,8 +87,14 @@ def scaffold_target_test_file(
     ]
     if not is_static:
         header_lines.append(f"Helper Method: `CreateSut({', '.join(override_params)})` — returns a fresh `{target_global}`")
+        if any("IOptions" in p for p in override_params):
+            header_lines.append(
+                "Note: For `IOptions<T>` / `IOptionsSnapshot<T>` / `IOptionsMonitor<T>` params, mutate properties on `_*Value` (or reassign `_*Value = new T { ... };` then call `CreateSut()`), OR pass `global::Microsoft.Extensions.Options.Options.Create(cfg)` — NEVER pass `T` directly into `CreateSut(...)`!"
+            )
         for fd in field_lines:
             header_lines.append(f"Field: `{fd}`")
+        if any("readonly " in fd for fd in field_lines):
+            header_lines.append("Note: NEVER reassign `readonly` fields — mutate their properties or declare local variables.")
         if target_class.get("is_controller"):
             header_lines.append("ControllerContext: pre-initialized with `DefaultHttpContext`")
 
