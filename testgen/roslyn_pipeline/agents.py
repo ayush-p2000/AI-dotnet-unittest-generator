@@ -313,13 +313,84 @@ def _rewrite_config_data_add(code: str) -> str:
     return "".join(out)
 
 
+def _rewrite_sut_reassignment(code: str) -> str:
+    """
+    Rewrites `_sut = <expr>;` (which triggers CS0191 on already-scaffolded `readonly _sut` fields)
+    to `var _localSut = <expr>;` and updates subsequent `_sut` references in that method, ignoring
+    string literals and comments.
+    """
+    m = re.search(r"(?m)^([ \t]*)_sut\s*=(?!=)", code)
+    if not m:
+        return code
+    start = m.start()
+    prefix = code[:start]
+    tail = code[start:]
+    # Replace leading assignment only once, then update `_sut` identifier references in `tail`
+    tail = re.sub(r"^([ \t]*)_sut\s*=(?!=)", r"\1var _localSut =", tail, count=1)
+    out: List[str] = []
+    i = 0
+    n = len(tail)
+    while i < n:
+        ch = tail[i]
+        nxt = tail[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            end = tail.find("\n", i + 2)
+            j = n if end < 0 else end
+            out.append(tail[i:j])
+            i = j
+            continue
+        if ch == "/" and nxt == "*":
+            end = tail.find("*/", i + 2)
+            j = n if end < 0 else end + 2
+            out.append(tail[i:j])
+            i = j
+            continue
+        if ch == "@" and nxt == '"':
+            j = i + 2
+            while j < n:
+                if tail[j] == '"':
+                    if j + 1 < n and tail[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(tail[i:j])
+            i = j
+            continue
+        if ch in ('"', "'"):
+            j = i + 1
+            while j < n:
+                if tail[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if tail[j] == ch:
+                    j += 1
+                    break
+                j += 1
+            out.append(tail[i:j])
+            i = j
+            continue
+        if tail.startswith("_sut", i):
+            prev = tail[i - 1] if i > 0 else ""
+            after = tail[i + 4] if i + 4 < n else ""
+            if not (prev.isalnum() or prev in ("_", ".")) and not (after.isalnum() or after == "_"):
+                out.append("_localSut")
+                i += 4
+                continue
+        out.append(ch)
+        i += 1
+    return prefix + "".join(out)
+
+
 def _auto_fix_common_syntax_slips(method: Dict[str, Any]) -> Dict[str, Any]:
-    """Deterministically repairs trivial weak-model slips (`_sut().` -> `_sut.`, `_configData.Add` -> indexer)."""
+    """Deterministically repairs trivial weak-model slips (`_sut().`, `_sut = ...`, `_configData.Add`)."""
     txt = method.get("full_text") or ""
     if not txt:
         return method
     fixed = re.sub(r"(?<!\w)_sut\s*\(\s*\)\s*\.", "_sut.", txt)
     fixed = _rewrite_config_data_add(fixed)
+    fixed = _rewrite_sut_reassignment(fixed)
     if fixed != txt:
         updated = dict(method)
         updated["full_text"] = fixed
@@ -400,8 +471,17 @@ def _format_symbol_block(
         lines.append("  ctors: " + " | ".join(info["constructors"][:3]))
     if info.get("properties"):
         p_list = list(info["properties"])
+        is_db_ctx = bool(info.get("is_db_context")) or (info.get("name") or "").endswith("DbContext")
+        if is_db_ctx and focus_idents:
+            # Keep only DbSet<T> properties referenced by name or entity type so 80-table contexts never starve DTOs!
+            matched_db = [
+                ps for ps in p_list
+                if any(tok in ps for tok in focus_idents if len(tok) >= 3)
+            ]
+            p_list = matched_db if matched_db else p_list[:4]
         def _prop_rank(prop_sig: str) -> Tuple[int, int]:
-            in_foc = 0 if (focus_idents and re.search(r"\b(\w+)\s*\{", prop_sig) and re.search(r"\b(\w+)\s*\{", prop_sig).group(1) in focus_idents) else 1
+            m_p = re.search(r"\b(\w+)\s*\{", prop_sig)
+            in_foc = 0 if (focus_idents and m_p and m_p.group(1) in focus_idents) else 1
             is_j = 0 if _JSON_ATTR_RE.search(prop_sig) else 1
             return (in_foc, is_j)
         p_list.sort(key=_prop_rank)
@@ -616,7 +696,7 @@ def _build_compile_error_coaching(cs_errors: List[str]) -> str:
             )
         if "bool" in joined.lower():
             tips.append(
-                "- CS1503 on `bool`/`bool?`: `Assert.True(...)`/`Assert.False(...)` require non-nullable `bool` — use `Assert.True(val == true)` / `Assert.False(val == false)` for `bool?`, and `Assert.Equal(true, val)` for `bool` (never compare against `\"Y\"`/`\"N\"`)."
+                "- CS1503 on `bool`/`bool?`: `Assert.True(...)`/`Assert.False(...)` require non-nullable `bool` (`Assert.True(val == true)` / `Assert.False(val == false)` for `bool?`), and `Assert.Equal(\"Y\", boolVal)` / `\"N\"` MUST be `Assert.True(boolVal)` / `Assert.False(boolVal)` (or `Assert.Equal(true, boolVal)`)."
             )
         tips.append(
             "- CS1503: Argument type mismatch — match exact parameter types in `<ScaffoldHeader>` `CreateSut(...)` and `<DependencySignatures>` (e.g. `bool` vs `string` vs `int` vs `IOptions<T>`)."
@@ -1018,11 +1098,12 @@ def _format_dependency_signatures(
                     ctor_ref_types.add(cp["inner_type_global"])
     ref_types = direct_ref_types | ctor_ref_types
 
-    focus_idents = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", focus_text or ""))
-    # Also capture dotted property accesses & quoted JSON property names inside focus_text
-    focus_props = set(re.findall(r"\.([A-Za-z_][A-Za-z0-9_]{2,})\b", focus_text or ""))
+    scan_text = "\n".join(filter(None, [focus_text, method.get("source_code") or ""]))
+    focus_idents = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", scan_text))
+    # Also capture dotted property accesses & quoted JSON property names inside method/target block
+    focus_props = set(re.findall(r"\.([A-Za-z_][A-Za-z0-9_]{2,})\b", scan_text))
     focus_idents.update(focus_props)
-    uses_json_deser = bool(re.search(r"Deserialize(?:Object)?\s*<|JsonConvert|JsonSerializer", focus_text or ""))
+    uses_json_deser = bool(re.search(r"Deserialize(?:Object)?\s*<|JsonConvert|JsonSerializer", scan_text))
 
     def _inv_rank(sig: str) -> Tuple[int, str]:
         hit = any(tok in sig for tok in focus_idents if len(tok) >= 3) if focus_idents else False
@@ -1079,13 +1160,13 @@ def _format_dependency_signatures(
         expanded = _expand_nested_types_bfs(
             ranked_seeds[:MAX_DEP_TYPES],
             symbol_table,
-            max_depth=2,
+            max_depth=3,
             max_types=MAX_DEP_TYPES,
             focus_idents=focus_idents,
         )
         expanded.sort(key=_type_rank)
 
-        any_json_shown = any(_has_json_attrs(symbol_table.get(gn, {})) for gn in expanded[:16])
+        any_json_shown = any(_has_json_attrs(symbol_table.get(gn, {})) for gn in expanded[:20])
         if uses_json_deser or any_json_shown:
             j_note = "JSON Contract: match exact CLR property types (bool/bool? => true/false, NEVER \"Y\"/\"N\"; List<T> => [...]; object => {...})."
             if used + len(j_note) + 1 < max_chars:
@@ -1111,7 +1192,10 @@ def _format_dependency_signatures(
             if used + len(blk) + 2 > max_chars:
                 if added_types == 0:
                     parts.append(blk[: max(120, max_chars - used - 2)])
-                break
+                    break
+                if max_chars - used < 140:
+                    break
+                continue
             parts.append(blk)
             used += len(blk) + 2
             added_types += 1

@@ -2507,6 +2507,68 @@ class TestRoslynPipeline(unittest.TestCase):
             self.assertNotIn("private readonly global::Demo.AppSettings _appSettingsValue", cs_text)
             self.assertIn("Options.Create", sc["scaffold_header"])
 
+    def test_sut_cs0191_auto_fix_dbcontext_filter_and_depth3_nested_dto(self):
+        from testgen.roslyn_pipeline.agents import _auto_fix_common_syntax_slips, _format_dependency_signatures
+
+        # 1. `_sut = CreateSut(...)` auto-rewrites to local variable safely (prevents CS0191 on old scaffolds!)
+        fixed = _auto_fix_common_syntax_slips({
+            "full_text": (
+                "[Fact]\npublic void T() {\n"
+                '    var before = _sut.ToString(); // keep "_sut"\n'
+                "    _sut = CreateSut();\n"
+                '    var msg = "_sut.Stay()";\n'
+                "    Assert.NotNull(_sut.Run(before + msg));\n"
+                "}"
+            )
+        })["full_text"]
+        self.assertIn("var before = _sut.ToString();", fixed)
+        self.assertIn("var _localSut = CreateSut();", fixed)
+        self.assertIn('var msg = "_sut.Stay()";', fixed)
+        self.assertIn("_localSut.Run(before + msg)", fixed)
+
+        # 2. 40-table DbContext emits only the touched DbSet<Used> AND depth-3 nested DTO still fits!
+        db_props = [f"DbSet<UnusedTable{i:02d}> Unused{i:02d} {{ get; set; }}" for i in range(40)] + [
+            "DbSet<UsedRow> UsedRows { get; set; }"
+        ]
+        sym = {
+            "global::Demo.BigDbContext": {
+                "name": "BigDbContext",
+                "kind": "class",
+                "is_db_context": True,
+                "properties": db_props,
+                "referenced_types": ["global::Demo.UsedRow"],
+            },
+            "global::Demo.UsedRow": {"name": "UsedRow", "kind": "class", "properties": ["int Id { get; set; }"], "referenced_types": []},
+            "global::Demo.Root": {"name": "Root", "kind": "class", "properties": ["Level1 Details { get; set; }"], "referenced_types": ["global::Demo.Level1"]},
+            "global::Demo.Level1": {"name": "Level1", "kind": "class", "properties": ["Level2 Controls { get; set; }"], "referenced_types": ["global::Demo.Level2"]},
+            "global::Demo.Level2": {"name": "Level2", "kind": "class", "properties": ["Level3 Leaf { get; set; }"], "referenced_types": ["global::Demo.Level3"]},
+            "global::Demo.Level3": {"name": "Level3", "kind": "class", "properties": ["bool Enabled { get; set; }"], "referenced_types": []},
+        }
+        dep = _format_dependency_signatures(
+            {"referenced_types": ["global::Demo.Root"], "source_code": "var r = _dbContext.UsedRows.ToList();"},
+            [],
+            sym,
+            {},
+            focus_text="Root x;",
+            target_cls={"selected_constructor": {"parameters": [{"di_kind": "db_context", "type_global": "global::Demo.BigDbContext"}]}},
+        )
+        self.assertIn("UsedRows", dep)
+        self.assertNotIn("UnusedTable15", dep)
+        self.assertIn("global::Demo.Level3", dep)
+        self.assertIn("bool Enabled { get; set; }", dep)
+
+        # 3. Roslyn scaffold emits mutable `private ... _sut;` (no readonly -> no CS0191)
+        with tempfile.TemporaryDirectory() as tmp:
+            tproj = Path(tmp) / "Demo.UnitTests.csproj"
+            tproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            sc = scaffold_target_test_file(
+                tproj,
+                {"assembly": "Demo", "role": "bl", "name": "Svc", "full_name": "Demo.Svc", "global_name": "global::Demo.Svc", "namespace": "Demo", "methods": [], "existing_test_matches": []},
+            )
+            cs_text = sc["file_path"].read_text(encoding="utf-8")
+            self.assertIn("private global::Demo.Svc _sut;", cs_text)
+            self.assertNotIn("private readonly global::Demo.Svc _sut;", cs_text)
+
 
 if __name__ == "__main__":
     unittest.main()

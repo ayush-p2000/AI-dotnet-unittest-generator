@@ -426,7 +426,7 @@ namespace RoslynScanner
 
             if (!isStatic)
             {
-                members.Add(ParseMember($"private readonly {targetGlobal} _sut;"));
+                members.Add(ParseMember($"private {targetGlobal} _sut;"));
                 foreach (var fd in fieldDecls)
                 {
                     members.Add(ParseMember(fd));

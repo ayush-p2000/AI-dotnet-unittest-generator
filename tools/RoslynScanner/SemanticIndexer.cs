@@ -1794,12 +1794,13 @@ namespace RoslynScanner
                         {
                             symbolTable[gn] = BuildSymbolSignature(nt);
                         }
-                        if (depth < 3 && nt.TypeKind is TypeKind.Class or TypeKind.Struct)
+                        bool isDbCtxNode = nt.TypeKind == TypeKind.Class && !nt.IsAbstract && (nt.Name.EndsWith("DbContext") || InheritsFrom(nt, "DbContext"));
+                        if (!isDbCtxNode && depth < 3 && nt.TypeKind is TypeKind.Class or TypeKind.Struct)
                         {
                             for (INamedTypeSymbol? cur = nt; cur != null && cur.SpecialType != SpecialType.System_Object; cur = cur.BaseType)
                             {
                                 foreach (var prop in cur.GetMembers().OfType<IPropertySymbol>()
-                                    .Where(p => p.DeclaredAccessibility == Accessibility.Public).Take(30))
+                                    .Where(p => p.DeclaredAccessibility == Accessibility.Public).Take(80))
                                 {
                                     AddRefType(prop.Type, depth + 1);
                                 }
