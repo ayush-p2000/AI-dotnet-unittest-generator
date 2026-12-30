@@ -2244,11 +2244,13 @@ class TestRoslynPipeline(unittest.TestCase):
         self.assertIn("global::Demo.Model.UTFundProduct", hints)
         self.assertIn("bool TransactionControls { get; set; }", hints)
 
-        # 2. CS1503 IOptions<T> & CS1061 coaching
+        # 2. CS0029, CS1503 IOptions<T>, and CS1061 coaching
         coach = _build_compile_error_coaching([
+            "error CS0029: Cannot implicitly convert type 'System.DateTime' to 'string'",
             "error CS1503: cannot convert from 'AppSettings' to 'IOptions<AppSettings>'",
             "error CS1061: 'ProductContext' does not contain a definition for 'WrongSet'",
         ])
+        self.assertIn("CS0029", coach)
         self.assertIn("Options.Create", coach)
         self.assertIn("CS1061", coach)
 

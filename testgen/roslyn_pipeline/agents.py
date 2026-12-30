@@ -64,7 +64,8 @@ SINGLE_REPAIR_SYSTEM_PROMPT = (
     "- NEVER invent status/code strings (e.g. \"Passed\", \"Error\", \"Success\", \"0000\") not present in `<TargetMethodLogic>`.\n"
     "- Initialize nested DTOs/collections and mock non-null returns so `NullReferenceException` never occurs.\n"
     "- NEVER assert exact equality against `DateTime.Now`/`DateTime.UtcNow`.\n"
-    "- On Assert.Equal/Assert.Null/Assert.NotNull mismatches, trace the actual `return` statements in <TargetMethodLogic> and either fix the Arrange input to enter the intended branch OR match the exact returned value."
+    "- On Assert.Equal/Assert.Null/Assert.NotNull mismatches, trace the actual `return` statements in <TargetMethodLogic> and either fix the Arrange input to enter the intended branch OR match the exact returned value.\n"
+    "- Match exact CLR types in `<RoslynSignatures>` (including JSON `true`/`false` for `bool`/`bool?`, `[...]` for lists, and `Options.Create(...)` for `IOptions<T>`)."
 )
 
 TEST_GENERATOR_SYSTEM_PROMPT = (
@@ -78,12 +79,13 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "- Pure xUnit `Assert.*` ONLY (`Assert.Equal`, `Assert.Equivalent`, `Assert.NotNull`, `Assert.Null`, `Assert.Single`, `Assert.Empty`, `Assert.True`, `Assert.False`, `Assert.IsType<T>`, `await Assert.ThrowsAsync<T>`).\n"
     "- `_sut` is a FIELD (`_sut.Method(...)`, NEVER `_sut()`). Use `_configData[k] = v;` (NEVER `_configData.Add`).\n"
     "- Use ONLY types/members/literals shown in the prompt; use `global::Full.Name` for `[COLLISION: use global::]` types.\n"
+    "- Match exact CLR types from `<DependencySignatures>` (and JSON `true`/`false` for `bool`/`bool?`, `[...]` for arrays/lists, `{...}` for objects; never invent `\"Y\"`/`\"N\"`).\n"
     "- Populate nested DTOs/collections and mock non-null returns (`.Setup(...).Returns(...)`/`.ReturnsAsync(...)`) to avoid `NullReferenceException`.\n"
     "- Match exact delimiters/prefixes/lengths for `IndexOf`/`Substring`/`Split`/`Remove` (never trigger `length ('-1')`).\n"
     "- NEVER dodge crashes with `Assert.Throws<ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException>` (unless target explicitly throws it), `try/catch` swallowing them, `Record.Exception`, or `Assert.True(true)`.\n"
     "- Never assert exact equality to `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or `.Date`.\n"
     "- Seed EF InMemory via `_dbContext.Add(...)` + `SaveChangesAsync()` (never mock `DbContext`/`DbSet`/extension methods/non-virtual concrete methods).\n"
-    "- Reuse exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) and skip unreachable concrete `new RestService`/`HttpClient` branches.\n"
+    "- Reuse exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`); skip unreachable concrete HTTP/network branches.\n"
     "- Assert the concrete state/return/property changes executed by `<TargetBlock>` (not only `Assert.NotNull(result)`)."
 )
 
@@ -594,6 +596,10 @@ def _build_compile_error_coaching(cs_errors: List[str]) -> str:
     if "CS0234" in joined or "CS0246" in joined:
         tips.append(
             "- CS0234/CS0246: Missing namespace/type — fully qualify BCL types (`System.Text.Encoding`, `System.IO.MemoryStream`, `System.Text.Json.JsonSerializer`) or copy EXACT `global::Full.Namespace.TypeName` from `<DependencySignatures>` / Roslyn hints below (never invent or shorten namespace segments)."
+        )
+    if "CS0029" in joined:
+        tips.append(
+            "- CS0029: Type conversion mismatch — copy the EXACT property/return CLR type from `<DependencySignatures>` or Roslyn hints below (e.g. `string` vs `DateTime`, `bool` vs `string`, `List<T>` vs `T[]`, `int` vs `decimal`)."
         )
     if "CS1503" in joined:
         if any(k in joined for k in ("IOptions", "IOptionsSnapshot", "IOptionsMonitor")):
