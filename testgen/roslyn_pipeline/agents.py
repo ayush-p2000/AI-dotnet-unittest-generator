@@ -83,7 +83,8 @@ TEST_GENERATOR_SYSTEM_PROMPT = (
     "- NEVER dodge crashes with `Assert.Throws<ArgumentOutOfRangeException|NullReferenceException|IndexOutOfRangeException>` (unless target explicitly throws it), `try/catch` swallowing them, `Record.Exception`, or `Assert.True(true)`.\n"
     "- Never assert exact equality to `DateTime.Now`/`DateTime.UtcNow`; use fixed `new DateTime(2025, 1, 1)` or `.Date`.\n"
     "- Seed EF InMemory via `_dbContext.Add(...)` + `SaveChangesAsync()` (never mock `DbContext`/`DbSet`/extension methods/non-virtual concrete methods).\n"
-    "- Reuse exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) and skip unreachable concrete `new RestService`/`HttpClient` branches."
+    "- Reuse exact scaffolded fields (`_sut`, `CreateSut`, `_configData`, `_dbContext`, `_*Mock`) and skip unreachable concrete `new RestService`/`HttpClient` branches.\n"
+    "- Assert the concrete state/return/property changes executed by `<TargetBlock>` (not only `Assert.NotNull(result)`)."
 )
 
 
@@ -361,32 +362,69 @@ def _resolve_missing_usings_from_code(
     return extra_usings
 
 
-def _format_symbol_block(gn: str, info: Dict[str, Any], collisions: Dict[str, List[str]]) -> str:
+_JSON_ATTR_RE = re.compile(r"\[(?:JsonProperty|JsonPropertyName|JsonConverter|Required)\b")
+
+
+def _has_json_attrs(info: Dict[str, Any]) -> bool:
+    return any(_JSON_ATTR_RE.search(p) for p in (info.get("properties") or []))
+
+
+def _format_symbol_block(
+    gn: str,
+    info: Dict[str, Any],
+    collisions: Dict[str, List[str]],
+    focus_idents: Optional[Set[str]] = None,
+    is_focus_type: bool = False,
+) -> str:
     collision_note = " [COLLISION: use global::]" if info.get("name") in collisions else ""
+    has_json = _has_json_attrs(info)
     lines = [f"// {info.get('kind', 'type')} {gn}{collision_note}"]
     if info.get("enum_members"):
         lines.append("  values: " + ", ".join(info["enum_members"][:20]))
     if info.get("fields"):
-        lines.append("  fields: " + "; ".join(info["fields"][:15]))
+        f_list = list(info["fields"])
+        if focus_idents:
+            f_list.sort(key=lambda s: 0 if any(tok in s for tok in focus_idents if len(tok) >= 3) else 1)
+        lines.append("  fields: " + "; ".join(f_list[: (18 if is_focus_type else 8)]))
     if info.get("constructors"):
         lines.append("  ctors: " + " | ".join(info["constructors"][:3]))
     if info.get("properties"):
-        lines.append("  props: " + "; ".join(info["properties"][:25]))
+        p_list = list(info["properties"])
+        def _prop_rank(prop_sig: str) -> Tuple[int, int]:
+            in_foc = 0 if (focus_idents and re.search(r"\b(\w+)\s*\{", prop_sig) and re.search(r"\b(\w+)\s*\{", prop_sig).group(1) in focus_idents) else 1
+            is_j = 0 if _JSON_ATTR_RE.search(prop_sig) else 1
+            return (in_foc, is_j)
+        p_list.sort(key=_prop_rank)
+        cap = 40 if (is_focus_type or has_json) else 12
+        lines.append("  props: " + "; ".join(p_list[:cap]))
     if info.get("methods"):
-        lines.append("  methods: " + "; ".join(info["methods"][:12]))
+        m_list = list(info["methods"])
+        if focus_idents:
+            matched = [m for m in m_list if any(tok in m for tok in focus_idents if len(tok) >= 3)]
+            if matched:
+                m_list = matched + [m for m in m_list if m not in matched]
+                lines.append("  methods: " + "; ".join(m_list[: (8 if is_focus_type else 4)]))
+            elif not info.get("properties") or info.get("kind") == "interface":
+                lines.append("  methods: " + "; ".join(m_list[: (8 if is_focus_type else 4)]))
+        else:
+            lines.append("  methods: " + "; ".join(m_list[: (8 if is_focus_type else 4)]))
     return "\n".join(lines)
 
 
 def _expand_nested_types_bfs(
-    seed_types: Set[str],
+    seed_types: List[str],
     symbol_table: Dict[str, Dict[str, Any]],
     max_depth: int = 3,
     max_types: int = MAX_DEP_TYPES,
+    focus_idents: Optional[Set[str]] = None,
 ) -> List[str]:
-    """Expands nested DTO/Request/Header/Enum/Constant types recursively via Roslyn `referenced_types`."""
+    """
+    Expands nested DTO/Request/Header/Enum/Constant types in **priority order** (never
+    alphabetically) and avoids blindly expanding all 80 DbSet<Entity> tables of a DbContext.
+    """
     visited: Set[str] = set()
     ordered: List[str] = []
-    queue: List[Tuple[str, int]] = [(gn, 0) for gn in sorted(seed_types)]
+    queue: List[Tuple[str, int]] = [(gn, 0) for gn in seed_types]
     while queue and len(ordered) < max_types:
         raw_gn, depth = queue.pop(0)
         gn = (raw_gn or "").rstrip("?")
@@ -399,10 +437,25 @@ def _expand_nested_types_bfs(
         ordered.append(gn)
         if depth >= max_depth:
             continue
+        is_db_ctx = bool(info.get("is_db_context")) or info.get("name", "").endswith("DbContext")
         for child_gn in info.get("referenced_types") or []:
             clean_child = (child_gn or "").rstrip("?")
-            if clean_child not in visited and clean_child in symbol_table:
-                queue.append((clean_child, depth + 1))
+            if clean_child in visited or clean_child not in symbol_table:
+                continue
+            if is_db_ctx:
+                c_name = symbol_table[clean_child].get("name") or clean_child.rsplit(".", 1)[-1]
+                matched_entity = bool(focus_idents and c_name in focus_idents)
+                if not matched_entity and focus_idents:
+                    # Also match `_dbContext.<DbSetProp>` accesses (e.g. `DbSet<OrderItem> Items` -> `Items`)
+                    for p_sig in info.get("properties") or []:
+                        if f"<{c_name}>" in p_sig or f".{c_name}>" in p_sig:
+                            m_dp = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\{", p_sig)
+                            if m_dp and m_dp.group(1) in focus_idents:
+                                matched_entity = True
+                                break
+                if not matched_entity:
+                    continue
+            queue.append((clean_child, depth + 1))
     return ordered
 
 
@@ -929,19 +982,25 @@ def _format_dependency_signatures(
     actual usage in `focus_text`, stopping cleanly at whole-symbol boundaries.
     """
     invoked: Set[str] = set(method.get("invoked_dependency_methods") or [])
-    ref_types: Set[str] = set(method.get("referenced_types") or [])
+    direct_ref_types: Set[str] = set(method.get("referenced_types") or [])
     for h in helpers:
         invoked.update(h.get("invoked_dependency_methods") or [])
-        ref_types.update(h.get("referenced_types") or [])
+        direct_ref_types.update(h.get("referenced_types") or [])
+    ctor_ref_types: Set[str] = set()
     if target_cls:
         for cp in ((target_cls.get("selected_constructor") or {}).get("parameters") or []):
             if cp.get("di_kind") in ("db_context", "options", "options_snapshot", "options_monitor", "concrete"):
                 if cp.get("type_global"):
-                    ref_types.add(cp["type_global"])
+                    ctor_ref_types.add(cp["type_global"])
                 if cp.get("inner_type_global"):
-                    ref_types.add(cp["inner_type_global"])
+                    ctor_ref_types.add(cp["inner_type_global"])
+    ref_types = direct_ref_types | ctor_ref_types
 
     focus_idents = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", focus_text or ""))
+    # Also capture dotted property accesses & quoted JSON property names inside focus_text
+    focus_props = set(re.findall(r"\.([A-Za-z_][A-Za-z0-9_]{2,})\b", focus_text or ""))
+    focus_idents.update(focus_props)
+    uses_json_deser = bool(re.search(r"Deserialize(?:Object)?\s*<|JsonConvert|JsonSerializer", focus_text or ""))
 
     def _inv_rank(sig: str) -> Tuple[int, str]:
         hit = any(tok in sig for tok in focus_idents if len(tok) >= 3) if focus_idents else False
@@ -961,23 +1020,55 @@ def _format_dependency_signatures(
             used += len(ln) + 1
 
     if ref_types and used < max_chars - 120:
-        # Score direct refs used in focus_text first, then expand nested DTOs cleanly
-        def _type_rank(gn: str) -> Tuple[int, int, str]:
+        def _owns_focus_prop(info_d: Dict[str, Any]) -> bool:
+            if not focus_props:
+                return False
+            for p_sig in info_d.get("properties") or []:
+                m_p = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\{", p_sig)
+                if m_p and m_p.group(1) in focus_props:
+                    return True
+            return False
+
+        # Relevance tiers:
+        # 0 = type name or accessed property directly used in focus_text
+        # 1 = DTO carrying JSON attributes used with deserialization OR direct method ref
+        # 2 = constructor DbContext / IOptions<T> / concrete dep
+        # 3 = nested child type
+        def _type_rank(gn: str) -> Tuple[int, int, int, str]:
             info = symbol_table.get(gn) or symbol_table.get(gn.rstrip("?")) or {}
             nm = info.get("name") or gn.rsplit(".", 1)[-1].rstrip("?")
-            in_focus = 0 if (focus_idents and nm in focus_idents) else 1
+            in_focus = bool(focus_idents and nm in focus_idents)
+            owns_prop = _owns_focus_prop(info)
+            is_json_dto = _has_json_attrs(info)
+            is_direct = gn in direct_ref_types or gn.rstrip("?") in direct_ref_types
+            if in_focus or owns_prop:
+                tier = 0
+            elif (uses_json_deser and is_json_dto) or is_direct:
+                tier = 1
+            elif gn in ctor_ref_types or gn.rstrip("?") in ctor_ref_types:
+                tier = 2
+            else:
+                tier = 3
+            json_pri = 0 if is_json_dto else 1
             is_col = 0 if nm in collisions else 1
-            return (in_focus, is_col, gn)
+            return (tier, json_pri, is_col, gn)
 
         ranked_seeds = sorted(ref_types, key=_type_rank)
         expanded = _expand_nested_types_bfs(
-            set(ranked_seeds[:MAX_DEP_TYPES]),
+            ranked_seeds[:MAX_DEP_TYPES],
             symbol_table,
             max_depth=2,
             max_types=MAX_DEP_TYPES,
+            focus_idents=focus_idents,
         )
-        # Re-rank expanded list so focus types and collision types always win budget
         expanded.sort(key=_type_rank)
+
+        any_json_shown = any(_has_json_attrs(symbol_table.get(gn, {})) for gn in expanded[:16])
+        if uses_json_deser or any_json_shown:
+            j_note = "JSON Contract: match exact CLR property types (bool/bool? => true/false, NEVER \"Y\"/\"N\"; List<T> => [...]; object => {...})."
+            if used + len(j_note) + 1 < max_chars:
+                parts.append(j_note)
+                used += len(j_note) + 1
 
         header = "Types (exact Roslyn metadata):"
         parts.append(header)
@@ -987,7 +1078,14 @@ def _format_dependency_signatures(
             info = symbol_table.get(gn)
             if not info:
                 continue
-            blk = _format_symbol_block(gn, info, collisions)
+            rank_tier = _type_rank(gn)[0]
+            blk = _format_symbol_block(
+                gn,
+                info,
+                collisions,
+                focus_idents=focus_idents,
+                is_focus_type=(rank_tier == 0),
+            )
             if used + len(blk) + 2 > max_chars:
                 if added_types == 0:
                     parts.append(blk[: max(120, max_chars - used - 2)])
@@ -1574,6 +1672,7 @@ class TestGeneratorAgent:
         symbol_hints: str = "",
         target_method_source: str = "",
         reject_reason_out: Optional[List[str]] = None,
+        prior_failures: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Runs a tiny, surgical LLM repair call targeting ONE failing/broken `[Fact]`/`[Theory]` method."""
         parts = [
@@ -1581,7 +1680,17 @@ class TestGeneratorAgent:
             f"<FailingTest name=\"{method_name}\">\n```csharp\n{broken_code.strip()}\n```\n</FailingTest>",
             f"<Error>\n{error_detail.strip()[:1800]}\n</Error>",
         ]
-        err_l = (error_detail or "").lower()
+        if prior_failures:
+            pf_lines = [f"- {ln[:220]}" for ln in dict.fromkeys(prior_failures[-4:]) if ln.strip()]
+            if pf_lines:
+                parts.append(
+                    "<PreviousFailedAttempts>\n"
+                    "Do NOT repeat any failed value, assertion, or pattern below:\n"
+                    + "\n".join(pf_lines)
+                    + "\n</PreviousFailedAttempts>"
+                )
+        combined_err = "\n".join(list(prior_failures or []) + [error_detail or ""])
+        err_l = combined_err.lower()
         trap_tips: List[str] = []
         if "length ('-1')" in err_l or "argumentoutofrangeexception" in err_l or "substring" in err_l:
             trap_tips.append(
@@ -1600,8 +1709,18 @@ class TestGeneratorAgent:
                 "- `Assert.NotNull`/`Assert.Null` mismatch: trace `<TargetMethodLogic>` to find why that exact value is null/non-null — either fix the Arrange input/mock return that populates it OR change the assertion to match the actual branch return (do NOT repeat the same failing assertion)."
             )
         if "jsonreaderexception" in err_l or "jsonserializationexception" in err_l or "could not convert string to boolean" in err_l or "unexpected character encountered while parsing value" in err_l:
+            bad_vals = re.findall(
+                r"(?:convert string to boolean:\s*|parsing value:\s*)([^\.\r\n]+)",
+                combined_err,
+                re.IGNORECASE,
+            )
+            bad_note = ""
+            if bad_vals:
+                uniq_bad = list(dict.fromkeys(v.strip() for v in bad_vals if v.strip()))[:5]
+                bad_note = f" Already failed value(s): {', '.join(repr(v) for v in uniq_bad)} — do NOT reuse them!"
             trap_tips.append(
-                "- JSON deserialization mismatch: check the exact CLR property types in `<RoslynSignatures>`! For `bool`/`bool?` properties use JSON `true`/`false` (NEVER `\"Y\"`/`\"N\"` or `[...]`), for `List<T>` use `[...]`, for objects use `{...}`, and for numbers use unquoted digits."
+                "- JSON deserialization mismatch: check the exact CLR property types in `<RoslynSignatures>`! For `bool`/`bool?` properties use unquoted JSON `true`/`false` (NEVER `\"Y\"`/`\"N\"` or `[...]`), for `List<T>` use `[...]`, for objects use `{...}`, and for numbers use unquoted digits."
+                + bad_note
             )
         if trap_tips:
             parts.append("<CommonTrapHints>\n" + "\n".join(trap_tips) + "\n</CommonTrapHints>")
@@ -1917,6 +2036,7 @@ class BuildAndCoverageAgent:
         cur_code = broken_code
         cur_err = initial_error
         cur_throw = initial_throwing_snippet
+        prior_failures: List[str] = []
 
         for sub_iter in range(1, max_sub_iterations + 1):
             self.logger.info(f"[SUB-FIX] `{method_name}` — sub-attempt {sub_iter}/{max_sub_iterations}")
@@ -1924,9 +2044,10 @@ class BuildAndCoverageAgent:
             pre_enc = "utf-8-sig" if pre_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
             pre_text = pre_bytes.decode(pre_enc, errors="ignore")
 
-            cs_hint_lines = [ln for ln in cur_err.splitlines() if "CS" in ln or "error " in ln]
+            all_err_text = "\n".join(prior_failures + [cur_err])
+            cs_hint_lines = [ln for ln in all_err_text.splitlines() if "CS" in ln or "error " in ln or "Path '" in ln or "Exception" in ln]
             sym_hints = _build_diagnostic_symbol_hints(
-                cs_hint_lines or [cur_err], symbol_table, collisions, broken_snippets=[cur_code]
+                cs_hint_lines or [all_err_text], symbol_table, collisions, broken_snippets=[cur_code]
             )
             reject_reasons: List[str] = []
             try:
@@ -1939,6 +2060,7 @@ class BuildAndCoverageAgent:
                     symbol_hints=sym_hints,
                     target_method_source=target_method_source,
                     reject_reason_out=reject_reasons,
+                    prior_failures=prior_failures,
                 )
             except (ModelNotConfiguredError, ModelRateLimitError):
                 raise
@@ -1947,6 +2069,7 @@ class BuildAndCoverageAgent:
                 return False, None, ""
 
             if not candidate:
+                prior_failures.append(re.sub(r"\s+", " ", cur_err.strip())[:200])
                 cur_err = (
                     reject_reasons[0]
                     if reject_reasons
@@ -1982,6 +2105,7 @@ class BuildAndCoverageAgent:
 
             build_ok, build_out = self._fast_build_no_restore()
             if not build_ok:
+                prior_failures.append(re.sub(r"\s+", " ", cur_err.strip())[:200])
                 cs_errs, _ = _parse_cs_errors_with_lines(build_out, test_file)
                 if pre_text.strip():
                     write_text_resilient(test_file, pre_text, encoding=pre_enc)
@@ -1997,6 +2121,7 @@ class BuildAndCoverageAgent:
 
             if pre_text.strip():
                 write_text_resilient(test_file, pre_text, encoding=pre_enc)
+            prior_failures.append(re.sub(r"\s+", " ", cur_err.strip())[:200])
             cur_code = candidate.get("full_text") or cur_code
             cur_err = "Runtime failure:\n" + _extract_focused_test_error(test_out)
             brief_rt = next(
@@ -2417,18 +2542,27 @@ class BuildAndCoverageAgent:
                 remove_test_methods_roslyn(test_file, failed_now)
                 result.removed_failed.extend(sorted(failed_now))
 
-            # Evaluate method + attached private helper + class-wide coverage from cumulative Cobertura XML
+            # Evaluate coverage ONLY as validated state when zero tests failed!
+            # (When `failed_now` is non-empty, keep pre-run coverage untouched until tests pass cleanly.)
             cc = get_class_coverage(snap, target_cls["full_name"])
-            m_rate, m_uncov, m_partials = compute_method_line_coverage(method_info, cc)
-            helper_gained, helper_left, helper_gained_set = _refresh_helpers_from_cc(cc)
-            total_new_lines, extra_cls_gained, has_pre_uncov, made_gain = _compute_gain(
-                cc, m_uncov, m_rate, helper_gained, helper_gained_set
-            )
-
-            work_item.uncovered_lines = m_uncov
-            work_item.partial_branch_lines = m_partials
-            result.final_line_rate = m_rate
-            result.uncovered_lines = m_uncov
+            if not failed_now:
+                m_rate, m_uncov, m_partials = compute_method_line_coverage(method_info, cc)
+                helper_gained, helper_left, helper_gained_set = _refresh_helpers_from_cc(cc)
+                total_new_lines, extra_cls_gained, has_pre_uncov, made_gain = _compute_gain(
+                    cc, m_uncov, m_rate, helper_gained, helper_gained_set
+                )
+                work_item.uncovered_lines = m_uncov
+                work_item.partial_branch_lines = m_partials
+                result.final_line_rate = m_rate
+                result.uncovered_lines = m_uncov
+            else:
+                m_rate = pre_rate
+                m_uncov = sorted(pre_uncov_set)
+                m_partials = dict(work_item.partial_branch_lines)
+                helper_gained, helper_left, helper_gained_set = 0, sum(len(v) for v in pre_helper_uncov.values()), set()
+                total_new_lines, extra_cls_gained = 0, 0
+                has_pre_uncov = bool(pre_uncov_set) or any(pre_helper_uncov.values()) or bool(pre_class_uncov)
+                made_gain = False
 
             # Immediate Success Exit: build ok, tests pass, method line-rate > target AND no helper lines left unhit
             if not failed_now and m_rate > self.coverage_target_rate and helper_left == 0:
@@ -2616,20 +2750,13 @@ class BuildAndCoverageAgent:
                     continue
 
                 # Some failures remain unrescued; ONLY commit coverage/lessons from validated passing/rescued tests!
+                # Do NOT drop `passed_now` as "0-gain" here because coverage was deferred until the run passes cleanly.
                 if (passed_now and made_gain) or rescued_names:
                     consecutive_no_gain = 0
                     if not failed_now:
                         _commit_class_cov(cc)
                     for l_txt, ex_code in pending_lessons:
                         _commit_lesson(l_txt, ex_code if (passed_now and made_gain) else "")
-                elif has_pre_uncov and batch_newly_locked and not rescued_names:
-                    # Drop zero-gain passing tests from this partial batch too
-                    remove_test_methods_roslyn(test_file, set(batch_newly_locked))
-                    locked_passing = list(pre_batch_locked)
-                    result.locked_passed = list(pre_batch_locked)
-                    self.logger.info(
-                        f"[NO-GAIN] Dropped {len(batch_newly_locked)} 0-gain passing test(s) while repairing failures."
-                    )
 
                 detail = "\n".join(f"- {fn}: {fail_msgs.get(fn, 'assertion failure')}" for fn in still_failed[:5])
                 rt_sig = "|".join(sorted(still_failed[:3])) + ":" + "|".join(

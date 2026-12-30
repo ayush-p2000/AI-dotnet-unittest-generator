@@ -2339,8 +2339,105 @@ class TestRoslynPipeline(unittest.TestCase):
             with patch.object(gen, "generate_methods", return_value=[{"name": "Run_Crashes", "full_text": "[Fact]\npublic void Run_Crashes() { Assert.True(true); }"}]):
                 with patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")):
                     with patch("testgen.roslyn_pipeline.agents.run_scoped_coverage", return_value=crash_snap):
-                        agent2.process_method(wi, sc, sym_table, {}, max_iterations=1, max_sub_iterations=0)
+                        res_crash = agent2.process_method(wi, sc, sym_table, {}, max_iterations=1, max_sub_iterations=0)
             self.assertEqual(agent2.class_uncovered_lines["Demo.Svc"], {10, 11, 12})
+            self.assertEqual(res_crash.final_line_rate, 0.0)
+            self.assertEqual(wi.uncovered_lines, [10, 11, 12])
+
+    def test_copilot_round2_metadata_json_and_repair_memory(self):
+        from testgen.roslyn_pipeline.agents import _format_dependency_signatures
+
+        # 1. Focus DTO property #35 kept, JSON contract prioritized, unrelated DbContext entity skipped
+        big_props = [f"string Filler{i:02d} {{ get; set; }}" for i in range(34)] + [
+            '[JsonProperty("tx_ctrl")] bool TargetFlag { get; set; }'
+        ]
+        sym = {
+            "global::Demo.OrderDto": {
+                "name": "OrderDto",
+                "kind": "class",
+                "properties": big_props,
+                "referenced_types": [],
+            },
+            "global::Demo.AppDbContext": {
+                "name": "AppDbContext",
+                "kind": "class",
+                "is_db_context": True,
+                "properties": ["DbSet<UsedEntity> Used { get; set; }", "DbSet<UnrelatedEntity> Unrelated { get; set; }"],
+                "referenced_types": ["global::Demo.UsedEntity", "global::Demo.UnrelatedEntity"],
+            },
+            "global::Demo.UsedEntity": {
+                "name": "UsedEntity",
+                "kind": "class",
+                "properties": ["int Id { get; set; }"],
+                "referenced_types": [],
+            },
+            "global::Demo.UnrelatedEntity": {
+                "name": "UnrelatedEntity",
+                "kind": "class",
+                "properties": ["string Noise { get; set; }"],
+                "referenced_types": [],
+            },
+        }
+        tcls = {
+            "selected_constructor": {
+                "parameters": [{"di_kind": "db_context", "type_global": "global::Demo.AppDbContext"}]
+            }
+        }
+        dep = _format_dependency_signatures(
+            {"referenced_types": ["global::Demo.OrderDto"]},
+            [],
+            sym,
+            {},
+            focus_text="JsonConvert.DeserializeObject<OrderDto>(raw); if (dto.TargetFlag) { var u = _dbContext.Used; }",
+            target_cls=tcls,
+        )
+        self.assertIn("JSON Contract:", dep)
+        self.assertIn('[JsonProperty("tx_ctrl")] bool TargetFlag { get; set; }', dep)
+        self.assertIn("global::Demo.UsedEntity", dep)
+        self.assertNotIn("global::Demo.UnrelatedEntity", dep)
+
+        # 2. _repair_single_failing_method preserves prior failed values across sub-attempts
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tproj = root / "Demo.UnitTests.csproj"
+            tproj.write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>', encoding="utf-8")
+            sc = scaffold_target_test_file(
+                tproj,
+                {"assembly": "Demo", "role": "bl", "name": "Svc", "full_name": "Demo.Svc", "global_name": "global::Demo.Svc", "namespace": "Demo", "methods": [], "existing_test_matches": []},
+            )
+            mock_client = CustomModelClient(model_name="mock", base_url="https://mock/v1/chat/completions", api_key="tok")
+            gen = TestGeneratorAgent(model_client=mock_client)
+            agent2 = BuildAndCoverageAgent(test_csproj=tproj, generator=gen)
+            seen = []
+
+            def _fake_gen(system_prompt, user_prompt, **_kw):
+                seen.append(user_prompt)
+                return ModelResponse(content='```csharp\n[Fact]\npublic void Map_Test() { Assert.NotNull("ok"); }\n```', model="mock")
+
+            with (
+                patch.object(mock_client, "generate", side_effect=_fake_gen),
+                patch.object(agent2, "_fast_build_no_restore", return_value=(True, "")),
+                patch.object(agent2, "_fast_test_single_no_build", return_value=(False, "Newtonsoft.Json.JsonReaderException: Could not convert string to boolean: Y. Path 'TargetFlag'")),
+            ):
+                agent2._repair_single_failing_method(
+                    test_file=sc["file_path"],
+                    test_fqn=sc["test_class_fqn"],
+                    scaffold_header="hdr",
+                    method_name="Map_Test",
+                    broken_code='[Fact]\npublic void Map_Test() { Assert.NotNull("{}"); }',
+                    initial_error="Newtonsoft.Json.JsonReaderException: Unexpected character encountered while parsing value: [. Path 'TargetFlag'",
+                    initial_throwing_snippet="",
+                    symbol_table=sym,
+                    collisions={},
+                    extra_usings=[],
+                    max_sub_iterations=2,
+                )
+            self.assertEqual(len(seen), 2)
+            self.assertIn("<PreviousFailedAttempts>", seen[1])
+            self.assertIn("parsing value: [", seen[1])
+            self.assertIn("'['", seen[1])
+            self.assertIn("'Y'", seen[1])
+            self.assertIn("bool TargetFlag { get; set; }", seen[1])
 
 
 if __name__ == "__main__":
